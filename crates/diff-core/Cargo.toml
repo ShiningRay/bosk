@@ -1,0 +1,16 @@
+[package]
+name = "diff-core"
+description = "Bosk Phase 0: unified patch parsing, imara-diff line/word diff, and line-selection staging engine (git apply --cached)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+# 行级/词级 diff 计算（docs/plan.md §6.2）：histogram + indent heuristic，
+# 与 git 默认 diff 算法同源。精确锁版本（plan §6.3 依赖纪律）。
+imara-diff = "=0.2.0"
+
+[dev-dependencies]
+# 集成测试用临时 git 仓库（真 git 实跑，不 mock）。
+tempfile = "=3.27.0"
