@@ -29,12 +29,13 @@
 //!   [`CatFileConfig::idle_timeout`] 时在下次检出时回收（惰性缩容）。
 //! - **进程树终止（Windows 包装进程）**：Git for Windows 的 `cmd\git.exe`
 //!   是「派生 `mingw64\bin\git.exe` 并等待」的包装进程，直接 kill 只灭包装
-//!   层、真 git 持有管道继续存活。两层防御：① spawn 前经 `git --exec-path`
-//!   解析并校验「真 git」二进制，直接 spawn 它（`Child::id()` 即 worker
-//!   pid）；② 子进程挂进 `KILL_ON_JOB_CLOSE` 的 Job Object（纯 kernel32
-//!   extern，零新依赖），TerminateJob 一键灭整棵树，句柄关闭兜底全灭。
-//!   解析失败回退配置的入口（此时 kill 只保证尽力而为）。Unix 上 exec 直接
-//!   替换进程镜像，`Child::kill` 即杀工作进程本身。
+//!   层、真 git 持有管道继续存活。两层防御（机制见 `crate::proc`，与
+//!   remote 执行器共享）：① spawn 前经 `git --exec-path` 解析并校验
+//!   「真 git」二进制，直接 spawn 它（`Child::id()` 即 worker pid）；
+//!   ② 子进程挂进 `KILL_ON_JOB_CLOSE` 的 Job Object，TerminateJob 一键
+//!   灭整棵树，句柄关闭兜底全灭。解析失败回退配置的入口（此时 kill 只保证
+//!   尽力而为）。Unix 上 exec 直接替换进程镜像，`Child::kill` 即杀工作
+//!   进程本身。
 //! - **blob 内容缓存**：**刻意不做**——blob 体积无上界，缓存难以设定安全
 //!   的内存上限；进程池 + OS 页缓存（pack mmap）已覆盖热路径。
 //!
@@ -57,6 +58,8 @@ use std::time::{Duration, Instant};
 
 use crate::error::{EngineError, EngineErrorKind, EngineResult};
 use crate::model::Oid;
+#[cfg(windows)]
+use crate::proc::job_tree;
 
 /// 协议行的长度上限（header / missing 行远小于此；超限即判协议失步）。
 const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -313,101 +316,8 @@ struct Slot {
     reader: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// Windows：`git` 可能是「派生真 git 的包装进程」（Git for Windows 的
-/// `cmd\git.exe`），直接 kill 只杀包装层、真 git 仍持有管道存活。把子进程
-/// 挂进带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object：TerminateJob
-/// 一键灭整棵树，Job 句柄关闭（含池/宿主异常退出）也兜底全灭。
-/// 纯 `kernel32` extern 声明，零新增依赖。Unix 上 exec 直接替换进程镜像，
-/// `Child::kill` 即杀工作进程本身。
-#[cfg(windows)]
-mod job_tree {
-    use std::os::windows::io::AsRawHandle;
-    use std::process::Child;
-    use std::ptr::null_mut;
-
-    type Handle = *mut core::ffi::c_void;
-    const JOB_OBJECT_BASIC_LIMIT_INFORMATION: i32 = 2;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-
-    #[repr(C)]
-    struct BasicLimitInfo {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        _pad: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        _pad2: u32,
-        affinity: usize,
-        priority_class: u32,
-        ui_restrictions_class: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> Handle;
-        fn SetInformationJobObject(job: Handle, class: i32, info: *const core::ffi::c_void, len: u32) -> i32;
-        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
-    }
-
-    /// 绑定了子进程的 Job；Drop 关闭句柄（KILL_ON_JOB_CLOSE 兜底）。
-    pub struct JobTree {
-        handle: Handle,
-    }
-
-    // Windows 内核句柄本就跨线程有效（TerminateJobObject 可从任意线程调用）；
-    // 池要求 Slot 经 Arc 跨线程共享。
-    unsafe impl Send for JobTree {}
-    unsafe impl Sync for JobTree {}
-
-    impl JobTree {
-        /// 创建 Job 并把 `child` 挂进去；任一步失败返回 `None`（回退为只
-        /// kill 直接子进程，不影响正确性关键路径之外的树清理）。
-        pub fn bind(child: &Child) -> Option<Self> {
-            unsafe {
-                let handle = CreateJobObjectW(null_mut(), null_mut());
-                if handle.is_null() {
-                    return None;
-                }
-                let mut limits: BasicLimitInfo = std::mem::zeroed();
-                limits.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let ok = SetInformationJobObject(
-                    handle,
-                    JOB_OBJECT_BASIC_LIMIT_INFORMATION,
-                    &limits as *const BasicLimitInfo as *const core::ffi::c_void,
-                    std::mem::size_of::<BasicLimitInfo>() as u32,
-                ) != 0
-                    && AssignProcessToJobObject(handle, child.as_raw_handle()) != 0;
-                if ok {
-                    Some(Self { handle })
-                } else {
-                    CloseHandle(handle);
-                    None
-                }
-            }
-        }
-
-        /// 终止整棵进程树（幂等；已全灭时为无害调用）。
-        pub fn kill_tree(&self) {
-            unsafe {
-                TerminateJobObject(self.handle, 1);
-            }
-        }
-    }
-
-    impl Drop for JobTree {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.handle);
-            }
-        }
-    }
-}
-
-/// Slot 里的树终止器占位（Unix 上为空：直接子进程即工作进程）。
+/// Slot 里的树终止器占位（机制见 `crate::proc::job_tree`；Unix 上为空：
+/// 直接子进程即工作进程）。
 #[cfg(windows)]
 struct SlotJob(Option<job_tree::JobTree>);
 
@@ -711,39 +621,7 @@ enum ReaderMsg {
     Eof,
 }
 
-/// Windows：从 `<git> --exec-path` 解析「真 git」二进制并校验其可直接运行。
-/// Git for Windows 的 `cmd\git.exe` 是「派生 `mingw64\bin\git.exe` 并等待」
-/// 的包装进程：直接 kill 只灭包装层，真 git 持有管道继续存活——kill/超时/
-/// shutdown 全部失效。绕开包装层后 `Child::id()` 即真 worker pid，kill 与
-/// Job 都作用在工作进程上。任一步失败返回 `None`（回退用配置的入口）。
-/// status 路径（`crate::status`）同样复用本函数，保持子进程树行为一致。
-#[cfg(windows)]
-pub(crate) fn resolve_direct_git(git_binary: &str) -> Option<PathBuf> {
-    let out = Command::new(git_binary).arg("--exec-path").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let exec = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    // <…>/mingw64/libexec/git-core → 上两级 → <…>/mingw64/bin/git.exe
-    let candidate = exec.ancestors().nth(2)?.join("bin").join("git.exe");
-    if !candidate.is_file() {
-        return None;
-    }
-    Command::new(&candidate)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()
-        .filter(|status| status.success())?;
-    Some(candidate)
-}
-
-/// Unix 上 exec 直接替换进程镜像，`Child` 即工作进程，无需解析。
-#[cfg(not(windows))]
-fn resolve_direct_git(_git_binary: &str) -> Option<PathBuf> {
-    None
-}
+pub(crate) use crate::proc::resolve_direct_git;
 
 fn spawn_slot(guard: &mut Inner) -> EngineResult<Arc<Slot>> {
     let binary: &Path = guard
