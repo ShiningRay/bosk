@@ -1,0 +1,17 @@
+[package]
+name = "bench-gen"
+version = "0.1.0"
+edition = "2021"
+description = "Synthetic benchmark fixture generator for Bosk Phase 0 (repo history + dirty worktree)"
+publish = false
+
+# Standalone crate: the empty [workspace] table detaches this crate from any
+# parent workspace (the root Cargo workspace lands on a separate branch, and
+# this crate must not join it).
+[workspace]
+
+[[bin]]
+name = "bench-gen"
+path = "src/main.rs"
+
+[dependencies]
