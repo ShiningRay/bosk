@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::operation::Operation;
 use crate::request::BatchRequest;
+use crate::sync::SyncOutcome;
 
 /// 单条批量结果状态（docs/plan.md §10.4）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,7 +17,7 @@ pub enum BatchStatus {
         /// 已脱敏的错误摘要。
         error: String,
     },
-    /// 预检默认跳过或操作占位（如 Sync）跳过。
+    /// 预检默认跳过（含 dirty / no_upstream / in_progress 等）跳过。
     Skipped {
         /// 跳过原因（含稳定 code，如 `dirty` / `no_upstream` / `in_progress`）。
         reason: String,
@@ -70,6 +71,8 @@ pub struct BatchOutcome {
     pub duration: Duration,
     /// 详细日志（git 输出/进度/执行过的命令；已脱敏 URL userinfo）。
     pub log: String,
+    /// Quick Sync 专项结果（`Operation::Sync` 时有值；其他操作为 `None`）。
+    pub sync: Option<SyncOutcome>,
 }
 
 impl BatchOutcome {
@@ -141,7 +144,10 @@ impl BatchReport {
         for outcome in &self.outcomes {
             let repo = outcome.repo.to_string_lossy();
             let operation = outcome.operation.to_string();
-            let result = outcome.status.label();
+            let result = outcome
+                .sync
+                .as_ref()
+                .map_or_else(|| outcome.status.label(), |sync| sync.classification.label());
             let duration = format_duration_ms(outcome.duration);
             let summary = single_line(&outcome.status.summary());
             out.push_str(&csv_field(&repo));
@@ -191,6 +197,7 @@ mod tests {
             status,
             duration,
             log: String::new(),
+            sync: None,
         }
     }
 

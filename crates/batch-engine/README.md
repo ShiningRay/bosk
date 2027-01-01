@@ -1,12 +1,20 @@
 # batch-engine
 
-Bosk 批量操作引擎核心（docs/plan.md §10.4 / issue #51，纯逻辑，无 UI）。
+Bosk 批量操作引擎核心（docs/plan.md §10.4 / issue #51 + §10.5 / issue #52，纯逻辑，无 UI）。
 
 ## 能力
 
 - **Operation 精确命令计划**：`Fetch` / `Pull { strategy }`（`FfOnly` /
-  `Rebase` / `Merge`）/ `Push { force_with_lease }` / `Sync`（#52 占位）/
+  `Rebase` / `Merge`）/ `Push { force_with_lease }` / `Sync`（Quick Sync）/
   `Status` / `Stash`；`Operation::plan()` 返回与实际执行同构的 argv 序列。
+- **Quick Sync 守护状态机**（§10.5）：单仓 `sync_repo` / `continue_sync` /
+  `abort_sync` 与批量 `Operation::Sync` 两个入口。显式序列：脏工作区 →
+  `git stash push -u -m "autobak:<时间戳>"`（命名 stash，标识/消息持久化到
+  gitdir 状态文件）→ `pull --rebase` → 仅当 rebase 干净完成且本地领先才
+  `push`（被拒 `fetch` → `rebase` 重试最多 2 次，绝不 force）→ `stash pop`。
+  rebase 冲突不 pop stash 并标记 `Conflict`（交冲突面板）；pop 冲突 stash 保留。
+  结果分类：`synced` / `fast-forwarded` / `rebased` / `conflict` /
+  `skipped-dirty` / `skipped-no-upstream` / `auth-failed` / `push-rejected` 等。
 - **预检分类器**：真实 git 检测 `dirty`（untracked/modified）、
   `detached_head`、`in_progress`（`rebase-merge`、`rebase-apply`、
   `MERGE_HEAD`、`CHERRY_PICK_HEAD`、`REVERT_HEAD`、`BISECT_LOG`、
@@ -30,7 +38,9 @@ Bosk 批量操作引擎核心（docs/plan.md §10.4 / issue #51，纯逻辑，�
 2. `--force-with-lease` 只出现在显式 `Push { force_with_lease: true }` 或
    逐仓 `with_force_with_lease(repo)` 的任务上，绝不隐式开启；
 3. 引擎只预检/执行 `BatchRequest::tasks` 里的仓库，绝不根据扫描结果或
-   `RepoGroup` 扩展选择集。
+   `RepoGroup` 扩展选择集；
+4. Quick Sync 绝不 force、不删分支；rebase 冲突时绝不 pop stash；stash 永远
+   以 `autobak:<时间戳>` 命名可寻回，状态持久化到 `<gitdir>/bosk-sync-state`。
 
 ## 验证
 

@@ -33,7 +33,7 @@ pub enum BatchEvent {
         /// 任务总数。
         total: usize,
     },
-    /// 单个任务完成预检（含决策与 dry-run 命令；跳过/失败/占位随后会有
+    /// 单个任务完成预检（含决策与 dry-run 命令；跳过/失败随后会有
     /// `Finished`，可运行任务会在真正启动时收到 `Started`）。
     Prechecked {
         /// 预检行（即 dry-run 报告的对应行）。
