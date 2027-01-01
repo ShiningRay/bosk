@@ -14,3 +14,8 @@ imara-diff = "=0.2.0"
 [dev-dependencies]
 # 集成测试用临时 git 仓库（真 git 实跑，不 mock）。
 tempfile = "=3.27.0"
+
+[[test]]
+name = "staging_golden_500"
+path = "tests/staging_golden_500.rs"
+harness = false

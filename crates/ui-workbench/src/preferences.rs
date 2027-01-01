@@ -1,8 +1,9 @@
 //! Preferences 面板（issue #63 / docs/plan.md §10.13，需求⑪）。
 //!
 //! 基于 gpui-kit 1.2.0 自带的 `setting` 框架（侧栏分组页签 + 内置搜索 +
-//! 页级「恢复默认」），页签：General / Git / Accounts & Profiles（P2 占位）/
-//! External Tools / Appearance / Repository / Advanced。
+//! 页级「恢复默认」），页签：General / Git / Accounts & Profiles（GitHub 账号
+//! 连接 #65 + Profiles/SSH 占位）/ External Tools / Appearance / Repository /
+//! Advanced。
 //!
 //! - 每个字段经 [`SettingField`] 的 get/set 闭包直接读写
 //!   [`SettingsGlobal`]（`cx.global`）：get 读合并后的有效值，
@@ -17,6 +18,8 @@
 //! 或标签条上的 Preferences 按钮 → [`open_preferences`]。
 
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -34,6 +37,13 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, px, rgb,
 };
 use serde_json::{Value, json};
+
+use github::{
+    AuthMethod, AuthenticatedUser, DEFAULT_DEVICE_FLOW_SCOPES, DeviceFlow, DeviceFlowError,
+    DeviceFlowPoll, GhCli, GitHubError, GitHubHost, KeyringTokenStore, SecretToken,
+    connect_with_device_token, connect_with_gh_cli, connect_with_pat, delete_host_token,
+    resolve_client_id_from_env,
+};
 
 use crate::settings::{
     CustomCommand, EXPORT_SANITIZATION_NOTE, SettingsStore, default_value_for_key,
@@ -816,16 +826,803 @@ fn git_page() -> SettingPage {
     ])
 }
 
+// ---------------------------------------------------------------------------
+// Accounts & Profiles · GitHub 账号（issue #65）
+// ---------------------------------------------------------------------------
+
+/// Accounts 页运行时状态（仅进程内；token / device_code 绝不写 settings JSON）。
+#[derive(Default)]
+pub struct GitHubAccountsUiState {
+    /// 操作代数：取消/断开/重新发起时递增，旧后台任务回写时据此丢弃结果。
+    pub generation: u64,
+    pub busy: bool,
+    pub device_flow: Option<DeviceFlowUi>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+/// Device Flow 进行中的 UI 状态（device_code 只留在内存）。
+pub struct DeviceFlowUi {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub status: String,
+    pub device_code: SecretToken,
+    pub host: GitHubHost,
+    pub client_id: String,
+    pub interval_secs: u64,
+    pub expires_in_secs: u64,
+}
+
+/// 挂到 `App` 的 Accounts 运行时状态；首次渲染时懒注册。
+#[derive(Default)]
+pub struct GitHubAccountsUi {
+    pub state: Arc<Mutex<GitHubAccountsUiState>>,
+}
+
+impl Global for GitHubAccountsUi {}
+
+struct PatInputState {
+    input: Entity<InputState>,
+}
+
+fn accounts_state(cx: &mut App) -> Arc<Mutex<GitHubAccountsUiState>> {
+    if !cx.has_global::<GitHubAccountsUi>() {
+        cx.set_global(GitHubAccountsUi::default());
+    }
+    cx.global::<GitHubAccountsUi>().state.clone()
+}
+
+fn with_accounts_state<R>(cx: &mut App, update: impl FnOnce(&mut GitHubAccountsUiState) -> R) -> R {
+    let state = accounts_state(cx);
+    let mut guard = state.lock().expect("accounts state mutex poisoned");
+    update(&mut guard)
+}
+
+fn github_host_from_settings(cx: &App) -> Result<GitHubHost, GitHubError> {
+    GitHubHost::parse(&resolved_str(cx, keys::GITHUB_HOST))
+}
+
+fn github_client_id_from_settings(cx: &App) -> Result<String, GitHubError> {
+    let configured = resolved_str(cx, keys::GITHUB_CLIENT_ID);
+    resolve_client_id_from_env(&configured)
+}
+
+/// 已连接状态文案（login 仅来自 settings 元数据；token 始终在 keychain）。
+fn github_connected_status(login: &str, auth_method: &str, host: &str) -> Option<String> {
+    let login = login.trim();
+    if login.is_empty() {
+        return None;
+    }
+    let method = AuthMethod::parse(auth_method)
+        .map(AuthMethod::label)
+        .unwrap_or("未知认证方式");
+    Some(format!(
+        "已连接：{login}（{method}）· host {host} · token 存于 OS keychain（service={}，account=host）",
+        github::GITHUB_KEYCHAIN_SERVICE
+    ))
+}
+
+fn set_github_error_without_operation(cx: &mut App, message: impl Into<String>) {
+    let message = message.into();
+    with_accounts_state(cx, |state| {
+        state.error = Some(message);
+        state.notice = None;
+    });
+    cx.refresh_windows();
+}
+
+/// 开始一次新的连接操作：递增代数、置 busy、清旧错误；已有操作时返回 `None`。
+fn begin_github_operation(cx: &mut App, message: &str) -> Option<u64> {
+    let generation = with_accounts_state(cx, |state| {
+        if state.busy {
+            return None;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.busy = true;
+        state.error = None;
+        state.notice = Some(message.to_string());
+        state.device_flow = None;
+        Some(state.generation)
+    });
+    if generation.is_some() {
+        cx.refresh_windows();
+    }
+    generation
+}
+
+fn finish_github_error(cx: &mut App, generation: u64, message: impl Into<String>) {
+    let message = message.into();
+    with_accounts_state(cx, |state| {
+        if state.generation != generation {
+            return;
+        }
+        state.busy = false;
+        state.device_flow = None;
+        state.notice = None;
+        state.error = Some(message);
+    });
+    cx.refresh_windows();
+}
+
+fn finish_github_connected(
+    cx: &mut App,
+    generation: u64,
+    user: &AuthenticatedUser,
+    method: AuthMethod,
+    host_name: &str,
+) {
+    let still_active = with_accounts_state(cx, |state| state.generation == generation);
+    if !still_active {
+        return;
+    }
+    // 只写元数据到 settings JSON；token 已在前一步存入 OS keychain。
+    save_user_setting(keys::GITHUB_HOST, json!(host_name), cx);
+    save_user_setting(keys::GITHUB_LOGIN, json!(user.login), cx);
+    save_user_setting(keys::GITHUB_AUTH_METHOD, json!(method.as_str()), cx);
+    with_accounts_state(cx, |state| {
+        if state.generation != generation {
+            return;
+        }
+        state.busy = false;
+        state.device_flow = None;
+        state.error = None;
+        state.notice = Some(format!(
+            "已连接 GitHub 账号 {}（{}）",
+            user.login,
+            method.label()
+        ));
+    });
+    cx.refresh_windows();
+}
+
+fn finish_github_error_async(cx: &mut gpui_kit::AsyncApp, generation: u64, message: String) {
+    cx.update(move |cx| finish_github_error(cx, generation, message));
+}
+
+fn update_device_flow_status(cx: &mut App, generation: u64, status: String) {
+    let updated = with_accounts_state(cx, |state| {
+        if state.generation != generation {
+            return false;
+        }
+        let Some(flow) = state.device_flow.as_mut() else {
+            return false;
+        };
+        flow.status = status;
+        true
+    });
+    if updated {
+        cx.refresh_windows();
+    }
+}
+
+fn update_device_flow_status_async(cx: &mut gpui_kit::AsyncApp, generation: u64, status: String) {
+    cx.update(move |cx| update_device_flow_status(cx, generation, status));
+}
+
+fn connect_github_pat(cx: &mut App, token_text: String) {
+    let token_text = token_text.trim().to_string();
+    if token_text.is_empty() {
+        set_github_error_without_operation(cx, "请输入 Fine-grained PAT（不能为空）");
+        return;
+    }
+    let host = match github_host_from_settings(cx) {
+        Ok(host) => host,
+        Err(err) => {
+            set_github_error_without_operation(cx, err.to_string());
+            return;
+        }
+    };
+    let Some(generation) =
+        begin_github_operation(cx, "正在校验 PAT（GET /user）并写入 OS keychain…")
+    else {
+        return;
+    };
+    let host_name = host.name.clone();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let store = KeyringTokenStore::new();
+                connect_with_pat(&store, &host, SecretToken::new(token_text))
+            })
+            .await;
+        cx.update(move |cx| match result {
+            Ok(user) => finish_github_connected(cx, generation, &user, AuthMethod::Pat, &host_name),
+            Err(err) => finish_github_error(cx, generation, err.to_string()),
+        });
+    })
+    .detach();
+}
+
+fn connect_github_from_gh_cli(cx: &mut App) {
+    let host = match github_host_from_settings(cx) {
+        Ok(host) => host,
+        Err(err) => {
+            set_github_error_without_operation(cx, err.to_string());
+            return;
+        }
+    };
+    let Some(generation) =
+        begin_github_operation(cx, "正在从 gh CLI 读取 token（`gh auth token`）并校验…")
+    else {
+        return;
+    };
+    let host_name = host.name.clone();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let store = KeyringTokenStore::new();
+                connect_with_gh_cli(&store, &host, &GhCli::new())
+            })
+            .await;
+        cx.update(move |cx| match result {
+            Ok(user) => {
+                finish_github_connected(cx, generation, &user, AuthMethod::GhCli, &host_name)
+            }
+            Err(err) => finish_github_error(cx, generation, err.to_string()),
+        });
+    })
+    .detach();
+}
+
+fn cancel_github_device_flow(cx: &mut App) {
+    with_accounts_state(cx, |state| {
+        state.generation = state.generation.wrapping_add(1);
+        state.busy = false;
+        state.device_flow = None;
+        state.error = None;
+        state.notice = Some("已取消 Device Flow 登录".to_string());
+    });
+    cx.refresh_windows();
+}
+
+fn disconnect_github(cx: &mut App) {
+    let host = match github_host_from_settings(cx) {
+        Ok(host) => host,
+        Err(err) => {
+            set_github_error_without_operation(cx, err.to_string());
+            return;
+        }
+    };
+    let generation = with_accounts_state(cx, |state| {
+        state.generation = state.generation.wrapping_add(1);
+        state.busy = true;
+        state.device_flow = None;
+        state.error = None;
+        state.notice = Some("正在从 OS keychain 删除 token…".to_string());
+        state.generation
+    });
+    cx.refresh_windows();
+    let host_name = host.name.clone();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let store = KeyringTokenStore::new();
+                delete_host_token(&store, &host)
+            })
+            .await;
+        cx.update(move |cx| match result {
+            Ok(()) => {
+                let still_active = with_accounts_state(cx, |state| state.generation == generation);
+                if !still_active {
+                    return;
+                }
+                save_user_setting(keys::GITHUB_LOGIN, json!(""), cx);
+                save_user_setting(keys::GITHUB_AUTH_METHOD, json!(""), cx);
+                with_accounts_state(cx, |state| {
+                    if state.generation != generation {
+                        return;
+                    }
+                    state.busy = false;
+                    state.device_flow = None;
+                    state.error = None;
+                    state.notice = Some(format!(
+                        "已断开 GitHub 账号（host={host_name} 的 keychain token 已删除）"
+                    ));
+                });
+                cx.refresh_windows();
+            }
+            Err(err) => finish_github_error(cx, generation, err.to_string()),
+        });
+    })
+    .detach();
+}
+
+fn start_github_device_flow(cx: &mut App) {
+    let host = match github_host_from_settings(cx) {
+        Ok(host) => host,
+        Err(err) => {
+            set_github_error_without_operation(cx, err.to_string());
+            return;
+        }
+    };
+    let client_id = match github_client_id_from_settings(cx) {
+        Ok(client_id) => client_id,
+        Err(err) => {
+            set_github_error_without_operation(cx, err.to_string());
+            return;
+        }
+    };
+    let Some(generation) = begin_github_operation(cx, "正在请求 GitHub Device Flow 设备码…")
+    else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let host_for_start = host.clone();
+        let client_id_for_start = client_id.clone();
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let flow = DeviceFlow::new(
+                    host_for_start,
+                    client_id_for_start,
+                    DEFAULT_DEVICE_FLOW_SCOPES,
+                )?;
+                flow.start()
+            })
+            .await;
+        cx.update(move |cx| match result {
+            Ok(start) => {
+                let still_active = with_accounts_state(cx, |state| state.generation == generation);
+                if !still_active {
+                    return;
+                }
+                let open_url = start
+                    .verification_uri_complete
+                    .clone()
+                    .unwrap_or_else(|| start.verification_uri.clone());
+                let interval = start.interval.max(1);
+                let expires_in = start.expires_in;
+                with_accounts_state(cx, |state| {
+                    state.notice = None;
+                    state.error = None;
+                    state.busy = true;
+                    state.device_flow = Some(DeviceFlowUi {
+                        user_code: start.user_code.clone(),
+                        verification_uri: start.verification_uri.clone(),
+                        verification_uri_complete: start.verification_uri_complete.clone(),
+                        status: format!("等待在浏览器中完成授权（每 {interval}s 轮询一次）…"),
+                        device_code: start.device_code.clone(),
+                        host: host.clone(),
+                        client_id: client_id.clone(),
+                        interval_secs: interval,
+                        expires_in_secs: expires_in,
+                    });
+                });
+                cx.refresh_windows();
+                cx.open_url(&open_url);
+                spawn_github_device_flow_poll(
+                    cx,
+                    generation,
+                    host,
+                    client_id,
+                    start.device_code,
+                    interval,
+                    expires_in,
+                );
+            }
+            Err(err) => finish_github_error(cx, generation, err.to_string()),
+        });
+    })
+    .detach();
+}
+
+fn spawn_github_device_flow_poll(
+    cx: &mut App,
+    generation: u64,
+    host: GitHubHost,
+    client_id: String,
+    device_code: SecretToken,
+    initial_interval: u64,
+    expires_in: u64,
+) {
+    cx.spawn(async move |cx| {
+        let mut interval = initial_interval.max(1);
+        let mut elapsed = 0u64;
+        let mut polls = 0u32;
+        loop {
+            let active = cx.update(|cx| {
+                with_accounts_state(cx, |state| {
+                    state.generation == generation && state.device_flow.is_some()
+                })
+            });
+            if !active {
+                return;
+            }
+            if elapsed >= expires_in {
+                finish_github_error_async(
+                    cx,
+                    generation,
+                    GitHubError::DeviceFlow(DeviceFlowError::Timeout {
+                        waited_secs: elapsed,
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            let step = interval.min(expires_in - elapsed);
+            if step < interval {
+                cx.background_executor()
+                    .timer(Duration::from_secs(step))
+                    .await;
+                finish_github_error_async(
+                    cx,
+                    generation,
+                    GitHubError::DeviceFlow(DeviceFlowError::Timeout {
+                        waited_secs: expires_in,
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_secs(step))
+                .await;
+            elapsed += step;
+            let active = cx.update(|cx| {
+                with_accounts_state(cx, |state| {
+                    state.generation == generation && state.device_flow.is_some()
+                })
+            });
+            if !active {
+                return;
+            }
+            let host_for_poll = host.clone();
+            let client_id_for_poll = client_id.clone();
+            let code_for_poll = device_code.clone();
+            let poll_result = cx
+                .background_executor()
+                .spawn(async move {
+                    let flow = DeviceFlow::new(
+                        host_for_poll,
+                        client_id_for_poll,
+                        DEFAULT_DEVICE_FLOW_SCOPES,
+                    )?;
+                    flow.poll_once(&code_for_poll)
+                })
+                .await;
+            polls += 1;
+            match poll_result {
+                Ok(DeviceFlowPoll::Pending) => {
+                    let remaining = expires_in.saturating_sub(elapsed);
+                    update_device_flow_status_async(
+                        cx,
+                        generation,
+                        format!("等待授权…（已轮询 {polls} 次，剩余约 {remaining}s）"),
+                    );
+                }
+                Ok(DeviceFlowPoll::SlowDown) => {
+                    interval = interval.saturating_add(github::SLOW_DOWN_INCREMENT_SECS);
+                    update_device_flow_status_async(
+                        cx,
+                        generation,
+                        format!("GitHub 要求降低轮询频率（slow_down），间隔调整为 {interval}s"),
+                    );
+                }
+                Ok(DeviceFlowPoll::Authorized(token)) => {
+                    update_device_flow_status_async(
+                        cx,
+                        generation,
+                        "已授权，正在校验并保存 token 到 OS keychain…".to_string(),
+                    );
+                    let host_for_connect = host.clone();
+                    let connect_result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let store = KeyringTokenStore::new();
+                            connect_with_device_token(&store, &host_for_connect, token)
+                        })
+                        .await;
+                    match connect_result {
+                        Ok(user) => {
+                            let host_name = host.name.clone();
+                            cx.update(move |cx| {
+                                finish_github_connected(
+                                    cx,
+                                    generation,
+                                    &user,
+                                    AuthMethod::DeviceFlow,
+                                    &host_name,
+                                );
+                            });
+                        }
+                        Err(err) => {
+                            finish_github_error_async(cx, generation, err.to_string());
+                        }
+                    }
+                    return;
+                }
+                Err(err) => {
+                    finish_github_error_async(cx, generation, err.to_string());
+                    return;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+fn github_account_status_item() -> SettingItem {
+    SettingItem::render(|_, _, cx| {
+        let host_input = resolved_str(cx, keys::GITHUB_HOST);
+        let login = resolved_str(cx, keys::GITHUB_LOGIN);
+        let auth_method = resolved_str(cx, keys::GITHUB_AUTH_METHOD);
+        let (busy, device_flow, error, notice) = with_accounts_state(cx, |state| {
+            (
+                state.busy,
+                state.device_flow.as_ref().map(|flow| {
+                    (
+                        flow.user_code.clone(),
+                        flow.verification_uri.clone(),
+                        flow.verification_uri_complete.clone(),
+                        flow.status.clone(),
+                    )
+                }),
+                state.error.clone(),
+                state.notice.clone(),
+            )
+        });
+        let muted = cx.theme().muted_foreground;
+        let connected = github_connected_status(&login, &auth_method, &host_input);
+        let status_line = match &connected {
+            Some(line) => line.clone(),
+            None => {
+                let host_label = if host_input.trim().is_empty() {
+                    "(未配置)".to_string()
+                } else {
+                    host_input.trim().to_string()
+                };
+                format!("未连接：host {host_label} 上尚未登录 GitHub 账号。")
+            }
+        };
+        let mut column = v_flex()
+            .gap_2()
+            .w_full()
+            .child(div().text_sm().child("GitHub 账号连接状态"))
+            .child(div().text_sm().child(SharedString::from(status_line)));
+        if let Some(error) = error {
+            column = column.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xf87171))
+                    .child(SharedString::from(format!("错误：{error}"))),
+            );
+        }
+        if let Some(notice) = notice {
+            column = column.child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(SharedString::from(notice)),
+            );
+        }
+        if let Some((user_code, verification_uri, verification_uri_complete, status)) = device_flow {
+            let open_url =
+                verification_uri_complete.unwrap_or_else(|| verification_uri.clone());
+            column = column.child(
+                v_flex()
+                    .gap_1()
+                    .w_full()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(SharedString::from(format!("Device Flow 一次性代码：{user_code}"))),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(SharedString::from(format!(
+                                "在浏览器打开 {verification_uri} 并输入上面的代码（已尝试自动打开）。"
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(SharedString::from(status)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("github-device-open-browser")
+                                    .label("打开浏览器")
+                                    .small()
+                                    .outline()
+                                    .on_click(move |_, _, cx: &mut App| cx.open_url(&open_url)),
+                            )
+                            .child(
+                                Button::new("github-device-cancel")
+                                    .label("取消")
+                                    .ghost()
+                                    .small()
+                                    .on_click(|_, _, cx: &mut App| cancel_github_device_flow(cx)),
+                            ),
+                    ),
+            );
+        }
+        if !login.trim().is_empty() {
+            column = column.child(
+                Button::new("github-disconnect")
+                    .label("断开 GitHub 账号")
+                    .small()
+                    .outline()
+                    .disabled(busy)
+                    .on_click(|_, _, cx: &mut App| disconnect_github(cx)),
+            );
+        }
+        column.into_any_element()
+    })
+    .id("github-account-status")
+    .keywords(["GitHub", "账号", "连接", "断开", "keychain", "login"])
+}
+
+fn github_device_flow_item() -> SettingItem {
+    SettingItem::render(|_, _, cx| {
+        let busy = with_accounts_state(cx, |state| state.busy);
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_1()
+            .w_full()
+            .child(div().text_sm().child("OAuth 2.0 Device Flow"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(
+                        "浏览器授权：显示 user_code、打开浏览器并轮询（authorization_pending / slow_down / \
+                         expired_token / access_denied 全状态机，默认 900s 过期）。需 OAuth App client_id 且已启用 Device Flow；\
+                         scope 为 repo read:user。",
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("github-device-connect")
+                            .label("使用 Device Flow 连接")
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .on_click(|_, _, cx: &mut App| start_github_device_flow(cx)),
+                    ),
+            )
+            .into_any_element()
+    })
+    .id("github-account-device-flow")
+    .keywords(["GitHub", "Device Flow", "OAuth", "user_code", "浏览器"])
+}
+
+fn github_pat_item() -> SettingItem {
+    SettingItem::render(|_, window, cx| {
+        let busy = with_accounts_state(cx, |state| state.busy);
+        let muted = cx.theme().muted_foreground;
+        let input_state = window.use_keyed_state(
+            "accounts-github-pat-input",
+            cx,
+            |window, cx| {
+                let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+                PatInputState { input }
+            },
+        );
+        let input_entity = input_state.read(cx).input.clone();
+        let click_state = input_state.clone();
+        v_flex()
+            .gap_1()
+            .w_full()
+            .child(div().text_sm().child("Fine-grained PAT"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(
+                        "输入后经 GET /user 校验并保存：token 只写入 OS keychain，绝不进入 settings JSON / 日志；\
+                         UI 输入框在提交后立即清空。network 校验失败时显示错误原因（不含 token）。",
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Input::new(&input_entity).w(px(300.0)))
+                    .child(
+                        Button::new("github-pat-connect")
+                            .label("验证并保存")
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .on_click(move |_, window, cx: &mut App| {
+                                let input_entity = click_state.read(cx).input.clone();
+                                let raw = input_entity.read(cx).value().to_string();
+                                input_entity.update(cx, |input, cx| {
+                                    input.set_value(SharedString::default(), window, cx)
+                                });
+                                connect_github_pat(cx, raw);
+                            }),
+                    ),
+            )
+            .into_any_element()
+    })
+    .id("github-account-pat")
+    .keywords(["GitHub", "PAT", "token", "Fine-grained", "keychain"])
+}
+
+fn github_gh_cli_item() -> SettingItem {
+    SettingItem::render(|_, _, cx| {
+        let busy = with_accounts_state(cx, |state| state.busy);
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_1()
+            .w_full()
+            .child(div().text_sm().child("复用 gh CLI 已登录 token"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(
+                        "调用本机 `gh auth token`（子进程；不打印 token、失败不回显输出），再 GET /user 校验并存入 OS keychain。\
+                         需要本机已安装 gh 并执行过 `gh auth login`。",
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("github-gh-cli-import")
+                            .label("从 gh CLI 导入 token")
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .on_click(|_, _, cx: &mut App| connect_github_from_gh_cli(cx)),
+                    ),
+            )
+            .into_any_element()
+    })
+    .id("github-account-gh-cli")
+    .keywords(["GitHub", "gh", "CLI", "token", "导入"])
+}
+
 fn accounts_page() -> SettingPage {
     SettingPage::new("Accounts & Profiles")
         .description(
-            "P2 占位：Profiles、托管平台账号与 SSH 密钥管理在后续版本实现（plan.md §10.13）。",
+            "GitHub 账号连接（#65：OAuth Device Flow / Fine-grained PAT / gh CLI；\
+             token 只存 OS keychain，settings JSON 只存 host/login 元数据）；Profiles 与 SSH 密钥管理仍为 P2 占位。",
         )
-        .groups([SettingGroup::new().title("占位（P2）").items([
-            placeholder_item_profiles(),
-            placeholder_item_hosts(),
-            placeholder_item_ssh(),
-        ])])
+        .groups([
+            SettingGroup::new().title("GitHub 账号").items([
+                github_account_status_item(),
+                github_device_flow_item(),
+                github_pat_item(),
+                github_gh_cli_item(),
+            ]),
+            SettingGroup::new()
+                .title("GitHub host 与 OAuth App")
+                .items([
+                    string_item(
+                        keys::GITHUB_HOST,
+                        "GitHub Host",
+                        "`github.com` 或 GitHub Enterprise 主机名（如 `ghe.example.com`，可带端口）。\
+                         GHE 使用 `https://<host>/api/v3`（REST）与 `https://<host>/api/graphql`（GraphQL）。",
+                    ),
+                    string_item(
+                        keys::GITHUB_CLIENT_ID,
+                        "OAuth App client_id",
+                        "Device Flow 需要已启用 Device Flow 的 OAuth App client_id（非机密；非 client_secret）；\
+                         留空则读取环境变量 `BOSK_GITHUB_CLIENT_ID`。仓库不内置真实 OAuth App，未配置时无法发起 Device Flow。",
+                    ),
+                ]),
+            SettingGroup::new().title("占位（P2）").items([
+                placeholder_item_profiles(),
+                placeholder_item_ssh(),
+            ]),
+        ])
 }
 
 fn placeholder_item_profiles() -> SettingItem {
@@ -833,14 +1630,6 @@ fn placeholder_item_profiles() -> SettingItem {
         "placeholder-profiles",
         "Profiles",
         "身份 / 集成 / 标签按 profile 隔离（GitKraken 风格）。",
-    )
-}
-
-fn placeholder_item_hosts() -> SettingItem {
-    placeholder_button_item(
-        "placeholder-hosts",
-        "托管平台账号",
-        "GitHub / GitLab / Bitbucket / Azure DevOps 登录；token 只存 OS keychain，绝不入 JSON。",
     )
 }
 
@@ -1091,5 +1880,18 @@ mod tests {
         ] {
             assert!(scoped.contains(&key), "{key} must be repo-scoped");
         }
+    }
+
+    #[test]
+    fn github_account_status_text_uses_metadata_only() {
+        assert_eq!(github_connected_status("", "pat", "github.com"), None);
+        let line = github_connected_status("octocat", "device_flow", "ghe.example.com").unwrap();
+        assert!(line.contains("octocat"), "{line}");
+        assert!(line.contains("OAuth Device Flow"), "{line}");
+        assert!(line.contains("ghe.example.com"), "{line}");
+        assert!(line.contains("OS keychain"), "{line}");
+        // 未知认证方式不 panic，回退标签。
+        let unknown = github_connected_status("octocat", "future_method", "github.com").unwrap();
+        assert!(unknown.contains("未知认证方式"), "{unknown}");
     }
 }

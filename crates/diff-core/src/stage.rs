@@ -224,6 +224,9 @@ impl<'a> PatchBuilder<'a> {
     /// 整文件 patch：全部 hunk + 文件级元数据（rename/mode/新文件/删除文件）。
     pub fn build_whole_file(&self) -> Result<Option<BuiltPatch>, StageError> {
         self.ensure_text()?;
+        if has_dirty_submodule_hunk(self.file) {
+            return Ok(None);
+        }
         let has_content = self.file.hunks.iter().any(hunk_has_changes);
         let has_metadata = self.file.is_new_file
             || self.file.is_deleted
@@ -261,6 +264,9 @@ impl<'a> PatchBuilder<'a> {
     /// 整 hunk 选区 patch：只包含给定 hunk（整段原始行），按原顺序输出。
     pub fn build_hunks(&self, hunk_indices: &[usize]) -> Result<Option<BuiltPatch>, StageError> {
         self.ensure_text()?;
+        if has_dirty_submodule_hunk(self.file) {
+            return Ok(None);
+        }
         for &index in hunk_indices {
             if index >= self.file.hunks.len() {
                 return Err(StageError::BadSelection(format!(
@@ -310,6 +316,9 @@ impl<'a> PatchBuilder<'a> {
     /// 行级选区 patch（兼容原 [`build_staging_patch`] 语义）。
     pub fn build_lines(&self, selection: &FileSelection) -> Result<Option<BuiltPatch>, StageError> {
         self.ensure_text()?;
+        if has_dirty_submodule_hunk(self.file) {
+            return Ok(None);
+        }
         let mut normalized: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for hunk_selection in &selection.hunks {
             let hunk = self
@@ -418,6 +427,18 @@ fn selection_covers_all_changes(
 
 fn hunk_has_changes(hunk: &Hunk) -> bool {
     hunk.lines.iter().any(|line| line.kind != LineKind::Context)
+}
+
+/// A dirty submodule only appears in `git diff` as a synthetic
+/// `Subproject commit <sha>-dirty` pseudo-line. Native git cannot stage that
+/// working-tree dirtiness as a gitlink (there is no commit object to point
+/// at), so every staging request is a no-op and must leave the index intact.
+fn has_dirty_submodule_hunk(file: &FilePatch) -> bool {
+    file.hunks.iter().flat_map(|hunk| &hunk.lines).any(|line| {
+        line.kind == LineKind::Addition
+            && line.content.starts_with("Subproject commit ")
+            && line.content.ends_with("-dirty")
+    })
 }
 
 /// 归约 hunk 的中间表示：保留哪一行、以什么类型保留。
@@ -762,6 +783,7 @@ struct HeaderSpec {
     new_file_mode: Option<u32>,
     similarity: Option<u32>,
     has_hunks: bool,
+    is_gitlink: bool,
 }
 
 impl HeaderSpec {
@@ -802,6 +824,9 @@ impl HeaderSpec {
             Some(target.clone())
         };
         let is_rename = file.is_rename && !file.is_new_file && !full_delete && source != target;
+        let is_gitlink = file.old_mode == Some(0o160000)
+            || file.new_mode == Some(0o160000)
+            || file.new_file_mode == Some(0o160000);
         Self {
             git_old_path,
             git_new_path,
@@ -816,6 +841,7 @@ impl HeaderSpec {
             new_file_mode: file.new_file_mode,
             similarity: file.similarity,
             has_hunks,
+            is_gitlink,
         }
     }
 }
@@ -830,6 +856,14 @@ fn write_file_header(out: &mut Vec<u8>, spec: &HeaderSpec) {
         )
         .as_bytes(),
     );
+
+    // `git apply --cached` needs the mode in an `index` line to update a
+    // gitlink (mode 160000); without it git silently leaves the index entry
+    // unchanged. The abbreviated object ids are informational here: git apply
+    // matches the pre-image hunk text and writes the post-image hunk text.
+    if spec.is_gitlink && !spec.is_new_file && !spec.full_delete && !spec.is_rename {
+        out.extend_from_slice(b"index 0000000..0000000 160000\n");
+    }
 
     if spec.is_new_file {
         let mode = spec.new_file_mode.or(spec.new_mode).unwrap_or(0o100644);
