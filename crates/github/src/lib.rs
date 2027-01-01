@@ -7,6 +7,8 @@
 //!   （`If-None-Match` → 304 复用 body）；rate limit 解析与 403/429 分类。
 //! - [`host`]：GitHub.com 与 GitHub Enterprise 端点（host 级配置）。
 //! - [`models`]：PR 列表/详情、checks 状态的 serde 模型（供 #66 使用）。
+//! - [`pr_ops`]：PR 写操作（创建 / 评论 / 审核 / 行内评论 / suggestion /
+//!   元数据更新 / 合并三策略 / 关闭 / 删除分支）与错误分类（#67）。
 //! - [`store`]：token 只进 OS keychain（keyring 4.2.0，与 git-engine 同后端）；
 //!   settings 只存 host/login 元数据。
 //! - [`secret`]：token 包装（`Debug`/`Display` 脱敏；错误消息兜底替换）。
@@ -23,6 +25,7 @@ pub mod client;
 pub mod error;
 pub mod host;
 pub mod models;
+pub mod pr_ops;
 pub mod secret;
 pub mod store;
 
@@ -43,6 +46,12 @@ pub use models::{
     AuthenticatedUser, BranchRef, CheckRun, CheckRunsResponse, CheckState, CheckStatus,
     CombinedStatusResponse, CommitStatus, Label, Milestone, PrFilter, PrState, PullRequest,
     PullRequestDetail, PullRequestFile, PullRequestFiles, RepositoryRef, User,
+};
+pub use pr_ops::{
+    CommentSide, CreatePullRequest, CreateReviewRequest, InlineCommentRequest, IssueComment,
+    MergeMethod, MergePullRequest, MergeResult, PrErrorKind, ReviewComment, ReviewCommentInput,
+    ReviewEvent, ReviewResponse, UpdatePullRequestMetadata, classify_pr_error,
+    comment_with_suggestion, describe_pr_error, suggestion_block,
 };
 pub use secret::SecretToken;
 pub use store::{
