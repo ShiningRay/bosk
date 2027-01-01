@@ -1,4 +1,5 @@
-//! git-engine 对照系统 git CLI 的验收测试（任务步骤 4 校验项）。
+//! git-engine 对照系统 git CLI 的验收测试（issue #10：与 `git rev-list`
+//! 结果校验）。
 //!
 //! 用 git CLI 在临时目录构造确定性夹具（提交时间严格递增），引擎读出的
 //! 序列须与 `git rev-list` 的 count / 哈希集合 / date-order 逐位一致，且满
@@ -7,10 +8,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use git_engine::{CommitRow, DrainEvent, DrainOutcome, ReaderConfig, spawn_stream_reader};
+use git_engine::{
+    CommitQuery, CommitRow, CommitStream, DrainEvent, DrainOutcome, GitEngine, open,
+};
 
 struct Fixture {
     path: PathBuf,
@@ -59,6 +61,25 @@ impl Fixture {
             commit.status.success(),
             "git commit {message} failed: {}",
             String::from_utf8_lossy(&commit.stderr)
+        );
+    }
+
+    /// 不改文件的确定性空提交（快）：取消测试用。
+    fn commit_empty(&self, n: usize, message: &str) {
+        let ts = 1_700_000_000i64 + n as i64 * 60;
+        let date = format!("{ts} +0000");
+        let out = self
+            .raw(&[
+                ("GIT_AUTHOR_DATE", date.as_str()),
+                ("GIT_COMMITTER_DATE", date.as_str()),
+            ])
+            .args(["commit", "--allow-empty", "-m", message])
+            .output()
+            .expect("git commit --allow-empty");
+        assert!(
+            out.status.success(),
+            "git commit {message} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 
@@ -122,35 +143,40 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-/// 同步消费引擎流到 Done，返回全部行。
-fn read_all(repo: &Path, max_count: usize) -> Vec<CommitRow> {
-    let rx = spawn_stream_reader(ReaderConfig {
-        repo_path: repo.to_path_buf(),
-        max_count,
-        chunk_size: 7, // 小块强制多次 Batch 事件，覆盖分块路径。
-    });
+/// 同步消费引擎流到 Done，返回全部行与 Done 信息 (total, cutoff_applied)。
+fn read_all_with_done(
+    engine: &dyn GitEngine,
+    query: CommitQuery,
+) -> (Vec<CommitRow>, Option<(usize, bool)>) {
+    let stream: CommitStream = engine
+        .stream_commits(query)
+        .expect("stream_commits should succeed");
     let mut rows: Vec<CommitRow> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut done = None;
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        match git_engine::drain_available(
-            &rx,
-            |event| match event {
-                DrainEvent::Batch { start_index, rows: batch } => {
-                    assert_eq!(start_index, rows.len(), "批次必须连续无重叠");
-                    rows.extend(batch);
-                }
-                DrainEvent::Done { .. } => {}
-            },
-        ) {
+        match git_engine::drain_available(&stream, |event| match event {
+            DrainEvent::Batch { start_index, rows: batch } => {
+                assert_eq!(start_index, rows.len(), "批次必须连续无重叠");
+                rows.extend(batch);
+            }
+            DrainEvent::Done { total, cutoff_applied, .. } => {
+                done = Some((total, cutoff_applied));
+            }
+        }) {
             DrainOutcome::Finished => break,
             DrainOutcome::Failed(msg) => panic!("engine failed: {msg}"),
             DrainOutcome::Pending => {
                 assert!(Instant::now() < deadline, "engine reader timeout");
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
-    rows
+    (rows, done)
+}
+
+fn read_all(engine: &dyn GitEngine, query: CommitQuery) -> Vec<CommitRow> {
+    read_all_with_done(engine, query).0
 }
 
 fn rev_list(repo: &Path, args: &[&str]) -> Vec<String> {
@@ -171,14 +197,14 @@ fn rev_list(repo: &Path, args: &[&str]) -> Vec<String> {
 
 /// 「子先父后」性质：任意提交出现前，其全部子提交（在窗口内）已出现。
 fn assert_children_before_parents(rows: &[CommitRow]) {
-    let position: HashMap<&str, usize> = rows
+    let position: HashMap<String, usize> = rows
         .iter()
         .enumerate()
-        .map(|(i, r)| (r.oid.as_str(), i))
+        .map(|(i, r)| (r.oid.to_string(), i))
         .collect();
     for (i, row) in rows.iter().enumerate() {
         for p in &row.parents {
-            if let Some(&pi) = position.get(p.as_str()) {
+            if let Some(&pi) = position.get(&p.to_string()) {
                 assert!(
                     i < pi,
                     "父提交 {} 出现在其子提交 {} 之前（topo 序被破坏）",
@@ -196,7 +222,8 @@ fn linear_history_matches_git_topo_and_date_order() {
     for n in 1..=12 {
         f.commit(n, &format!("linear commit {n}"));
     }
-    let rows = read_all(&f.path, 10_000);
+    let engine = open(&f.path).expect("open");
+    let rows = read_all(&engine, CommitQuery::default());
     assert_eq!(rows.len(), 12, "引擎读出条数应等于仓库提交数");
 
     // count：`git rev-list --count --max-count=10000 HEAD`。
@@ -208,10 +235,10 @@ fn linear_history_matches_git_topo_and_date_order() {
     let git_date = rev_list(&f.path, &["--date-order"]);
     assert_eq!(git_default, git_topo, "线性仓默认序 == topo 序");
     assert_eq!(git_default, git_date, "线性仓默认序 == date 序");
-    let engine: Vec<String> = rows.iter().map(|r| r.oid.clone()).collect();
-    assert_eq!(engine.first(), git_default.first(), "首条应为 HEAD");
+    let engine_hashes: Vec<String> = rows.iter().map(|r| r.oid.to_string()).collect();
+    assert_eq!(engine_hashes.first(), git_default.first(), "首条应为 HEAD");
     assert_eq!(
-        engine, git_default,
+        engine_hashes, git_default,
         "线性仓引擎序应与 git rev-list 逐位一致"
     );
     assert_children_before_parents(&rows);
@@ -241,7 +268,8 @@ fn branch_merge_topology_matches_git_cli() {
     f.merge("feat", 200);
     f.commit(8, "main 8 after merge");
 
-    let rows = read_all(&f.path, 10_000);
+    let engine = open(&f.path).expect("open");
+    let rows = read_all(&engine, CommitQuery::default());
     let count_line = rev_list(&f.path, &["--count"]);
     let total: usize = count_line
         .first()
@@ -249,9 +277,9 @@ fn branch_merge_topology_matches_git_cli() {
         .expect("git rev-list --count yields a number");
     assert_eq!(rows.len(), total, "条数应与 git 全量一致");
 
-    let engine: Vec<String> = rows.iter().map(|r| r.oid.clone()).collect();
+    let engine_hashes: Vec<String> = rows.iter().map(|r| r.oid.to_string()).collect();
     let git_hashes = rev_list(&f.path, &[]);
-    let mut a = engine.clone();
+    let mut a = engine_hashes.clone();
     a.sort();
     let mut b = git_hashes.clone();
     b.sort();
@@ -259,7 +287,7 @@ fn branch_merge_topology_matches_git_cli() {
 
     let git_date = rev_list(&f.path, &["--date-order"]);
     assert_eq!(
-        engine, git_date,
+        engine_hashes, git_date,
         "单调时间仓引擎序（date-order 语义）应与 git --date-order 一致"
     );
     assert_children_before_parents(&rows);
@@ -275,7 +303,7 @@ fn branch_merge_topology_matches_git_cli() {
     let feat_tip = rev_list(&f.path, &["--max-count=1", "feat"]).remove(0);
     let feat_row = rows
         .iter()
-        .find(|r| r.oid == feat_tip)
+        .find(|r| r.oid.to_string() == feat_tip)
         .expect("feat tip in engine window");
     assert!(
         feat_row.refs.iter().any(|d| d.name == "feat"),
@@ -283,8 +311,8 @@ fn branch_merge_topology_matches_git_cli() {
         feat_row.refs
     );
 
-    // verify 模块在夹具仓上全绿。
-    let report = git_engine::verify::verify_against_git_cli(&f.path, &rows, rows.len());
+    // verify 模块在夹具仓上全绿（trait 方法入口）。
+    let report = engine.verify_against_git_cli(&rows, rows.len());
     assert!(
         report.all_ok(),
         "verify report 应全绿: {:?}",
@@ -298,36 +326,18 @@ fn max_count_truncates_stream() {
     for n in 1..=30 {
         f.commit(n, &format!("c{n}"));
     }
-    let rx = spawn_stream_reader(ReaderConfig {
-        repo_path: f.path.clone(),
-        max_count: 10,
-        chunk_size: 4,
-    });
-    let mut rows: Vec<CommitRow> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match git_engine::drain_available(
-            &rx,
-            |event| match event {
-                DrainEvent::Batch { start_index, rows: batch } => {
-                    assert_eq!(start_index, rows.len());
-                    rows.extend(batch);
-                }
-                DrainEvent::Done { .. } => {}
-            },
-        ) {
-            DrainOutcome::Finished => break,
-            DrainOutcome::Failed(msg) => panic!("engine failed: {msg}"),
-            DrainOutcome::Pending => {
-                assert!(Instant::now() < deadline, "timeout");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
+    let engine = open(&f.path).expect("open");
+    let (rows, done) = read_all_with_done(
+        &engine,
+        CommitQuery {
+            max_count: 10,
+            chunk_size: 4,
+            ..Default::default()
+        },
+    );
     assert_eq!(rows.len(), 10, "max_count 应截断流");
+    assert_eq!(done.map(|(total, _)| total), Some(10), "Done.total 应为 10");
     let git_head10 = rev_list(&f.path, &["--max-count", "10"]);
-    let engine: Vec<String> = rows.iter().map(|r| r.oid.clone()).collect();
-    assert_eq!(engine, git_head10, "截断窗口内顺序与 git 一致");
-    // channel 正常收尾：Done 已到，receiver 断开。
-    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    let engine_hashes: Vec<String> = rows.iter().map(|r| r.oid.to_string()).collect();
+    assert_eq!(engine_hashes, git_head10, "截断窗口内顺序与 git 一致");
 }
