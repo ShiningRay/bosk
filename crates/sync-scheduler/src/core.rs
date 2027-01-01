@@ -581,16 +581,12 @@ fn next_grid_after(
     base.saturating_add(steps.saturating_mul(interval_ms.max(1)))
 }
 
+#[cfg(windows)]
 fn keys_match(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        left.eq_ignore_ascii_case(right)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    left.eq_ignore_ascii_case(right)
+}
+
+#[cfg(not(windows))]
+fn keys_match(left: &str, right: &str) -> bool {
+    left == right
 }
