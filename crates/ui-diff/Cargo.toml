@@ -1,0 +1,16 @@
+[package]
+name = "ui-diff"
+description = "Bosk Phase 0: GPUI Kit Diff view slice — 2k/50k patch loading, Split/Unified toggle, fold/expand, scroll, line-selection staging via diff-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# 独立 bin：ui-diff（不改 crates/app）。
+[dependencies]
+# profiler feature 仅为本测量 bin 打开 GPUI 内置帧叠加
+# （cycle_debug_frame_overlay_mode），gpui 版本仍由 workspace 锁定 =0.3.0。
+gpui = { workspace = true, features = ["profiler"] }
+gpui_platform = { workspace = true }
+gpui-kit = { workspace = true }
+diff-core = { path = "../diff-core" }
