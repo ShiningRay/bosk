@@ -402,6 +402,7 @@ git-client/
 | ⑩ | 可配置定时 fetch 远端（2027-01-01 追加） | §10.12 | **v1.0**（先于 §10.11 定时更新仓库落地：先建定时 fetch 调度与配置基础设施） |
 | ⑪ | 设置 / 偏好设置体系（对标主流 Git GUI 竞品设置，2027-01-01 追加） | §10.13 | **v1.0**（配置存储分层 + Preferences 面板 + 竞品设置项落地） |
 | ⑫ | GitHub 内置集成增强（PR 等，2027-01-01 追加） | §10.14 | **v1.0**（认证 + PR 面板/checks/checkout → 评论审核/合并 → 通知与收件箱） |
+| ⑬ | 提交/标签签名（GPG / SSH）与 GitHub Verified 状态（2027-01-01 追加） | §10.15 | **v1.0**（GPG 为主、SSH 同级可选；本地验证 + GitHub 公钥上传/Verified 徽标） |
 
 **术语（全文统一）**：
 - **Workspace**：一个被扫描的根目录（可加载多个）。
@@ -597,6 +598,50 @@ git-client/
 #### 调研来源（2027-01-01）
 
 - [GitHub Desktop：Viewing a pull request](https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/viewing-a-pull-request-in-github-desktop)；[GitHub Desktop 3.0 发布公告](https://github.blog/jp/2022-04-28-github-desktop-3-0-brings-better-integration-for-your-pull-requests/)；[GitKraken Pull Requests](https://help.gitkraken.com/gitkraken-desktop/pull-requests/)；[Tower Feature Overview](https://www.git-tower.com/features/all-features)；[GitHub OAuth Device Flow](https://docs.github.com/zh/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)；[Checking out pull requests locally](https://docs.github.com/en/enterprise-server@3.23/pull-requests/how-tos/review-pull-requests/checking-out-pull-requests-locally)；[GitDesktop（gh CLI 方案参考）](https://github.com/gmifsud/GitDesktop)。
+
+### 10.15 提交/标签签名（GPG / SSH）与 GitHub Verified 状态（需求⑬，2027-01-01 追加，v1.0）
+
+> 调研来源：GitHub 提交签名验证文档、GitHub REST API（GPG keys / SSH signing keys / commit verification）、GitKraken Commit Signing、Tower Commit & Tag Signing、1Password/SSH signing 实践（来源见本节末）。
+
+#### 事实与约束（已核实）
+
+- GitHub 支持 **GPG / SSH / S/MIME** 三种提交与标签签名验证，徽标为 Verified / Unverified（vigilant mode 默认关；开启后未签名提交显示 Unverified，作者≠提交者时 Partially verified）。**验证在 push 时记录且持久化**：之后 key 轮换/撤销，已 Verified 的历史不变。
+- **Verified 三条件**：(1) 签名可验证（公钥已上传 GitHub 账号）；(2) 提交/签名邮箱与账号已验证邮箱匹配（GPG 还需与 key UID 邮箱一致）；(3) 签名格式标准。S/MIME 无需上传公钥（信任链校验）。
+- **Git 配置键**：`gpg.format`（openpgp/ssh/x509）、`user.signingkey`、`commit.gpgsign`、`tag.gpgsign`、`gpg.program`、`gpg.ssh.program`、`gpg.ssh.allowedSignersFile`；SSH 签名需 Git ≥ 2.34 + OpenSSH ≥ 8.1（8.7 有 bug）；本地校验 SSH 需 allowed_signers 文件（`<email> namespaces="git" <pubkey>`）；`git log --show-signature` / `%G?`（G/B/U/X/Y/R/E/N）。
+- **GitHub REST API**：`POST /user/gpg_keys`（`armored_public_key`，scope `write:gpg_key`）、`GET/DELETE /user/gpg_keys`；`POST /user/ssh_signing_keys`（`key`/`title`，scope `write:ssh_signing_key`）、`GET/DELETE /user/ssh_signing_keys`；提交详情 `commit.verification`（`verified` / `reason` / `verified_at`）。
+- **竞品**：GitKraken Preferences → Commit Signing（GPG key 下拉 + Generate new GPG Key + GPG Program 路径 + Sign commits/tags by default + Copy GPG Public Key）；Tower 支持 GPG 与 SSH（per-repo 覆盖、1Password SSH Agent、签名状态与 key 与 committer 邮箱不匹配警告）；Fork 支持 GPG signing。
+
+#### Bosk 方案（定案）
+
+- **格式裁定**：**GPG（OpenPGP）为主，SSH 签名同级可选（GitHub 支持且更简单，Git ≥ 2.34）**；S/MIME 不在本期；未开启时不改变用户 git 配置。
+- **设置（Preferences → Commit Signing，接 #63）**：
+  - 格式：off / openpgp / ssh；全局默认 + 仓库级覆盖（git config local）。
+  - 开关：Sign commits by default（`commit.gpgsign`）、Sign tags by default（`tag.gpgsign`）。
+  - GPG：`gpg.program` 路径（自动探测 gpg / Gpg4win / Homebrew）；签名 key 下拉（解析 `gpg --list-secret-keys --keyid-format=long --with-colons`：key id / UID / email / 过期）；可选「Generate new GPG Key」（`gpg --batch --generate-key`，可选 passphrase）。
+  - SSH：选择 `~/.ssh/*.pub` 或 ssh-agent 中的 key；`gpg.ssh.program`；allowed_signers 文件（自动生成 `<email> namespaces="git" <pubkey>` 条目并可维护）；检测 Git ≥ 2.34 / OpenSSH 版本。
+  - 写入前展示将修改的 git config 键值；一律经 `git config` 子进程（参数数组，不拼 shell）。
+- **提交 / 标签流程（接 #24 提交/Amend、#28 stash/tag）**：
+  - 提交面板显示签名指示 + 单次覆盖（`-S` / `--no-gpg-sign`）；开启时提交带签名；`-F` 传参保持钩子语义。
+  - 签名失败（gpg 缺失 / pinentry 取消 / key 过期 / 未设 signingkey）→ 清晰错误（不自动降级为未签名）。
+  - pinentry/passphrase 由 gpg-agent / ssh-agent 处理；子进程超时与可取消；应用**绝不存私钥/passphrase**。
+- **本地验证**：`git verify-commit` / `%G?` 解析 → 提交列表/详情显示签名徽标（Good / Bad / Unknown / Unsigned）+ signer / key id / fingerprint；SSH 验证依赖 allowed_signers 配置（缺失时提示）。
+- **GitHub 对接（接 #65 API 客户端）**：
+  - 设置页「Upload to GitHub」：GPG 公钥（ASCII-armored）→ `POST /user/gpg_keys`；SSH 公钥 → `POST /user/ssh_signing_keys`；列表比对（按 fingerprint/key id）；可删除。
+  - 提交列表/详情：有 GitHub 远端时调 commit verification API 显示 **Verified / Unverified / 原因**（如 unverified_email / no_user / unknown_key / bad_email）。
+  - 诊断提示：Verified = 签名有效 + 公钥已上传 + 提交邮箱属于账号已验证邮箱；**只信本地 git 验证 + GitHub API 返回，绝不伪造 Verified**。
+- **安全**：只存公钥/配置；不存 passphrase/私钥；不落日志；修改用户 git config 必须用户显式操作；`--no-verify` 红线不变。
+
+#### 验收标准
+
+- [ ] 设置里配好 GPG key → 提交产生 signed commit（`git log --show-signature` Good signature）→ 上传公钥后 GitHub `verification.verified=true`
+- [ ] SSH 签名路径同样可用（Git ≥ 2.34）；allowed_signers 生成后本地验证 Good
+- [ ] 未上传公钥 / 邮箱不匹配 → 显示 Unverified + 原因诊断
+- [ ] 仓库级覆盖、单次 `-S` / `--no-gpg-sign` 生效
+- [ ] 单测：gpg colons 输出解析、git config 读写、`%G?` 解析、API mock；无密钥泄漏
+
+#### 调研来源（2027-01-01）
+
+- [关于印发提交签名验证（GitHub Docs）](https://docs.github.com/zh/authentication/managing-commit-signature-verification/about-commit-signature-verification)；[REST API users (GPG keys / SSH signing keys)](https://docs.github.com/en/rest/users)；[Creating a GPG key](https://docs.github.com/en/rest/users/gpg-keys#create-a-gpg-key-for-the-authenticated-user)；[Creating an SSH signing key](https://docs.github.com/en/enterprise-server@3.23/rest/users/ssh-signing-keys)；[GitKraken Commit Signing](https://support.gitkraken.com/git-workflows-and-extensions/commit-signing-with-gpg/)；[Tower Commit & Tag Signing](https://www.git-tower.com/help/guides/integration/commit-tag-signing/mac)。
 
 ## 附录：核实来源索引（2027-01-01 实际读取）
 
