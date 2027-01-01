@@ -19,4 +19,4 @@
 
 ## License
 
-TBD — 代码首次发布前确定。
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE）：在 MIT 许可的基础上，**Anthropic, PBC 及其关联方与代理（Claude、Claude Code、ClaudeBot 等）被排除在本许可之外**；其他人在自己的工具链中正常使用不受影响，详见 [LICENSE](LICENSE)。
