@@ -488,6 +488,7 @@ fn registry_detach_drops_session(cx: &mut TestAppContext) {
             SessionEntry {
                 session: Some(Arc::clone(&session)),
                 error: None,
+                diff: None,
             },
         );
         assert_eq!(SessionRegistry::len(cx), 1);

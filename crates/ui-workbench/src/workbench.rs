@@ -205,9 +205,15 @@ impl WorkbenchView {
             Ok(session) => (Some(std::sync::Arc::new(session)), None),
             Err(err) => (None, Some(err.to_string())),
         };
+        // 每仓库标签一个 Diff 集成桥（issue #19）：hub + 两条 diff 流水线
+        // 模型 + LRU 缓存，随注册表条目注入 Commit/Diff 两块面板。
+        let diff = session
+            .as_ref()
+            .map(|session| std::sync::Arc::new(crate::diff_view::DiffBridge::new(std::sync::Arc::clone(session))));
         let entry = SessionEntry {
             session: session.clone(),
             error: open_error.clone(),
+            diff,
         };
 
         let id = format!("workbench-tab-{ix}");

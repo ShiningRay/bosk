@@ -25,11 +25,16 @@ serde_json = "=1.0.158"
 # Commit Graph 集成（issue #18）：全部同仓 path 依赖（docs/plan.md §6.3
 # 依赖纪律——不引入 crates.io 新第三方）。
 # - viewmodels：RepoSession / CommitListSnapshot / ChangeNotice（限频通知）
+#   + DiffModel / DiffTarget（issue #19 取消旧任务的 epoch 令牌状态机）
 # - git-engine：CommitQuery / CommitRow / Oid / GitEngine（list_refs 跳转解析）
 # - git-graph：GraphBuilder / LaneRow（窗口化泳道布局）
+# - task-scheduler：Scheduler / CancelToken / kill_tree（#19 git 子进程取消）
+# - diff-core：patch 解析 / 统计与降级判定（#19 解析复用）
 viewmodels = { path = "../viewmodels" }
 git-engine = { path = "../git-engine" }
 git-graph = { path = "../git-graph" }
+task-scheduler = { path = "../task-scheduler" }
+diff-core = { path = "../diff-core" }
 
 # dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
 # 不影响正常构建产物。

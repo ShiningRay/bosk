@@ -44,6 +44,7 @@ use gpui_kit::{
 };
 use viewmodels::{ChangeNotice, CommitListSnapshot, CommitListStatus, RepoSession};
 
+use crate::diff_view::{DiffBridge, SelectionHub};
 use crate::panels::CommitListPanel;
 use crate::virtual_list::{RowProvider, virtual_list_state};
 
@@ -263,6 +264,22 @@ impl Default for GraphShared {
     }
 }
 
+/// 把当前选中行（若有）发布到 Diff 桥的选中广播（issue #19：Commit Graph
+/// 选中 → Diff 面板联动）。仅窗口内命中时发布。
+fn publish_selection_to_hub(shared: &GraphShared, hub: &SelectionHub) {
+    let Some(absolute) = shared.selected else {
+        return;
+    };
+    let Some(relative) = absolute.checked_sub(shared.snapshot.window_start()) else {
+        return;
+    };
+    let Some(row) = shared.snapshot.rows().get(relative) else {
+        return;
+    };
+    let base = row.parents.first().copied();
+    hub.publish(row.oid, base, row.subject.clone());
+}
+
 impl GraphShared {
     pub fn snapshot(&self) -> &CommitListSnapshot {
         &self.snapshot
@@ -442,6 +459,8 @@ impl CommitGraphSession {
 pub struct SessionEntry {
     pub session: Option<Arc<CommitGraphSession>>,
     pub error: Option<String>,
+    /// Diff 集成桥（issue #19）：hub + 两条 diff 流水线模型 + 缓存。
+    pub diff: Option<Arc<DiffBridge>>,
 }
 
 /// 全局注册表（GPUI Global）：DockArea EntityId → [`SessionEntry`]。
@@ -499,11 +518,13 @@ impl SessionRegistry {
 /// subject + author + 时间。只对可视行被调用（虚拟化纪律 §8 R3）。
 pub struct CommitGraphRows {
     shared: Arc<Mutex<GraphShared>>,
+    /// Diff 桥的选中广播（issue #19）；点击选中即发布。
+    hub: SelectionHub,
 }
 
 impl CommitGraphRows {
-    pub fn new(shared: Arc<Mutex<GraphShared>>) -> Self {
-        Self { shared }
+    pub fn new(shared: Arc<Mutex<GraphShared>>, hub: SelectionHub) -> Self {
+        Self { shared, hub }
     }
 }
 
@@ -520,7 +541,10 @@ impl RowProvider for CommitGraphRows {
 
     fn on_selected(&mut self, row: Option<usize>) {
         let mut shared = self.shared.lock().expect("commit graph shared mutex");
-        shared.selected = row;
+        // 行点击给的是窗口内相对行号；统一换算成绝对行号存储（修复：之前
+        // 直接存相对行号，window_start>0 时高亮与跳转索引错位）。
+        shared.selected = row.map(|relative| shared.snapshot.window_start() + relative);
+        publish_selection_to_hub(&shared, &self.hub);
     }
 
     fn render_row(&mut self, row: usize, cx: &App) -> AnyElement {
@@ -732,6 +756,8 @@ pub struct CommitGraphView {
     notice: Option<SharedString>,
     /// 通知接收端（保活 = 保持订阅；泵任务逐批排空；断开 = 会话已关闭）。
     notice_rx: Receiver<ChangeNotice>,
+    /// Diff 桥选中广播（issue #19；跳转选中时发布）。
+    hub: SelectionHub,
     /// viewmodels 订阅句柄（drop 即退订）。
     _notice_subscription: viewmodels::Subscription,
     /// GPUI 订阅句柄（跳转输入的 PressEnter）。
@@ -743,11 +769,16 @@ impl CommitGraphView {
     /// 构建视图（由 `CommitListPanel::with_session` 调用）。
     pub(crate) fn new(
         session: Arc<CommitGraphSession>,
+        hub: SelectionHub,
         window: &mut Window,
         cx: &mut Context<CommitListPanel>,
     ) -> Self {
         let shared: Arc<Mutex<GraphShared>> = Arc::new(Mutex::new(GraphShared::default()));
-        let list = virtual_list_state(CommitGraphRows::new(Arc::clone(&shared)), window, cx);
+        let list = virtual_list_state(
+            CommitGraphRows::new(Arc::clone(&shared), hub.clone()),
+            window,
+            cx,
+        );
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("hash 前缀 / 分支名 / 标签名，回车跳转")
         });
@@ -770,6 +801,7 @@ impl CommitGraphView {
         let mut view = Self {
             session,
             shared,
+            hub,
             list,
             input,
             status: SharedString::from("等待流式加载…"),
@@ -984,6 +1016,11 @@ impl CommitGraphView {
                 .read(cx)
                 .scroll_handle()
                 .scroll_to_item(row, ScrollStrategy::Top);
+            // 跳转选中同样广播给 Diff 面板（issue #19 联动）。
+            {
+                let shared = self.shared.lock().expect("commit graph shared mutex");
+                publish_selection_to_hub(&shared, &self.hub);
+            }
             cx.notify();
         }
     }

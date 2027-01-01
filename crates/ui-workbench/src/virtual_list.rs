@@ -41,6 +41,15 @@ pub trait RowProvider: 'static {
     }
     /// 点击选择回调（委托把 List 的选择写回数据源）；默认忽略。
     fn on_selected(&mut self, _row: Option<usize>) {}
+    /// 点击选择回调（带 GPUI 上下文：可跨实体联动/唤醒，如 #19 的
+    /// 文件列表 → Diff 面板）。默认忽略。
+    fn on_selected_ctx(
+        &mut self,
+        _row: Option<usize>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<VirtualListDelegate<Self>>>,
+    ) where Self: Sized {
+    }
 }
 
 /// [`RowProvider`] 到 gpui-kit [`ListDelegate`] 的适配器（本模块唯一
@@ -92,11 +101,12 @@ impl<S: RowProvider> ListDelegate for VirtualListDelegate<S> {
     fn set_selected_index(
         &mut self,
         ix: Option<IndexPath>,
-        _window: &mut Window,
-        _cx: &mut Context<ListState<Self>>,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
     ) {
         self.selected = ix.map(|ix| ix.row);
         self.source.on_selected(self.selected);
+        self.source.on_selected_ctx(self.selected, window, cx);
     }
 }
 
