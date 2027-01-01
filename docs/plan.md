@@ -401,6 +401,7 @@ git-client/
 | ⑨ | 定时更新仓库 + 推送时远端有更新自动 rebase/merge（2027-01-01 追加） | §10.11 | **v1.0**（复用 §10.5 状态机与 §10.4 Operation；定时默认 fetch-only，推送自动同步默认 rebase） |
 | ⑩ | 可配置定时 fetch 远端（2027-01-01 追加） | §10.12 | **v1.0**（先于 §10.11 定时更新仓库落地：先建定时 fetch 调度与配置基础设施） |
 | ⑪ | 设置 / 偏好设置体系（对标主流 Git GUI 竞品设置，2027-01-01 追加） | §10.13 | **v1.0**（配置存储分层 + Preferences 面板 + 竞品设置项落地） |
+| ⑫ | GitHub 内置集成增强（PR 等，2027-01-01 追加） | §10.14 | **v1.0**（认证 + PR 面板/checks/checkout → 评论审核/合并 → 通知与收件箱） |
 
 **术语（全文统一）**：
 - **Workspace**：一个被扫描的根目录（可加载多个）。
@@ -568,6 +569,34 @@ git-client/
 #### 调研来源（2027-01-01）
 
 - [GitKraken Desktop Preferences](https://support.gitkraken.com/gitkraken-desktop/preferences/)；[GitHub Desktop 基本设置](https://docs.github.com/en/desktop/configuring-and-customizing-github-desktop/configuring-basic-settings-in-github-desktop)；[Sourcetree Embedded vs System Git](https://support.atlassian.com/sourcetree/kb/using-embedded-git-or-system-git-in-sourcetree)；[Fork 发布说明](https://fork.dev/releasenotes)；[Tower diff/merge 帮助](https://staging.git-tower.com/help/guides/integration/diff-tools/mac) 与 [Tower 发布说明](https://www.git-tower.com/release-notes)；[Sublime Merge settings 参考](https://github.com/alexzeitgeist/sublime-merge-settings)。
+
+### 10.14 GitHub 内置集成增强（竞品调研，2027-01-01 追加，v1.0）
+
+> 调研对象：GitHub Desktop 3.0（PR checkout / checks / 通知）、GitKraken（GitHub PR view / review / suggestion / merge）、Tower（账号 / PR 创建合并评论 / Graphite）、Fork，以及 GitHub 官方 API/OAuth 文档（来源见本节末）。
+
+#### 竞品已有的 GitHub 能力（对标）
+
+- **账号与认证**：浏览器 OAuth 登录 / 凭据服务；多账号与 GitHub Enterprise；SSH key 上传。
+- **PR 面板**：PR 列表（open / draft / merged / closed 过滤与状态图标）；PR 详情（标题 / 描述 / reviewers / assignees / milestone / labels 可编辑）；PR diff 与文件列表；checks 状态（passed / pending / failing，失败项可 rerun）与点击跳转网页。
+- **PR 操作**：创建 PR（从分支，draft 勾选）；checkout PR 到本地（含从 github.com “Checkout with GitHub Desktop” 入口）；评论 / 审核（approve / request changes、行内评论、GitHub suggestion 代码建议）；合入（merge commit / squash / rebase 三策略 + 删分支）；关闭 PR。
+- **关联与状态**：分支 ↔ PR 关联徽标（侧栏、提交图）；已合并检测（含 squash / rebase merge，用于分支清理）；commit 消息里的 `#123` 链接到 issue / PR。
+- **通知**：高信号通知（review requested / approved / changes requested / checks failed）；“My work” 收件箱（我的 PR、待我 review、assigned）。
+
+#### Bosk 的 GitHub 集成设计（分阶段）
+
+- **认证（P1）**：主流程 **OAuth 2.0 Device Flow**（`POST /login/device/code` → 显示 `user_code` 与 `verification_uri`（用户浏览器输入）→ 轮询 `/login/oauth/access_token`；注意 `interval` / `slow_down`、`authorization_pending`、`expired_token`、900s 过期；需在 OAuth App / GitHub App 设置里启用 Device Flow）。备选：Fine-grained PAT（最小 scope）与复用本机 `gh` CLI 已登录 token（`gh auth token`）。token 只存 OS keychain（绝不入 settings JSON / 日志）；支持 GitHub.com 与 GitHub Enterprise（host 级配置，多账号可选）；可选 GitHub App User Access Token（8h 短命 + device flow）。
+- **API 客户端（P1）**：新 crate `crates/github`：GraphQL（PR 列表/详情/review/checks 聚合）+ REST（checks rerun 等）；ETag/条件请求缓存；rate limit（认证 5000/h）退避与 403/429 处理；token 不回显日志；错误分类（auth expired / rate limited / network）。
+- **PR 能力（P1 核心，P2 完整，P3 通知与收件箱）**：
+  - **P1**：PR 列表（按状态过滤）+ 分支 ↔ PR 关联徽标（侧栏/提交图/状态栏）+ PR 详情面板（元数据只读）+ checks 状态 + PR diff 查看（复用 diff-core/ui-diff）+ **checkout 到本地**（`git fetch <remote> refs/pull/<N>/head:refs/remotes/<remote>/pr/<N>`；fork PR 同样适用；可配 worktree 创建）+ “在浏览器中打开”。
+  - **P2**：创建 PR（标题/正文/base/head/draft）、评论、行内评论、approve / request changes、GitHub suggestion、编辑元数据（title/body/reviewers/assignees/milestone/labels）、**合并**（merge commit / squash / rebase，尊重分支保护，用户显式确认，可删分支）、关闭 PR。
+  - **P3**：checks 失败 rerun、高信号通知（review requested / approved / changes requested / checks failed，可点击跳到对应 PR/分支）、My Work 收件箱（跨仓库）、commit 消息 `#123` 链接、分支清理（merged PR 匹配检测 squash/rebase merge）。
+- **安全红线**：token 只在 keychain，日志/崩溃报告/设置 JSON 永不出现 token；API 写操作（评论/审核/合并/创建 PR/关闭）必须用户点击确认，不自动执行；不绕过分支保护/必需 checks；合并前展示策略与实际影响；rate limit 退避；错误信息不回显 token。
+- **测试**：HTTP 层用本地 mock server / 录制 fixtures（不联网）覆盖 Device Flow 全状态机（authorization_pending / slow_down / expired_token / access_denied）、PR 列表/详情/checks 解析、checkout refspec、rate limit 退避；真实仓库冒烟（手工/可选）。
+- **验收（P1）**：设置面板连接 GitHub 账号（Device Flow 或 PAT），token 进 keychain 且日志无明文；PR 列表与分支徽标正确；PR diff 可看；checkout PR 成功且 fork PR 也可；checks 状态显示正确。
+
+#### 调研来源（2027-01-01）
+
+- [GitHub Desktop：Viewing a pull request](https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/viewing-a-pull-request-in-github-desktop)；[GitHub Desktop 3.0 发布公告](https://github.blog/jp/2022-04-28-github-desktop-3-0-brings-better-integration-for-your-pull-requests/)；[GitKraken Pull Requests](https://help.gitkraken.com/gitkraken-desktop/pull-requests/)；[Tower Feature Overview](https://www.git-tower.com/features/all-features)；[GitHub OAuth Device Flow](https://docs.github.com/zh/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)；[Checking out pull requests locally](https://docs.github.com/en/enterprise-server@3.23/pull-requests/how-tos/review-pull-requests/checking-out-pull-requests-locally)；[GitDesktop（gh CLI 方案参考）](https://github.com/gmifsud/GitDesktop)。
 
 ## 附录：核实来源索引（2027-01-01 实际读取）
 
