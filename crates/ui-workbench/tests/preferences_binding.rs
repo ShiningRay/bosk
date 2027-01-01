@@ -5,17 +5,17 @@
 //! 由真机截图留档（shots/02…08）。
 
 use gpui_kit::component::Root;
-use gpui_kit::{AppContext as _, TestAppContext, VisualContext as _};
+use gpui_kit::{AppContext as _, TestAppContext};
 use ui_workbench::{
     LayoutStore, SettingsGlobal, SettingsStore, WorkbenchView, preferences_key_bindings,
     register_workbench_panels, tab_action_bindings,
 };
 
-fn setup<'a>(
-    cx: &'a mut TestAppContext,
+fn setup(
+    cx: &mut TestAppContext,
 ) -> (
     gpui_kit::Entity<WorkbenchView>,
-    &'a mut gpui_kit::VisualTestContext,
+    &mut gpui_kit::VisualTestContext,
 ) {
     cx.update(|cx| {
         gpui_kit::init(cx);

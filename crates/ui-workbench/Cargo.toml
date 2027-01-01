@@ -22,6 +22,14 @@ path = "src/main.rs"
 gpui-kit = { workspace = true }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.158"
+# Commit Graph 集成（issue #18）：全部同仓 path 依赖（docs/plan.md §6.3
+# 依赖纪律——不引入 crates.io 新第三方）。
+# - viewmodels：RepoSession / CommitListSnapshot / ChangeNotice（限频通知）
+# - git-engine：CommitQuery / CommitRow / Oid / GitEngine（list_refs 跳转解析）
+# - git-graph：GraphBuilder / LaneRow（窗口化泳道布局）
+viewmodels = { path = "../viewmodels" }
+git-engine = { path = "../git-engine" }
+git-graph = { path = "../git-graph" }
 
 # dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
 # 不影响正常构建产物。

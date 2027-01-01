@@ -965,11 +965,6 @@ mod tests {
         ))
     }
 
-    fn fresh_store(tag: &str) -> (SettingsStore, PathBuf) {
-        let dir = temp_dir(tag);
-        (SettingsStore::new(&dir, None), dir)
-    }
-
     // ---- 默认读取 -------------------------------------------------------
 
     #[test]
@@ -1120,7 +1115,7 @@ mod tests {
 
         // 单项 reset：移除用户层键 → 回落默认。
         assert!(store.remove_user(keys::REMEMBER_TABS).unwrap());
-        assert_eq!(store.resolve().general.remember_tabs, true);
+        assert!(store.resolve().general.remember_tabs);
         assert_eq!(store.user_value(keys::REMEMBER_TABS), None);
 
         // 分组 reset：general.* 全部回落。
