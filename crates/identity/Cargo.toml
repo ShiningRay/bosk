@@ -1,0 +1,18 @@
+# Identity profiles and per-repository SSH configuration (docs/plan.md §10.16, issue #70).
+#
+# 依赖纪律（docs/plan.md §6.3）：只复用 Cargo.lock 里已有的 serde / serde_json 并精确锁定；
+# 零新依赖。测试全部使用 std + 真实 git CLI 建临时仓库，不引入 mock 依赖。
+[package]
+name = "identity"
+description = "Bosk identity profiles, resolution rules and per-repository SSH git config helpers"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.158"
+
+[dev-dependencies]
+# （无：测试使用 std + 真实 git CLI。）
