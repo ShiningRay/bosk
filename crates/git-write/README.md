@@ -513,15 +513,15 @@ cargo build --release -p git-write
 
 ## 未验证 / 后续
 
-- 未验证 Linux / macOS 运行期（仅使用可移植 std API；Unix 上钩子可执行位、临时文件
-  0600、trace2 行为未上真机；branch/worktree 路径比较在 Unix 上为精确路径比较）。
-  本机 Windows 已实测，包括 linked worktree 路径冲突。
-- 未验证 Linux / macOS 上交互式 rebase 的 `sh "<script>"` 编辑器路径（脚本为 POSIX
-  sh 语法，Windows 使用 Git for Windows 自带 `sh` 实测通过；本机未在 Unix 真机运行）。
-  本机未验证 bash/dash 之外的 `sh` 实现。
-- 未验证 Git for Windows 2.55 之外的 GNU git 版本；`git switch` 需要 Git ≥ 2.23。
-  `NotMerged` 依靠 git stderr 的 `not fully merged` 英文提示；非英文 locale 下会退化
- 为 `Precondition` 通用错误但仍保留原始 stderr，不会误删分支。
+- 本机（Windows）真机实测，包括 linked worktree 路径冲突与交互式 rebase；Linux
+  （ubuntu-latest）与 macOS（macos-latest）经 CI `cargo test --workspace` 在真实
+  git 临时仓库上跑通全部 merge / rebase / 交互式 rebase 测试（含 `sh "<script>"`
+  编辑器路径），但未在 Unix 真机上人工验证桌面交互、钩子可执行位 / 临时文件 0600 /
+  trace2 细项；未验证 bash/dash 之外的 `sh` 实现。
+- 本机仅 Git for Windows 2.55.0.windows.3 实测；CI 的 Linux / macOS 已用其自带 GNU
+  git 跑通测试，但未系统验证其它 GNU git 版本与非英文 locale。`NotMerged` 依靠 git
+  stderr 的 `not fully merged` 英文提示；非英文 locale 下会退化为 `Precondition`
+  通用错误但仍保留原始 stderr，不会误删分支。
 - merge/rebase 错误分类依赖 git 英文 stderr 关键字（`not possible to fast-forward`、
   `cannot rebase` 等）；非英文 locale 下未识别关键字退化为 `WriteErrorKind::Other`，
   但 `Conflict` / `UnresolvedConflicts` / `InProgress` / `DirtyWorktree` 与钩子拒绝
