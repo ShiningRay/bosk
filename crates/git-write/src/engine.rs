@@ -133,7 +133,7 @@ impl GitCliWriteEngine {
         }
     }
 
-    fn temp_dir_path(&self) -> PathBuf {
+    pub(crate) fn temp_dir_path(&self) -> PathBuf {
         self.temp_dir.clone().unwrap_or_else(std::env::temp_dir)
     }
 

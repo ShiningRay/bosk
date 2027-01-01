@@ -1,8 +1,8 @@
-//! # git-write — Bosk 提交 / Amend 与分支写路径执行器（核心 crate）
+//! # git-write — Bosk 提交 / Amend、分支与 merge / rebase 写路径执行器（核心 crate）
 //!
 //! 对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、issue #24 与
-//! issue #25 的核心部分。提交面板与分支菜单 UI 拆为后续独立 issue；本 crate
-//! 不含 UI、不 mock git。
+//! issue #25 / #26 的核心部分。提交面板、分支菜单与交互式 rebase 拖拽排序 UI
+//! 拆为后续独立 issue；本 crate 不含 UI、不 mock git。
 //!
 //! ## 能力
 //! - [`GitCliWriteEngine`] 实现 [`git_engine::GitWriteEngine`] 的 `Commit`、
@@ -22,6 +22,20 @@
 //!   [`BranchError::DirtyWorktree`]），可通过 [`BranchOpOptions::allow_dirty`]
 //!   显式放行；目标分支被其它 worktree 检出时返回
 //!   [`BranchError::WorktreeOccupied`]（含占用路径）；
+//! - merge / rebase（issue #26）：[`GitCliWriteEngine::merge_branch`]（默认 /
+//!   `--no-ff` / `--ff-only`，结果分类 `FastForward` / `MergeCommit` /
+//!   `UpToDate`）、[`GitCliWriteEngine::rebase_onto`]、
+//!   [`GitCliWriteEngine::interactive_rebase`]（`TodoItem::{Pick, Reword, Squash,
+//!   Fixup, Drop}` 重排，`git rebase -i` + 临时 `GIT_SEQUENCE_EDITOR` /
+//!   `GIT_EDITOR` 脚本），冲突暂停返回 [`ConflictInfo`]（`conflict` crate 的
+//!   `detect_conflict_state` / `list_conflicts`），随后仅能显式
+//!   [`GitCliWriteEngine::continue_merge`] / [`GitCliWriteEngine::abort_merge`] /
+//!   [`GitCliWriteEngine::continue_rebase`] / [`GitCliWriteEngine::abort_rebase`]；
+//! - merge / rebase 操作前保护：进行中的 merge / rebase / cherry-pick / revert →
+//!   [`MergeRebaseError::InProgress`]；脏工作区默认 [`MergeRebaseError::DirtyWorktree`]
+//!   （merge 可 `allow_dirty`，rebase 一般不推荐且 git 自身仍拒绝跟踪文件改动）；
+//! - merge / rebase 永不传 `--force` / `--no-verify`，revision 以单个 argv 元素
+//!   传递，前导 `-` 等在 spawn 前拒绝；
 //! - 绝不自动传 `--no-verify`；子进程环境固定 `GIT_TERMINAL_PROMPT=0`、
 //!   `GIT_EDITOR=true`，argv 带 `-c core.editor=true`，不调用编辑器、不挂起。
 //!
@@ -37,13 +51,21 @@
 //! ## 不在本 crate 范围
 //! 其它 `WriteOp`（stage/stash/tag 等）由后续 issue 实现；本 crate 的
 //! `GitWriteEngine::run` 对它们返回明确的「not implemented」错误，`plan` 返回空序列。
+//! `WriteOp` 没有 Merge/Rebase 变体（`crates/git-engine` 不在本任务范围），merge/rebase
+//! 仅通过 [`GitCliWriteEngine`] 显式 API 使用；交互式 rebase 的 `TodoItem` 动作限于
+//! Pick/Reword/Squash/Fixup/Drop，语义与限制详见 `crates/git-write/README.md`。
 //! GPG/SSH 签名与自定义 author 留给 #69。
 
 mod branch;
 mod engine;
 mod error;
 mod git;
+mod merge_rebase;
 
 pub use branch::{BranchOpOptions, BranchStart, CheckoutOutcome};
 pub use engine::{CommitOutcome, CommitRequest, GitCliWriteEngine};
-pub use error::{BranchError, CommitError};
+pub use error::{BranchError, CommitError, MergeRebaseError};
+pub use merge_rebase::{
+    AbortOutcome, ConflictInfo, MergeOptions, MergeResult, MergeStatus, MergeStrategy,
+    MergeSuccess, RebaseOptions, RebaseResult, RebaseSuccess, TodoItem,
+};

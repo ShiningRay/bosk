@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use git_engine::Oid;
+
 static NEXT_REPO: AtomicU64 = AtomicU64::new(0);
 
 pub struct TestRepo {
@@ -46,6 +48,14 @@ impl TestRepo {
         // 隔离用户全局 core.hooksPath，确保测试只运行本夹具安装的 hooks。
         let hooks_arg = repo.hooks.to_string_lossy().replace('\\', "/");
         repo.git(&["config", "core.hooksPath", &hooks_arg]);
+        repo
+    }
+
+    /// 新建仓库并把未出生 HEAD 指向 `refs/heads/main`，避免依赖全局
+    /// `init.defaultBranch` 配置。
+    pub fn new_on_main() -> Self {
+        let repo = Self::new();
+        repo.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
         repo
     }
 
@@ -121,6 +131,61 @@ impl TestRepo {
 
     pub fn head(&self) -> String {
         self.git(&["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    pub fn head_oid(&self) -> Oid {
+        Oid::from_hex(self.head().trim()).expect("valid 40-hex HEAD oid")
+    }
+
+    pub fn rev_oid(&self, rev: &str) -> Oid {
+        let hex = self.git(&["rev-parse", "--verify", rev]);
+        Oid::from_hex(hex.trim()).expect("valid 40-hex oid")
+    }
+
+    /// 写入文件、`git add` 并提交，返回新 HEAD oid。
+    pub fn commit_file(&self, rel: &str, contents: &str, message: &str) -> Oid {
+        self.add_file(rel, contents);
+        self.git(&["commit", "-q", "-m", message]);
+        self.head_oid()
+    }
+
+    /// `git add -A` 后提交全部改动，返回新 HEAD oid。
+    pub fn commit_all(&self, message: &str) -> Oid {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", message]);
+        self.head_oid()
+    }
+
+    /// 指定 revision 的父提交数量。
+    pub fn parent_count(&self, rev: &str) -> usize {
+        let line = self.git(&["rev-list", "--parents", "-n", "1", rev]);
+        line.split_whitespace().count().saturating_sub(1)
+    }
+
+    /// 从旧到新的提交标题列表（`git log --reverse --format=%s <rev>`）。
+    pub fn log_subjects(&self, rev: &str) -> Vec<String> {
+        self.git(&["log", "--reverse", "--format=%s", rev])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// 指定 revision 下的文件内容；路径不存在时返回 `None`。
+    pub fn file_at(&self, rev: &str, path: &str) -> Option<String> {
+        let output = self.git_output(&["show", &format!("{rev}:{path}")]);
+        if output.status.success() {
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            None
+        }
+    }
+
+    /// 指定 revision 树中的全部文件路径（`git ls-tree -r --name-only`）。
+    pub fn tree_files(&self, rev: &str) -> Vec<String> {
+        self.git(&["ls-tree", "-r", "--name-only", rev])
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn head_message(&self) -> String {
