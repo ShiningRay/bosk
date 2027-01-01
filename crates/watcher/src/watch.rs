@@ -223,10 +223,6 @@ fn run_worker(
         };
         match event_rx.recv_timeout(timeout) {
             Ok(Ok(event)) => {
-                eprintln!(
-                    "[watcher-debug] kind={:?} paths={:?}",
-                    event.kind, event.paths
-                );
                 // Access（只读触碰）不算变更。
                 if matches!(event.kind, notify::EventKind::Access(_)) {
                     continue;
