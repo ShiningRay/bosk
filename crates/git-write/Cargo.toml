@@ -1,0 +1,14 @@
+# Bosk 提交 / Amend 写路径执行器（docs/plan.md §7 Phase 2 / §10.7，issue #24 核心部分）。
+# 只依赖 workspace 内 git-engine；零新增第三方依赖。
+[package]
+name = "git-write"
+description = "Bosk git CLI write executor for commit/amend: -F message files, hook/template behavior, draft preservation, never --no-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+git-engine = { path = "../git-engine" }
+
+[dev-dependencies]
