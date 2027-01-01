@@ -1464,6 +1464,15 @@ fn memory_credential_store_is_usable_as_trait_object() {
 /// 测试结束即删除，避免污染用户 keychain。
 #[test]
 fn keyring_store_roundtrip_real_os_keychain() {
+    // 无头 Linux（如 GitHub ubuntu-latest）没有 D-Bus session / Secret Service；
+    // 仅在有 session bus 的 Linux 桌面与 Windows/macOS 上做真实 keychain 往返。
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        eprintln!(
+            "skip keyring_store_roundtrip_real_os_keychain: DBUS_SESSION_BUS_ADDRESS not set (headless Linux)"
+        );
+        return;
+    }
     let store = KeyringCredentialStore::new();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
