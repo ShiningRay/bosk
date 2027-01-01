@@ -30,7 +30,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::clock::TimestampMs;
-use crate::status::{FetchStatus, STATUS_VERSION, PersistedStatusFile};
+use crate::status::{FetchStatus, PersistedStatusFile, STATUS_VERSION};
 
 /// 配置 schema 版本；不匹配则视为不可用并回退默认。
 pub const CONFIG_VERSION: u32 = 1;
@@ -152,7 +152,8 @@ impl Serialize for Interval {
 impl<'de> Deserialize<'de> for Interval {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let seconds = u64::deserialize(deserializer)?;
-        Self::from_seconds(seconds).map_err(|_| serde::de::Error::custom("interval must be > 0 seconds"))
+        Self::from_seconds(seconds)
+            .map_err(|_| serde::de::Error::custom("interval must be > 0 seconds"))
     }
 }
 
@@ -255,7 +256,11 @@ impl FetchScheduleConfig {
     }
 
     /// 写配置：规范化仓库路径 key 并插入/替换覆盖；空覆盖等价删除。
-    pub fn set_repo_override(&mut self, repo: impl AsRef<Path>, override_: RepoOverride) -> Option<RepoOverride> {
+    pub fn set_repo_override(
+        &mut self,
+        repo: impl AsRef<Path>,
+        override_: RepoOverride,
+    ) -> Option<RepoOverride> {
         let key = repo_key(repo.as_ref());
         if override_.is_empty() {
             self.repos.remove(&key)
@@ -341,14 +346,20 @@ impl fmt::Display for ConfigLoadIssue {
         match self {
             Self::Missing => f.write_str("fetch schedule config file missing; using defaults"),
             Self::Corrupt(message) => {
-                write!(f, "fetch schedule config corrupt; using defaults: {message}")
+                write!(
+                    f,
+                    "fetch schedule config corrupt; using defaults: {message}"
+                )
             }
             Self::UnsupportedVersion(version) => write!(
                 f,
                 "fetch schedule config version {version} unsupported (expected {CONFIG_VERSION}); using defaults"
             ),
             Self::Io(message) => {
-                write!(f, "fetch schedule config unreadable; using defaults: {message}")
+                write!(
+                    f,
+                    "fetch schedule config unreadable; using defaults: {message}"
+                )
             }
         }
     }
@@ -382,8 +393,12 @@ pub fn default_state_dir() -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join("Library").join("Application Support").join("bosk"))
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("bosk")
+        })
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -478,7 +493,11 @@ impl ScheduleStore {
     }
 
     /// 写入可选的上次结果状态快照（`fetch-status.json`）。
-    pub fn save_status(&self, statuses: &[FetchStatus], saved_at_ms: Option<TimestampMs>) -> io::Result<()> {
+    pub fn save_status(
+        &self,
+        statuses: &[FetchStatus],
+        saved_at_ms: Option<TimestampMs>,
+    ) -> io::Result<()> {
         fs::create_dir_all(&self.state_dir)?;
         let file = PersistedStatusFile {
             version: STATUS_VERSION,

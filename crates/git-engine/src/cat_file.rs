@@ -217,7 +217,10 @@ impl CatFilePool {
     }
 
     /// 以自定义配置打开池；配置非法报 [`EngineErrorKind::InvalidInput`]。
-    pub fn open_with_config(repo_path: impl AsRef<Path>, config: CatFileConfig) -> EngineResult<Self> {
+    pub fn open_with_config(
+        repo_path: impl AsRef<Path>,
+        config: CatFileConfig,
+    ) -> EngineResult<Self> {
         config.validate()?;
         let repo = repo_path.as_ref().to_path_buf();
         Ok(Self {
@@ -248,13 +251,15 @@ impl CatFilePool {
     /// `<oid>:<path>`、`<oid>^{tree}`、`HEAD:<path>`），不得含 CR/LF/NUL。
     pub fn read(&self, request: &str) -> EngineResult<CatFileObject> {
         validate_request(request)?;
-        self.content.handle(|slot, timeout| read_content(slot, request, timeout))
+        self.content
+            .handle(|slot, timeout| read_content(slot, request, timeout))
     }
 
     /// 只查元数据（`--batch-check`：oid/类型/大小，不解压内容）。
     pub fn check(&self, request: &str) -> EngineResult<CatFileMeta> {
         validate_request(request)?;
-        self.check.handle(|slot, timeout| read_meta(slot, request, timeout))
+        self.check
+            .handle(|slot, timeout| read_meta(slot, request, timeout))
     }
 
     /// 关闭池：杀掉全部子进程（含正在服务的请求——in-flight 立即失败）、
@@ -524,10 +529,7 @@ impl SubPool {
     }
 
     /// 用独占句柄执行一次请求；按错误类别决定归还还是丢弃。
-    fn handle<T>(
-        &self,
-        f: impl Fn(&Slot, Duration) -> EngineResult<T>,
-    ) -> EngineResult<T> {
+    fn handle<T>(&self, f: impl Fn(&Slot, Duration) -> EngineResult<T>) -> EngineResult<T> {
         let mut slot = self.acquire()?;
         let timeout = self.lock().request_timeout;
         let mut attempt = 0usize;
@@ -544,8 +546,10 @@ impl SubPool {
                     // 进程。进程死亡类错误换一个新 slot 重试（上限 3 次尝试），
                     // 即「子进程意外退出后，下次调用自动重启并成功」；超时不
                     // 重试——同一个挂起的 git 换进程也会再挂起。
-                    if matches!(err.kind, EngineErrorKind::ObjectMissing | EngineErrorKind::InvalidInput)
-                    {
+                    if matches!(
+                        err.kind,
+                        EngineErrorKind::ObjectMissing | EngineErrorKind::InvalidInput
+                    ) {
                         self.release(slot);
                         return Err(err);
                     }
@@ -638,22 +642,19 @@ fn spawn_slot(guard: &mut Inner) -> EngineResult<Arc<Slot>> {
             cmd.arg("--batch-check");
         }
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| {
-            EngineError::wrap(
-                EngineErrorKind::ProcessFailed,
-                "spawn git cat-file",
-                format!("{}: {err}", binary.display()),
-            )
-        })?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|err| {
+        EngineError::wrap(
+            EngineErrorKind::ProcessFailed,
+            "spawn git cat-file",
+            format!("{}: {err}", binary.display()),
+        )
+    })?;
     let pid = child.id();
     let job = SlotJob::bind(&child);
-    let stdin = child
-        .stdin
-        .take()
-        .expect("piped stdin was just configured");
+    let stdin = child.stdin.take().expect("piped stdin was just configured");
     let stdout: ChildStdout = child
         .stdout
         .take()
@@ -664,7 +665,9 @@ fn spawn_slot(guard: &mut Inner) -> EngineResult<Arc<Slot>> {
         .spawn(move || {
             pump_stdout(stdout, tx);
         })
-        .map_err(|err| EngineError::wrap(EngineErrorKind::ProcessFailed, "spawn reader thread", err))?;
+        .map_err(|err| {
+            EngineError::wrap(EngineErrorKind::ProcessFailed, "spawn reader thread", err)
+        })?;
     let slot = Arc::new(Slot {
         pid,
         io: Mutex::new(CatFileIo { stdin, rx }),
@@ -707,9 +710,7 @@ fn validate_request(request: &str) -> EngineResult<()> {
             "empty request",
         ));
     }
-    if request.len() > MAX_LINE_BYTES
-        || request.contains(['\n', '\r', '\0'])
-    {
+    if request.len() > MAX_LINE_BYTES || request.contains(['\n', '\r', '\0']) {
         return Err(EngineError::new(
             EngineErrorKind::InvalidInput,
             "validate cat-file request",
@@ -729,7 +730,12 @@ struct RespReader<'a> {
 
 impl<'a> RespReader<'a> {
     fn new(rx: &'a Receiver<ReaderMsg>, timeout: Duration) -> Self {
-        Self { rx, buf: Vec::new(), pos: 0, timeout }
+        Self {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+            timeout,
+        }
     }
 
     /// 收一块新数据；超时 = 进程挂起，EOF/断开 = 进程死亡。
@@ -822,16 +828,17 @@ fn parse_header(line: &[u8], request: &str) -> EngineResult<CatFileMeta> {
     }
     let text = String::from_utf8_lossy(line);
     let mut parts = text.split_whitespace();
-    let (oid_str, kind_str, size_str) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(o), Some(k), Some(s), None) => (o, k, s),
-        _ => {
-            return Err(EngineError::new(
-                EngineErrorKind::ProcessFailed,
-                "cat-file response",
-                format!("malformed header line: {text:?}"),
-            ));
-        }
-    };
+    let (oid_str, kind_str, size_str) =
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(o), Some(k), Some(s), None) => (o, k, s),
+            _ => {
+                return Err(EngineError::new(
+                    EngineErrorKind::ProcessFailed,
+                    "cat-file response",
+                    format!("malformed header line: {text:?}"),
+                ));
+            }
+        };
     let oid = Oid::from_hex(oid_str).map_err(|_| {
         EngineError::new(
             EngineErrorKind::ProcessFailed,
@@ -918,25 +925,53 @@ mod tests {
 
     #[test]
     fn config_validation() {
-        assert!(CatFileConfig::default().validate().is_ok(), "defaults must be valid");
-        let cfg = CatFileConfig { max_processes: 1, min_processes: 2, ..CatFileConfig::default() };
-        assert_eq!(cfg.validate().unwrap_err().kind, EngineErrorKind::InvalidInput);
-        let cfg = CatFileConfig { max_check_processes: 0, ..CatFileConfig::default() };
-        assert_eq!(cfg.validate().unwrap_err().kind, EngineErrorKind::InvalidInput);
+        assert!(
+            CatFileConfig::default().validate().is_ok(),
+            "defaults must be valid"
+        );
+        let cfg = CatFileConfig {
+            max_processes: 1,
+            min_processes: 2,
+            ..CatFileConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().kind,
+            EngineErrorKind::InvalidInput
+        );
+        let cfg = CatFileConfig {
+            max_check_processes: 0,
+            ..CatFileConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().kind,
+            EngineErrorKind::InvalidInput
+        );
         let cfg = CatFileConfig {
             request_timeout: Duration::ZERO,
             ..CatFileConfig::default()
         };
-        assert_eq!(cfg.validate().unwrap_err().kind, EngineErrorKind::InvalidInput);
-        let cfg = CatFileConfig { git_binary: "gi\0t".into(), ..CatFileConfig::default() };
-        assert_eq!(cfg.validate().unwrap_err().kind, EngineErrorKind::InvalidInput);
+        assert_eq!(
+            cfg.validate().unwrap_err().kind,
+            EngineErrorKind::InvalidInput
+        );
+        let cfg = CatFileConfig {
+            git_binary: "gi\0t".into(),
+            ..CatFileConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().kind,
+            EngineErrorKind::InvalidInput
+        );
     }
 
     #[test]
     fn request_validation() {
         assert!(validate_request("0123456789abcdef0123456789abcdef01234567").is_ok());
         assert!(validate_request("HEAD:docs/read me.txt").is_ok());
-        assert_eq!(validate_request("").unwrap_err().kind, EngineErrorKind::InvalidInput);
+        assert_eq!(
+            validate_request("").unwrap_err().kind,
+            EngineErrorKind::InvalidInput
+        );
         assert_eq!(
             validate_request("oid\nsecond").unwrap_err().kind,
             EngineErrorKind::InvalidInput
@@ -950,7 +985,9 @@ mod tests {
             EngineErrorKind::InvalidInput
         );
         assert_eq!(
-            validate_request(&"x".repeat(MAX_LINE_BYTES + 1)).unwrap_err().kind,
+            validate_request(&"x".repeat(MAX_LINE_BYTES + 1))
+                .unwrap_err()
+                .kind,
             EngineErrorKind::InvalidInput
         );
     }
@@ -1001,8 +1038,10 @@ mod tests {
         let (tx, rx) = channel::<ReaderMsg>();
         let mut rr = RespReader::new(&rx, Duration::from_secs(5));
         let sender = std::thread::spawn(move || {
-            tx.send(ReaderMsg::Chunk(b"0123456789abcdef0123456789ab".to_vec())).unwrap();
-            tx.send(ReaderMsg::Chunk(b"cdef01234567 blob 5\nhel".to_vec())).unwrap();
+            tx.send(ReaderMsg::Chunk(b"0123456789abcdef0123456789ab".to_vec()))
+                .unwrap();
+            tx.send(ReaderMsg::Chunk(b"cdef01234567 blob 5\nhel".to_vec()))
+                .unwrap();
             tx.send(ReaderMsg::Chunk(b"lo\ntrailing".to_vec())).unwrap();
         });
         let line = rr.read_line().expect("line");
@@ -1012,7 +1051,10 @@ mod tests {
         assert_eq!(data, b"hello");
         assert_eq!(rr.read_bytes(1).expect("lf"), b"\n");
         // 残余 trailing → 必须报失步。
-        assert_eq!(rr.assert_drained().unwrap_err().kind, EngineErrorKind::ProcessFailed);
+        assert_eq!(
+            rr.assert_drained().unwrap_err().kind,
+            EngineErrorKind::ProcessFailed
+        );
         sender.join().expect("sender thread");
     }
 }

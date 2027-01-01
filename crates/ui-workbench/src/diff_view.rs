@@ -144,7 +144,10 @@ impl SelectionHub {
 
     /// 当前代数（无任何发布时为 0）。
     pub fn generation(&self) -> u64 {
-        self.0.lock().expect("selection hub mutex poisoned").generation
+        self.0
+            .lock()
+            .expect("selection hub mutex poisoned")
+            .generation
     }
 
     /// 取走比 `last_seen` 新的选中（有则回填 `last_seen`）。
@@ -598,16 +601,13 @@ impl DiffCache {
         load_ms: f64,
     ) {
         let key = CacheKey::List { commit, base };
-        self.lists.insert(key.clone(), ListCacheEntry { files, load_ms });
+        self.lists
+            .insert(key.clone(), ListCacheEntry { files, load_ms });
         self.order.push_back(key);
         self.evict();
     }
 
-    fn get_patch(
-        &mut self,
-        commit: Oid,
-        file: Option<&str>,
-    ) -> Option<(PatchContent, f64, f64)> {
+    fn get_patch(&mut self, commit: Oid, file: Option<&str>) -> Option<(PatchContent, f64, f64)> {
         let key = CacheKey::Patch {
             commit,
             file: file.map(str::to_string),
@@ -633,7 +633,8 @@ impl DiffCache {
         // TooLarge 不缓存（大 diff 的降级决定每次重判，且没有可复用的解析产物）。
         let bytes = match &content {
             PatchContent::TooLarge { .. } => return,
-            PatchContent::FullCommit { patch_bytes, .. } | PatchContent::SingleFile { patch_bytes, .. } => *patch_bytes,
+            PatchContent::FullCommit { patch_bytes, .. }
+            | PatchContent::SingleFile { patch_bytes, .. } => *patch_bytes,
         };
         let key = CacheKey::Patch {
             commit,
@@ -642,7 +643,12 @@ impl DiffCache {
         self.patch_bytes += bytes;
         self.patches.insert(
             key.clone(),
-            PatchCacheEntry { content, load_ms, parse_ms, bytes },
+            PatchCacheEntry {
+                content,
+                load_ms,
+                parse_ms,
+                bytes,
+            },
         );
         self.order.push_back(key);
         self.evict();
@@ -714,7 +720,12 @@ impl DiffBridge {
     /// 请求一个 commit 的变更文件列表（numstat；缓存命中 → 同步投递，
     /// 返回 None；否则返回后台任务句柄，**drop 即取消**）。
     pub fn request_file_list(&self, commit: Oid, base: Option<Oid>) -> Option<TaskHandle<()>> {
-        if let Some((files, load_ms)) = self.cache.lock().expect("diff cache").get_list(commit, base) {
+        if let Some((files, load_ms)) = self
+            .cache
+            .lock()
+            .expect("diff cache")
+            .get_list(commit, base)
+        {
             let epoch = self.list.request(DiffTarget::Commit(commit));
             self.list.complete(
                 epoch.id,
@@ -731,54 +742,65 @@ impl DiffBridge {
         let session = Arc::clone(&self.session);
         let model = Arc::clone(&self.list);
         let cache = Arc::clone(&self.cache);
-        Some(spawn_diff_task(&model, self.scheduler(), DiffTarget::Commit(commit), move |token| {
-            let t0 = Instant::now();
-            let mut owned: Vec<String> = vec![
-                "-c".into(),
-                "core.autocrlf=false".into(),
-                "diff-tree".into(),
-                "-r".into(),
-                "--numstat".into(),
-                "-M".into(),
-                "-z".into(),
-                "--no-commit-id".into(),
-            ];
-            match base {
-                Some(b) => {
-                    owned.push(b.to_string());
-                    owned.push(commit.to_string());
+        Some(spawn_diff_task(
+            &model,
+            self.scheduler(),
+            DiffTarget::Commit(commit),
+            move |token| {
+                let t0 = Instant::now();
+                let mut owned: Vec<String> = vec![
+                    "-c".into(),
+                    "core.autocrlf=false".into(),
+                    "diff-tree".into(),
+                    "-r".into(),
+                    "--numstat".into(),
+                    "-M".into(),
+                    "-z".into(),
+                    "--no-commit-id".into(),
+                ];
+                match base {
+                    Some(b) => {
+                        owned.push(b.to_string());
+                        owned.push(commit.to_string());
+                    }
+                    None => {
+                        owned.push("--root".into());
+                        owned.push(commit.to_string());
+                    }
                 }
-                None => {
-                    owned.push("--root".into());
-                    owned.push(commit.to_string());
+                let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+                let (out, truncated) =
+                    run_git_bounded(session.repo_path(), &args, token, GIT_BUDGET, u64::MAX)
+                        .map_err(git_error_string)?;
+                if truncated {
+                    return Err("numstat 输出异常截断".to_string());
                 }
-            }
-            let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-            let (out, truncated) = run_git_bounded(session.repo_path(), &args, token, GIT_BUDGET, u64::MAX)
-                .map_err(git_error_string)?;
-            if truncated {
-                return Err("numstat 输出异常截断".to_string());
-            }
-            let files = parse_numstat_z(&out)?;
-            let payload = FileListPayload {
-                commit,
-                base,
-                files: Arc::new(files),
-                load_ms: ms_since(t0),
-                from_cache: false,
-            };
-            cache
-                .lock()
-                .expect("diff cache")
-                .insert_list(commit, base, Arc::clone(&payload.files), payload.load_ms);
-            Ok(payload)
-        }))
+                let files = parse_numstat_z(&out)?;
+                let payload = FileListPayload {
+                    commit,
+                    base,
+                    files: Arc::new(files),
+                    load_ms: ms_since(t0),
+                    from_cache: false,
+                };
+                cache.lock().expect("diff cache").insert_list(
+                    commit,
+                    base,
+                    Arc::clone(&payload.files),
+                    payload.load_ms,
+                );
+                Ok(payload)
+            },
+        ))
     }
 
     /// 请求整个 commit 的 patch（急切路径；缓存命中 → 同步投递）。
     pub fn request_commit_patch(&self, commit: Oid, base: Option<Oid>) -> Option<TaskHandle<()>> {
-        if let Some((content, load_ms, parse_ms)) =
-            self.cache.lock().expect("diff cache").get_patch(commit, None)
+        if let Some((content, load_ms, parse_ms)) = self
+            .cache
+            .lock()
+            .expect("diff cache")
+            .get_patch(commit, None)
         {
             let epoch = self.patch.request(DiffTarget::Commit(commit));
             self.patch.complete(
@@ -830,10 +852,16 @@ impl DiffBridge {
         base: Option<Oid>,
         path: String,
     ) -> Option<TaskHandle<()>> {
-        if let Some((content, load_ms, parse_ms)) =
-            self.cache.lock().expect("diff cache").get_patch(commit, Some(&path))
+        if let Some((content, load_ms, parse_ms)) = self
+            .cache
+            .lock()
+            .expect("diff cache")
+            .get_patch(commit, Some(&path))
         {
-            let epoch = self.patch.request(DiffTarget::File { commit, path: path.clone() });
+            let epoch = self.patch.request(DiffTarget::File {
+                commit,
+                path: path.clone(),
+            });
             self.patch.complete(
                 epoch.id,
                 PatchPayload {
@@ -853,24 +881,35 @@ impl DiffBridge {
             commit,
             path: path.clone(),
         };
-        Some(spawn_diff_task(&model, self.scheduler(), target, move |token| {
-            let file_target = DiffTarget::File {
-                commit,
-                path: path.clone(),
-            };
-            let result =
-                load_patch_payload(session, file_target, commit, base, Some(path.clone()), token);
-            if let Ok(payload) = &result {
-                cache.lock().expect("diff cache").insert_patch(
+        Some(spawn_diff_task(
+            &model,
+            self.scheduler(),
+            target,
+            move |token| {
+                let file_target = DiffTarget::File {
                     commit,
-                    Some(&path),
-                    payload.content.clone(),
-                    payload.load_ms,
-                    payload.parse_ms,
+                    path: path.clone(),
+                };
+                let result = load_patch_payload(
+                    session,
+                    file_target,
+                    commit,
+                    base,
+                    Some(path.clone()),
+                    token,
                 );
-            }
-            result
-        }))
+                if let Ok(payload) = &result {
+                    cache.lock().expect("diff cache").insert_patch(
+                        commit,
+                        Some(&path),
+                        payload.content.clone(),
+                        payload.load_ms,
+                        payload.parse_ms,
+                    );
+                }
+                result
+            },
+        ))
     }
 
     /// 缓存条目数（测试/观测用）。
@@ -945,14 +984,21 @@ fn load_patch_payload(
         owned.push(path.clone().expect("path checked"));
     }
     let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let (out, truncated) =
-        run_git_bounded(session.repo_path(), &args, token, GIT_BUDGET, DIFF_DEGRADE_MAX_BYTES)
-            .map_err(git_error_string)?;
+    let (out, truncated) = run_git_bounded(
+        session.repo_path(),
+        &args,
+        token,
+        GIT_BUDGET,
+        DIFF_DEGRADE_MAX_BYTES,
+    )
+    .map_err(git_error_string)?;
     let load_ms = ms_since(t0);
     if truncated {
         return Ok(PatchPayload {
             target,
-            content: PatchContent::TooLarge { bytes_read: out.len() as u64 },
+            content: PatchContent::TooLarge {
+                bytes_read: out.len() as u64,
+            },
             load_ms,
             parse_ms: 0.0,
             from_cache: false,
@@ -963,8 +1009,8 @@ fn load_patch_payload(
     let patch_bytes = out.len() as u64;
     drop(out);
     // 双解析：diff-core 出统计/降级判定；GPUI Kit 出渲染结构。
-    let core_files = diff_core::parse_patch(&text)
-        .map_err(|e| format!("diff-core 解析 patch 失败：{e}"))?;
+    let core_files =
+        diff_core::parse_patch(&text).map_err(|e| format!("diff-core 解析 patch 失败：{e}"))?;
     let analysis = analyze_core_patch(&core_files);
     let gpui_files =
         DiffFile::parse(&text).map_err(|e| format!("GPUI Kit 解析 patch 失败：{e}"))?;
@@ -1011,7 +1057,8 @@ const DEFAULT_SYNTAX_MAX_LINE_LEN: usize = 1000;
 impl AppDiff {
     /// 空壳（无文件）。
     pub fn new(_window: &mut Window, cx: &mut Context<DiffPanelView>) -> Self {
-        let state = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_mode(DiffMode::Split));
+        let state =
+            cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_mode(DiffMode::Split));
         Self {
             state,
             mode: DiffMode::Split,
@@ -1066,12 +1113,14 @@ impl AppDiff {
 
     /// 展开全部未变上下文。
     pub fn expand_all(&mut self, cx: &mut Context<DiffPanelView>) {
-        self.state.update(cx, |state, cx| state.expand_unchanged(cx));
+        self.state
+            .update(cx, |state, cx| state.expand_unchanged(cx));
     }
 
     /// 折叠未变上下文（回到默认 3 行上下文）。
     pub fn collapse_all(&mut self, cx: &mut Context<DiffPanelView>) {
-        self.state.update(cx, |state, cx| state.collapse_unchanged(cx));
+        self.state
+            .update(cx, |state, cx| state.collapse_unchanged(cx));
     }
 
     /// 跳到下一处变更。
@@ -1086,7 +1135,8 @@ impl AppDiff {
 
     /// 滚动到指定文件的头部（文件列表 ↔ Diff 联动）。
     pub fn scroll_to_file(&mut self, path: &str, cx: &mut Context<DiffPanelView>) {
-        self.state.update(cx, |state, cx| state.scroll_to_file(path, cx));
+        self.state
+            .update(cx, |state, cx| state.scroll_to_file(path, cx));
     }
 
     /// 滚动到指定行（bench 脚本化滚动用）。
@@ -1333,10 +1383,11 @@ impl DiffPanelView {
         // DiffState 的后台 presentation（语法高亮准备）完成只发实体 notify；
         // 无输入事件时窗口不会因实体 notify 自动呈现新帧（真机实测 diff 区
         // 会停在空白），这里观察并强制重绘。
-        let diff_observe = cx.observe_in(app_diff.entity(), window, |_this, _entity, window, cx| {
-            window.refresh();
-            cx.notify();
-        });
+        let diff_observe =
+            cx.observe_in(app_diff.entity(), window, |_this, _entity, window, cx| {
+                window.refresh();
+                cx.notify();
+            });
         let file_list = virtual_list_state(
             DiffFileRows {
                 shared: Arc::clone(&files_shared),
@@ -1458,7 +1509,9 @@ impl DiffPanelView {
                 self.apply_list(payload, cx);
                 changed = true;
             }
-            VmDiffState::Error { revision, message, .. } if revision != self.list_rev_seen => {
+            VmDiffState::Error {
+                revision, message, ..
+            } if revision != self.list_rev_seen => {
                 self.list_rev_seen = revision;
                 self.files = FilesView::Error(message.to_string());
                 self.set_status(format!("文件列表加载失败：{message}"));
@@ -1474,7 +1527,9 @@ impl DiffPanelView {
                 self.apply_patch(payload, cx);
                 changed = true;
             }
-            VmDiffState::Error { revision, message, .. } if revision != self.patch_rev_seen => {
+            VmDiffState::Error {
+                revision, message, ..
+            } if revision != self.patch_rev_seen => {
                 self.patch_rev_seen = revision;
                 self.patch = PatchView::Error(message.to_string());
                 self.set_status(format!("Diff 加载失败：{message}"));
@@ -1518,20 +1573,31 @@ impl DiffPanelView {
 
     fn apply_patch(&mut self, payload: PatchPayload, cx: &mut Context<Self>) {
         match payload.content {
-            PatchContent::FullCommit { files, meta, plain_lines, .. } => {
+            PatchContent::FullCommit {
+                files,
+                meta,
+                plain_lines,
+                ..
+            } => {
                 self.lazy_mode = false;
-                self.patch = PatchView::FullReady {
-                    plain_lines,
-                };
+                self.patch = PatchView::FullReady { plain_lines };
                 self.app_diff.set_files((*files).clone(), plain_lines, cx);
                 let hunks = meta.iter().map(|m| m.hunks).sum::<usize>();
                 self.set_status(format!(
                     "全量 patch 就绪{}：{} 文件 {hunks} hunk · load {:.1}ms · parse {:.1}ms{}",
-                    if payload.from_cache { "（缓存）" } else { "" },
+                    if payload.from_cache {
+                        "（缓存）"
+                    } else {
+                        ""
+                    },
                     meta.len(),
                     payload.load_ms,
                     payload.parse_ms,
-                    if plain_lines { " · 纯行 diff（超长行）" } else { "" },
+                    if plain_lines {
+                        " · 纯行 diff（超长行）"
+                    } else {
+                        ""
+                    },
                 ));
                 // 与文件列表联动：选中文件滚到对应文件头。
                 if let Some(ix) = self.selected_file
@@ -1546,10 +1612,14 @@ impl DiffPanelView {
                     self.app_diff.scroll_to_file(&path, cx);
                 }
             }
-            PatchContent::SingleFile { path, files, meta, plain_lines, .. } => {
-                self.patch = PatchView::SingleReady {
-                    plain_lines,
-                };
+            PatchContent::SingleFile {
+                path,
+                files,
+                meta,
+                plain_lines,
+                ..
+            } => {
+                self.patch = PatchView::SingleReady { plain_lines };
                 self.app_diff.set_files((*files).clone(), plain_lines, cx);
                 let binary = meta.first().map(|m| m.is_binary).unwrap_or(false);
                 self.set_status(format!(
@@ -1560,7 +1630,11 @@ impl DiffPanelView {
                     payload.load_ms,
                     payload.parse_ms,
                     if payload.from_cache { " · 缓存" } else { "" },
-                    if plain_lines { " · 纯行 diff（超长行）" } else { "" },
+                    if plain_lines {
+                        " · 纯行 diff（超长行）"
+                    } else {
+                        ""
+                    },
                 ));
             }
             PatchContent::TooLarge { bytes_read } => {
@@ -1574,14 +1648,12 @@ impl DiffPanelView {
                 // 惰性路径：自动加载第一个非二进制文件。
                 let first = {
                     let shared = self.files_shared.lock().expect("files shared mutex");
-                    shared
-                        .files
-                        .iter()
-                        .position(|f| !f.binary)
+                    shared.files.iter().position(|f| !f.binary)
                 };
                 if let Some(ix) = first {
                     self.selected_file = Some(ix);
-                    let file = self.files_shared.lock().expect("files shared mutex").files[ix].clone();
+                    let file =
+                        self.files_shared.lock().expect("files shared mutex").files[ix].clone();
                     self.request_single_file(file, cx);
                 }
             }
@@ -1605,7 +1677,9 @@ impl DiffPanelView {
         if file.binary {
             // 二进制：不发子进程，直接提示卡。
             self.patch_task = None; // 丢弃在跑的单文件任务（drop 即取消）
-            self.patch = PatchView::Binary { path: file.path.clone() };
+            self.patch = PatchView::Binary {
+                path: file.path.clone(),
+            };
             self.set_status(format!("{} 是二进制文件，无文本 diff", file.path));
             cx.notify();
             return;
@@ -1616,7 +1690,9 @@ impl DiffPanelView {
             // 急切路径：全量已在渲染，滚动联动即可。
             let path = file.path.clone();
             self.app_diff.scroll_to_file(&path, cx);
-            self.set_status(format!("已定位文件 {path}（全量 patch 急切路径，无需再拉取）"));
+            self.set_status(format!(
+                "已定位文件 {path}（全量 patch 急切路径，无需再拉取）"
+            ));
             cx.notify();
         }
     }
@@ -1692,49 +1768,42 @@ impl DiffPanelView {
                         }
                     }),
             )
-            .child(
-                Button::new("diff-expand").label("展开").on_click({
-                    let weak = weak.clone();
-                    move |_, _window, cx| {
-                        weak.update(cx, |view, cx| {
-                            view.app_diff.expand_all(cx);
-                            view.set_status("已展开全部上下文");
-                            cx.notify();
-                        })
+            .child(Button::new("diff-expand").label("展开").on_click({
+                let weak = weak.clone();
+                move |_, _window, cx| {
+                    weak.update(cx, |view, cx| {
+                        view.app_diff.expand_all(cx);
+                        view.set_status("已展开全部上下文");
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }))
+            .child(Button::new("diff-collapse").label("折叠").on_click({
+                let weak = weak.clone();
+                move |_, _window, cx| {
+                    weak.update(cx, |view, cx| {
+                        view.app_diff.collapse_all(cx);
+                        view.set_status("已折叠上下文（默认 3 行）");
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }))
+            .child(Button::new("diff-prev-change").label("↑ 变更").on_click({
+                let weak = weak.clone();
+                move |_, _window, cx| {
+                    weak.update(cx, |view, cx| view.app_diff.previous_change(cx))
                         .ok();
-                    }
-                }),
-            )
-            .child(
-                Button::new("diff-collapse").label("折叠").on_click({
-                    let weak = weak.clone();
-                    move |_, _window, cx| {
-                        weak.update(cx, |view, cx| {
-                            view.app_diff.collapse_all(cx);
-                            view.set_status("已折叠上下文（默认 3 行）");
-                            cx.notify();
-                        })
+                }
+            }))
+            .child(Button::new("diff-next-change").label("↓ 变更").on_click({
+                let weak = weak.clone();
+                move |_, _window, cx| {
+                    weak.update(cx, |view, cx| view.app_diff.next_change(cx))
                         .ok();
-                    }
-                }),
-            )
-            .child(
-                Button::new("diff-prev-change").label("↑ 变更").on_click({
-                    let weak = weak.clone();
-                    move |_, _window, cx| {
-                        weak.update(cx, |view, cx| view.app_diff.previous_change(cx))
-                            .ok();
-                    }
-                }),
-            )
-            .child(
-                Button::new("diff-next-change").label("↓ 变更").on_click({
-                    let weak = weak.clone();
-                    move |_, _window, cx| {
-                        weak.update(cx, |view, cx| view.app_diff.next_change(cx)).ok();
-                    }
-                }),
-            );
+                }
+            }));
 
         if let Some(bench) = self.bench.as_ref()
             && let Some(text) = bench.phase_label()
@@ -1851,7 +1920,11 @@ impl DiffPanelView {
                 .text_color(muted)
                 .child(SharedString::from(format!("列表失败：{e}"))),
             FilesView::Ready(_) => v_flex().size_full().child(
-                div().flex_1().min_h_0().min_w_0().child(List::new(&self.file_list)),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(List::new(&self.file_list)),
             ),
         }
     }
@@ -1949,7 +2022,9 @@ fn render_skeleton(label: &str) -> gpui_kit::Div {
         .children(widths.iter().enumerate().map(|(i, w)| {
             div()
                 .h(px(10.0))
-                .w(px((FILE_LIST_WIDTH + 400.0) * w + if i % 2 == 0 { 0.0 } else { 60.0 }))
+                .w(px(
+                    (FILE_LIST_WIDTH + 400.0) * w + if i % 2 == 0 { 0.0 } else { 60.0 }
+                ))
                 .rounded_sm()
                 .bg(rgb(0x232a36))
         }))
@@ -2084,21 +2159,31 @@ impl DiffBenchState {
     ) {
         match self.phase {
             DiffBenchPhase::SmallSelected => {
-                if matches!(patch, PatchView::FullReady { .. } | PatchView::SingleReady { .. })
-                    && self.small_applied_ms.is_none()
+                if matches!(
+                    patch,
+                    PatchView::FullReady { .. } | PatchView::SingleReady { .. }
+                ) && self.small_applied_ms.is_none()
                     && let Some(t0) = self.small_select_at
                 {
                     self.small_applied_ms = Some(ms_since(t0));
-                    println!("DIFFBENCH small_applied_ms={:.2}", self.small_applied_ms.unwrap());
+                    println!(
+                        "DIFFBENCH small_applied_ms={:.2}",
+                        self.small_applied_ms.unwrap()
+                    );
                 }
             }
             DiffBenchPhase::SmallCached => {
-                if matches!(patch, PatchView::FullReady { .. } | PatchView::SingleReady { .. })
-                    && self.cached_applied_ms.is_none()
+                if matches!(
+                    patch,
+                    PatchView::FullReady { .. } | PatchView::SingleReady { .. }
+                ) && self.cached_applied_ms.is_none()
                     && let Some(t0) = self.cached_select_at
                 {
                     self.cached_applied_ms = Some(ms_since(t0));
-                    println!("DIFFBENCH cached_applied_ms={:.2}", self.cached_applied_ms.unwrap());
+                    println!(
+                        "DIFFBENCH cached_applied_ms={:.2}",
+                        self.cached_applied_ms.unwrap()
+                    );
                 }
             }
             DiffBenchPhase::LargeSelected => {
@@ -2109,7 +2194,10 @@ impl DiffBenchState {
                     && let Some(t0) = self.large_select_at
                 {
                     self.large_applied_ms = Some(ms_since(t0));
-                    println!("DIFFBENCH large_applied_ms={:.2}", self.large_applied_ms.unwrap());
+                    println!(
+                        "DIFFBENCH large_applied_ms={:.2}",
+                        self.large_applied_ms.unwrap()
+                    );
                 }
                 let _ = current;
             }
@@ -2201,7 +2289,9 @@ fn diff_bench_tick(panel: WeakEntity<DiffPanelView>, window: &mut Window, cx: &m
     });
 
     let phase = panel
-        .read_with(cx, |this, _| this.bench.as_ref().map(|b| (b.phase, b.phase_at)))
+        .read_with(cx, |this, _| {
+            this.bench.as_ref().map(|b| (b.phase, b.phase_at))
+        })
         .unwrap_or(None);
 
     let Some((phase, phase_at)) = phase else {
@@ -2214,10 +2304,11 @@ fn diff_bench_tick(panel: WeakEntity<DiffPanelView>, window: &mut Window, cx: &m
 
     match phase {
         DiffBenchPhase::WaitCommits => {
-            let ready = panel.read_with(cx, |this, _| {
-                this.session.session().commit_snapshot().is_complete()
-            })
-            .unwrap_or(false);
+            let ready = panel
+                .read_with(cx, |this, _| {
+                    this.session.session().commit_snapshot().is_complete()
+                })
+                .unwrap_or(false);
             if ready {
                 let _ = panel.update(cx, |this, cx| {
                     let Some(bench) = this.bench.as_mut() else {
@@ -2245,12 +2336,13 @@ fn diff_bench_tick(panel: WeakEntity<DiffPanelView>, window: &mut Window, cx: &m
         }
         DiffBenchPhase::SmallSelected => {
             // 应用 + 首帧时间记录后重选（缓存路径）。
-            let applied = panel.read_with(cx, |this, _| {
-                this.bench.as_ref().map(|b| b.small_applied_ms.is_some())
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(false);
+            let applied = panel
+                .read_with(cx, |this, _| {
+                    this.bench.as_ref().map(|b| b.small_applied_ms.is_some())
+                })
+                .ok()
+                .flatten()
+                .unwrap_or(false);
             if applied {
                 let _ = panel.update(cx, |this, cx| {
                     let Some(bench) = this.bench.as_mut() else {
@@ -2279,18 +2371,22 @@ fn diff_bench_tick(panel: WeakEntity<DiffPanelView>, window: &mut Window, cx: &m
             }
         }
         DiffBenchPhase::SmallCached => {
-            let applied = panel.read_with(cx, |this, _| {
-                this.bench.as_ref().map(|b| b.cached_applied_ms.is_some())
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(false);
-            let framed = panel.read_with(cx, |this, _| {
-                this.bench.as_ref().map(|b| b.cached_first_frame_ms.is_some())
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(false);
+            let applied = panel
+                .read_with(cx, |this, _| {
+                    this.bench.as_ref().map(|b| b.cached_applied_ms.is_some())
+                })
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            let framed = panel
+                .read_with(cx, |this, _| {
+                    this.bench
+                        .as_ref()
+                        .map(|b| b.cached_first_frame_ms.is_some())
+                })
+                .ok()
+                .flatten()
+                .unwrap_or(false);
             if applied && framed && held {
                 let _ = panel.update(cx, |this, cx| {
                     let Some(bench) = this.bench.as_mut() else {
@@ -2344,12 +2440,13 @@ fn diff_bench_tick(panel: WeakEntity<DiffPanelView>, window: &mut Window, cx: &m
             }
         }
         DiffBenchPhase::LargeSelected => {
-            let applied = panel.read_with(cx, |this, _| {
-                this.bench.as_ref().map(|b| b.large_applied_ms.is_some())
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(false);
+            let applied = panel
+                .read_with(cx, |this, _| {
+                    this.bench.as_ref().map(|b| b.large_applied_ms.is_some())
+                })
+                .ok()
+                .flatten()
+                .unwrap_or(false);
             if applied && held {
                 let _ = panel.update(cx, |this, cx| {
                     let Some(bench) = this.bench.as_mut() else {
@@ -2381,11 +2478,12 @@ fn diff_bench_tick(panel: WeakEntity<DiffPanelView>, window: &mut Window, cx: &m
                     bench.scroll_start_frame = bench.frames.len().saturating_sub(1);
                 }
                 bench.scroll_line = (bench.scroll_line + 400).min(total_lines.saturating_sub(1));
-                this.app_diff.scroll_to_line(&path, bench.scroll_line.max(1), cx);
+                this.app_diff
+                    .scroll_to_line(&path, bench.scroll_line.max(1), cx);
                 bench.scroll_frames += 1;
                 // 兜底：最多 200 帧。
-                done = bench.scroll_frames > 200
-                    || bench.scroll_line >= total_lines.saturating_sub(1);
+                done =
+                    bench.scroll_frames > 200 || bench.scroll_line >= total_lines.saturating_sub(1);
                 cx.notify();
             });
             if done {
@@ -2483,8 +2581,7 @@ mod tests {
 
     #[test]
     fn numstat_z_parses_counts_paths_binary_and_rename() {
-        let input = b"12\t3\tsrc/lib.rs\0-\t-\tlogo.png\0" 
-            .to_vec();
+        let input = b"12\t3\tsrc/lib.rs\0-\t-\tlogo.png\0".to_vec();
         let input = {
             // rename 条目：add\tdel\t\0old\0new
             let mut v = input;

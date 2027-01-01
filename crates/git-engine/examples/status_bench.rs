@@ -23,7 +23,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use git_engine::{GitEngine, StatusImpl, StatusState, compare_status_sets, open, parse_porcelain_v2};
+use git_engine::{
+    GitEngine, StatusImpl, StatusState, compare_status_sets, open, parse_porcelain_v2,
+};
 
 // ---------------------------------------------------------------------------
 // 计数分配器（进程内峰值堆分配）
@@ -201,7 +203,9 @@ mod job {
         let n = std::io::Read::read_to_end(&mut stdout, &mut buf).ok()?;
         child.wait().ok()?;
         let _ = stdout;
-        job.as_ref().and_then(|j| j.peak_commit_bytes()).map(|peak| (peak, n))
+        job.as_ref()
+            .and_then(|j| j.peak_commit_bytes())
+            .map(|peak| (peak, n))
     }
 }
 
@@ -236,15 +240,13 @@ fn git_version() -> String {
 fn main() {
     let repo = arg_value("--repo").expect("--repo <path> required");
     let which = arg_value("--impl").unwrap_or_else(|| "both".into());
-    let iters: usize = arg_value("--iters").and_then(|v| v.parse().ok()).unwrap_or(5);
+    let iters: usize = arg_value("--iters")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
     let compare = std::env::args().any(|a| a == "--compare");
 
     let engine = open(&repo).expect("open repo");
-    println!(
-        "ENV repo={} git=\"{}\"",
-        repo,
-        git_version()
-    );
+    println!("ENV repo={} git=\"{}\"", repo, git_version());
 
     let backends: Vec<StatusImpl> = match which.as_str() {
         "gix" => vec![StatusImpl::Gix],
@@ -256,7 +258,11 @@ fn main() {
 
     for backend in &backends {
         // 预热：CLI 2 次（FS 缓存 + 子进程镜像），gix 1 次。
-        let warmups = if matches!(backend, StatusImpl::GitCli) { 2 } else { 1 };
+        let warmups = if matches!(backend, StatusImpl::GitCli) {
+            2
+        } else {
+            1
+        };
         for _ in 0..warmups {
             engine.status_with(*backend).expect("warmup status");
         }
@@ -311,12 +317,7 @@ fn main() {
             let show = |e: &git_engine::StatusEntry| {
                 format!(
                     "{} [kind={:?} i={:?} w={:?} sub={:?} orig={:?}]",
-                    e.path,
-                    e.kind,
-                    e.index,
-                    e.worktree,
-                    e.submodule,
-                    e.orig_path
+                    e.path, e.kind, e.index, e.worktree, e.submodule, e.orig_path
                 )
             };
             let state = |o: Option<StatusState>| o;
@@ -328,8 +329,11 @@ fn main() {
                 println!("DIFF gix_only {}", show(e));
             }
             if !diff.is_empty() {
-                println!("NOTE 差异总量 only_cli={} only_gix={}（超过 20 条仅显示前 20）",
-                    diff.only_in_a.len(), diff.only_in_b.len());
+                println!(
+                    "NOTE 差异总量 only_cli={} only_gix={}（超过 20 条仅显示前 20）",
+                    diff.only_in_a.len(),
+                    diff.only_in_b.len()
+                );
             }
         } else {
             println!("COMPARE skipped（--compare 需要 --impl both）");

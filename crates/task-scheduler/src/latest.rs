@@ -129,7 +129,11 @@ pub struct LatestHandle<T> {
 
 impl<T> LatestHandle<T> {
     pub(crate) fn new(inner: Arc<Mutex<SlotState>>, epoch: EpochId, handle: TaskHandle<T>) -> Self {
-        Self { inner, epoch, handle }
+        Self {
+            inner,
+            epoch,
+            handle,
+        }
     }
 
     /// epoch 编号。
@@ -152,10 +156,12 @@ impl<T> LatestHandle<T> {
 
     /// 带超时的 [`LatestHandle::join`]（同样过滤旧 epoch 结果）。
     pub fn join_timeout(&self, timeout: Duration) -> Result<Outcome<T>, RecvTimeoutError> {
-        self.handle.join_timeout(timeout).map(|outcome| match outcome {
-            Outcome::Completed(_) if !self.is_current() => Outcome::Cancelled,
-            other => other,
-        })
+        self.handle
+            .join_timeout(timeout)
+            .map(|outcome| match outcome {
+                Outcome::Completed(_) if !self.is_current() => Outcome::Cancelled,
+                other => other,
+            })
     }
 
     /// 取消该任务。

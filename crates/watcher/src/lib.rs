@@ -73,8 +73,8 @@ pub mod watch;
 pub use batch::{BoundedPathSet, CacheDeps, CacheInvalidator, ChangeBatch};
 pub use classify::{ChangeClass, ClassifiedEvent, PathClassifier};
 pub use config::{
-    WatchConfig, DEFAULT_DEBOUNCE, DEFAULT_MAX_PATHS, DEFAULT_PRUNE_DIRS, MAX_DEBOUNCE,
-    MIN_DEBOUNCE,
+    DEFAULT_DEBOUNCE, DEFAULT_MAX_PATHS, DEFAULT_PRUNE_DIRS, MAX_DEBOUNCE, MIN_DEBOUNCE,
+    WatchConfig,
 };
 pub use error::{WatchError, WatchResult};
 pub use watch::{RepoWatcher, watch_repo};

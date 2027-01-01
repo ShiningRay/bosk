@@ -204,7 +204,10 @@ fn graph_model_tracks_merge_topology_and_refs() {
     assert!(graph.max_lanes() >= 2);
     // ref 装饰落在正确行（分支头跳转索引）。
     let refs = graph.ref_rows();
-    assert!(refs.iter().any(|r| r.name == "main" && r.row == 0 && r.is_head));
+    assert!(
+        refs.iter()
+            .any(|r| r.name == "main" && r.row == 0 && r.is_head)
+    );
     assert!(refs.iter().any(|r| r.name == "feature" && r.row == 2));
 }
 
@@ -281,10 +284,27 @@ fn panel_streams_synthetic_rows_and_jumps(cx: &mut TestAppContext) {
     // 合成事件流（确定性）：3 批 + Done；经 viewmodels 后台泵灌入模型。
     let (tx, rx) = std::sync::mpsc::channel::<StreamEvent>();
     let rows = synthetic_rows();
-    tx.send(StreamEvent::Batch { start_index: 0, rows: rows[0..70].to_vec() }).unwrap();
-    tx.send(StreamEvent::Batch { start_index: 70, rows: rows[70..140].to_vec() }).unwrap();
-    tx.send(StreamEvent::Batch { start_index: 140, rows: rows[140..200].to_vec() }).unwrap();
-    tx.send(StreamEvent::Done { total: 200, elapsed_ms: 1, cutoff_applied: false }).unwrap();
+    tx.send(StreamEvent::Batch {
+        start_index: 0,
+        rows: rows[0..70].to_vec(),
+    })
+    .unwrap();
+    tx.send(StreamEvent::Batch {
+        start_index: 70,
+        rows: rows[70..140].to_vec(),
+    })
+    .unwrap();
+    tx.send(StreamEvent::Batch {
+        start_index: 140,
+        rows: rows[140..200].to_vec(),
+    })
+    .unwrap();
+    tx.send(StreamEvent::Done {
+        total: 200,
+        elapsed_ms: 1,
+        cutoff_applied: false,
+    })
+    .unwrap();
     drop(tx);
     session.session().pump_receiver(rx);
     wait_until("synthetic stream complete", Duration::from_secs(5), || {
@@ -299,7 +319,10 @@ fn panel_streams_synthetic_rows_and_jumps(cx: &mut TestAppContext) {
 
     // 主线程刷新：快照进共享模型 → 行数/泳道对齐。
     cx.update_entity(&panel, |panel, cx| {
-        panel.graph_view_mut().expect("graph view attached").refresh(cx);
+        panel
+            .graph_view_mut()
+            .expect("graph view attached")
+            .refresh(cx);
     });
     cx.read(|cx| {
         let view = panel.read(cx).graph_view().expect("graph view");
@@ -367,7 +390,10 @@ fn panel_streams_synthetic_rows_and_jumps(cx: &mut TestAppContext) {
         let shared = view.shared().lock().expect("shared mutex");
         assert_eq!(shared.selected(), Some(150), "窗口外目标不得改变选择");
         let notice = view.notice().expect("notice set").to_string();
-        assert!(notice.contains("不在已加载窗口"), "应明示窗口外语义：{notice}");
+        assert!(
+            notice.contains("不在已加载窗口"),
+            "应明示窗口外语义：{notice}"
+        );
     });
 }
 
@@ -381,7 +407,10 @@ fn workbench_opens_repo_and_streams_active_tab(cx: &mut TestAppContext) {
     let repo = TestRepo::new("workbench-stream", 3);
     cx.update(|cx| {
         cx.set_global(SettingsGlobal {
-            store: SettingsStore::new(std::env::temp_dir().join("bosk-workbench-it-settings"), None),
+            store: SettingsStore::new(
+                std::env::temp_dir().join("bosk-workbench-it-settings"),
+                None,
+            ),
         });
     });
 
@@ -403,9 +432,11 @@ fn workbench_opens_repo_and_streams_active_tab(cx: &mut TestAppContext) {
         })
         .expect("active tab session");
     assert_eq!(session.repo_path(), repo.path.as_path());
-    wait_until("active tab stream loads 3 commits", Duration::from_secs(10), || {
-        session.session().commit_snapshot().rows().len() >= 3
-    });
+    wait_until(
+        "active tab stream loads 3 commits",
+        Duration::from_secs(10),
+        || session.session().commit_snapshot().rows().len() >= 3,
+    );
     let snap = session.session().commit_snapshot();
     assert_eq!(snap.rows().len(), 3);
     assert!(snap.is_complete());
@@ -427,7 +458,10 @@ fn tab_switch_starts_second_session_stream(cx: &mut TestAppContext) {
     let repo_b = TestRepo::new("tabs-b", 2);
     cx.update(|cx| {
         cx.set_global(SettingsGlobal {
-            store: SettingsStore::new(std::env::temp_dir().join("bosk-workbench-it-settings2"), None),
+            store: SettingsStore::new(
+                std::env::temp_dir().join("bosk-workbench-it-settings2"),
+                None,
+            ),
         });
         cx.bind_keys(ui_workbench::tab_action_bindings());
         cx.bind_keys(ui_workbench::preferences_key_bindings());
@@ -455,9 +489,11 @@ fn tab_switch_starts_second_session_stream(cx: &mut TestAppContext) {
 
     // Ctrl+2 切换 → 流启动（键盘路径经 GPUI keymap，与真机一致）。
     cx.simulate_keystrokes("ctrl-2");
-    wait_until("tab 2 stream loads 2 commits", Duration::from_secs(10), || {
-        session_b.session().commit_snapshot().rows().len() >= 2
-    });
+    wait_until(
+        "tab 2 stream loads 2 commits",
+        Duration::from_secs(10),
+        || session_b.session().commit_snapshot().rows().len() >= 2,
+    );
     let active_path = cx.read(|cx| {
         view.read(cx)
             .active_session()

@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::error::EngineResult;
 use crate::gix_impl::GixEngine;
 use crate::model::{
-    BlobData, BlobOptions, CommitDetails, CommitQuery, CommitRow, HeadInfo, RepoInfo, RefInfo,
+    BlobData, BlobOptions, CommitDetails, CommitQuery, CommitRow, HeadInfo, RefInfo, RepoInfo,
     TreeEntry,
 };
 use crate::status::{StatusEntry, StatusImpl};

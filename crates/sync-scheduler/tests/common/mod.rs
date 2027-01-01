@@ -44,7 +44,12 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always"])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "protocol.file.allow=always",
+        ])
         .args(args)
         .output()
         .expect("spawn git");
@@ -112,11 +117,20 @@ impl Fixture {
         git(&seed, &["config", "user.name", "Seed"]);
         write_file(&seed, "shared.txt", "base\n");
         commit_all(&seed, "base");
-        git(&seed, &["remote", "add", "origin", bare.to_str().expect("utf8 bare")]);
+        git(
+            &seed,
+            &["remote", "add", "origin", bare.to_str().expect("utf8 bare")],
+        );
         git(&seed, &["push", "-q", "-u", "origin", "main"]);
         git(
             &root.path,
-            &["clone", "-q", "--no-hardlinks", bare.to_str().expect("utf8 bare"), local.to_str().expect("utf8 local")],
+            &[
+                "clone",
+                "-q",
+                "--no-hardlinks",
+                bare.to_str().expect("utf8 bare"),
+                local.to_str().expect("utf8 local"),
+            ],
         );
         git(&local, &["config", "user.email", "local@test"]);
         git(&local, &["config", "user.name", "Local"]);
@@ -177,7 +191,14 @@ pub fn worktree_snapshot(repo: &Path) -> BTreeMap<String, Vec<u8>> {
 
 /// 本地分支引用快照（`refs/heads/*`）。
 pub fn local_branch_refs(repo: &Path) -> BTreeMap<String, String> {
-    let output = git(repo, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]);
+    let output = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads",
+        ],
+    );
     output
         .lines()
         .filter_map(|line| {

@@ -203,11 +203,7 @@ impl<K: Eq + Hash + Clone> GraphBuilder<K> {
                 );
             }
         }
-        assert_eq!(
-            self.index_of.len(),
-            occupied,
-            "index_of 与占用槽位数不一致"
-        );
+        assert_eq!(self.index_of.len(), occupied, "index_of 与占用槽位数不一致");
         assert_eq!(self.slot_colors.len(), self.slots.len());
     }
 }
@@ -228,7 +224,12 @@ mod tests {
             ("a", vec![]),
         ]
         .iter()
-        .map(|(id, ps)| g.push(id.to_string(), &ps.iter().map(|p| p.to_string()).collect::<Vec<_>>()))
+        .map(|(id, ps)| {
+            g.push(
+                id.to_string(),
+                &ps.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            )
+        })
         .collect();
         assert_eq!(rows.len(), 5);
         for (i, row) in rows.iter().enumerate() {
@@ -262,11 +263,12 @@ mod tests {
     fn fork_merge_and_lane_reuse() {
         let mut g = GraphBuilder::<String>::default();
         // m = merge(a, b); a = (r); b = (r); r = root; f = fork(r)。
-        let mut rows = Vec::new();
-        rows.push(g.push("m".into(), &["a".into(), "b".into()]));
-        rows.push(g.push("a".into(), &["r".into()]));
-        rows.push(g.push("b".into(), &["r".into()]));
-        rows.push(g.push("r".into(), &[]));
+        let rows = [
+            g.push("m".into(), &["a".into(), "b".into()]),
+            g.push("a".into(), &["r".into()]),
+            g.push("b".into(), &["r".into()]),
+            g.push("r".into(), &[]),
+        ];
         let f = g.push("f".into(), &["r".into()]);
         assert_eq!(rows[0].dot_lane, 0);
         assert_eq!(rows[0].exits.len(), 2, "merge 应有一条直线 + 一条弧");
@@ -280,7 +282,10 @@ mod tests {
         let stats = g.finish();
         assert_eq!(stats.max_lanes, 2);
         assert_eq!(stats.lane_reuse_count, 1, "f 复用了 b 释放的泳道");
-        assert_eq!(stats.open_lanes_at_end, 1, "f 的父提交 r 已出图，f 尾部待续");
+        assert_eq!(
+            stats.open_lanes_at_end, 1,
+            "f 的父提交 r 已出图，f 尾部待续"
+        );
         g.assert_invariants();
     }
 

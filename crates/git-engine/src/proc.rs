@@ -32,7 +32,9 @@ use std::process::Child;
 ///   不采用 `CREATE_SUSPENDED` + `NtResumeProcess`（本机实测会让 Git for
 ///   Windows 的 HTTP 传输子进程在握手后立刻断连）。
 /// - **Unix**：`process_group(0)` 让直接子进程成为新进程组组长。
-pub(crate) fn spawn_contained(command: &mut std::process::Command) -> std::io::Result<(Child, TreeGuard)> {
+pub(crate) fn spawn_contained(
+    command: &mut std::process::Command,
+) -> std::io::Result<(Child, TreeGuard)> {
     #[cfg(not(windows))]
     prepare_process_group(command);
     let child = command.spawn()?;
@@ -52,7 +54,9 @@ impl TreeGuard {
     pub fn bind(child: &Child) -> Self {
         #[cfg(windows)]
         {
-            Self { job: job_tree::JobTree::bind(child) }
+            Self {
+                job: job_tree::JobTree::bind(child),
+            }
         }
         #[cfg(not(windows))]
         {
@@ -222,7 +226,12 @@ pub(crate) mod job_tree {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> Handle;
-        fn SetInformationJobObject(job: Handle, class: i32, info: *const core::ffi::c_void, len: u32) -> i32;
+        fn SetInformationJobObject(
+            job: Handle,
+            class: i32,
+            info: *const core::ffi::c_void,
+            len: u32,
+        ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
@@ -291,7 +300,10 @@ pub(crate) mod job_tree {
 /// 子进程树行为一致。
 #[cfg(windows)]
 pub(crate) fn resolve_direct_git(git_binary: &str) -> Option<std::path::PathBuf> {
-    let out = std::process::Command::new(git_binary).arg("--exec-path").output().ok()?;
+    let out = std::process::Command::new(git_binary)
+        .arg("--exec-path")
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }

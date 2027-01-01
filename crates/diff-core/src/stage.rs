@@ -312,13 +312,17 @@ impl<'a> PatchBuilder<'a> {
         self.ensure_text()?;
         let mut normalized: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for hunk_selection in &selection.hunks {
-            let hunk = self.file.hunks.get(hunk_selection.hunk_index).ok_or_else(|| {
-                StageError::BadSelection(format!(
-                    "hunk {} out of range (file patch has {} hunks)",
-                    hunk_selection.hunk_index,
-                    self.file.hunks.len()
-                ))
-            })?;
+            let hunk = self
+                .file
+                .hunks
+                .get(hunk_selection.hunk_index)
+                .ok_or_else(|| {
+                    StageError::BadSelection(format!(
+                        "hunk {} out of range (file patch has {} hunks)",
+                        hunk_selection.hunk_index,
+                        self.file.hunks.len()
+                    ))
+                })?;
             for &line_index in &hunk_selection.line_indices {
                 if line_index >= hunk.lines.len() {
                     return Err(StageError::BadSelection(format!(
@@ -368,8 +372,7 @@ impl<'a> PatchBuilder<'a> {
         for (hunk_index, selected) in selected_hunks {
             let hunk = &self.file.hunks[hunk_index];
             let is_last_hunk = hunk_index == last_hunk_index;
-            let Some(reduced) =
-                reduce_hunk(hunk, &selected, is_last_hunk, file_last_old_lineno)?
+            let Some(reduced) = reduce_hunk(hunk, &selected, is_last_hunk, file_last_old_lineno)?
             else {
                 continue;
             };
@@ -389,11 +392,7 @@ impl<'a> PatchBuilder<'a> {
     fn ensure_text(&self) -> Result<(), StageError> {
         if self.file.is_binary {
             return Err(StageError::Binary {
-                path: self
-                    .file
-                    .target_path()
-                    .unwrap_or("<unknown>")
-                    .to_string(),
+                path: self.file.target_path().unwrap_or("<unknown>").to_string(),
             });
         }
         Ok(())
@@ -411,12 +410,9 @@ fn selection_covers_all_changes(
         else {
             return hunk.lines.iter().all(|line| line.kind == LineKind::Context);
         };
-        hunk.lines
-            .iter()
-            .enumerate()
-            .all(|(line_index, line)| {
-                line.kind == LineKind::Context || selected.contains(&line_index)
-            })
+        hunk.lines.iter().enumerate().all(|(line_index, line)| {
+            line.kind == LineKind::Context || selected.contains(&line_index)
+        })
     })
 }
 
@@ -631,11 +627,9 @@ fn serialize_hunk(
             .rev()
             .find(|(_, line)| line.kind != LineKind::Addition);
         if let Some((previous_index, previous_line)) = previous_old {
-            let removed = emitted
-                .iter()
-                .any(|&(index, emitted_kind)| {
-                    index == previous_index && emitted_kind == Emitted::Deletion
-                });
+            let removed = emitted.iter().any(|&(index, emitted_kind)| {
+                index == previous_index && emitted_kind == Emitted::Deletion
+            });
             if previous_line.no_newline && !removed {
                 return Err(StageError::Build(
                     "cannot insert a line after a line without trailing newline; \
@@ -665,9 +659,9 @@ fn serialize_hunk(
                     old_start = Some(before.saturating_add(1));
                 }
                 if new_start.is_none() {
-                    let line_number = i64::from(before) + 1 + cumulative_delta
-                        + local_additions_before
-                        - local_deletions_before;
+                    let line_number =
+                        i64::from(before) + 1 + cumulative_delta + local_additions_before
+                            - local_deletions_before;
                     new_start = Some(to_u32_line(line_number, "new-side start")?);
                 }
             }
@@ -682,9 +676,9 @@ fn serialize_hunk(
             Emitted::Addition => {
                 new_count += 1;
                 if new_start.is_none() {
-                    let line_number = i64::from(before) + 1 + cumulative_delta
-                        + local_additions_before
-                        - local_deletions_before;
+                    let line_number =
+                        i64::from(before) + 1 + cumulative_delta + local_additions_before
+                            - local_deletions_before;
                     new_start = Some(to_u32_line(line_number, "new-side start")?);
                 }
                 local_additions_before += 1;
@@ -735,8 +729,11 @@ fn serialize_hunk(
 }
 
 fn to_u32_line(value: i64, what: &str) -> Result<u32, StageError> {
-    u32::try_from(value)
-        .map_err(|_| StageError::Build(format!("invalid {what}: {value} is not a valid line number")))
+    u32::try_from(value).map_err(|_| {
+        StageError::Build(format!(
+            "invalid {what}: {value} is not a valid line number"
+        ))
+    })
 }
 
 const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
@@ -804,10 +801,7 @@ impl HeaderSpec {
         } else {
             Some(target.clone())
         };
-        let is_rename = file.is_rename
-            && !file.is_new_file
-            && !full_delete
-            && source != target;
+        let is_rename = file.is_rename && !file.is_new_file && !full_delete && source != target;
         Self {
             git_old_path,
             git_new_path,
@@ -838,10 +832,7 @@ fn write_file_header(out: &mut Vec<u8>, spec: &HeaderSpec) {
     );
 
     if spec.is_new_file {
-        let mode = spec
-            .new_file_mode
-            .or(spec.new_mode)
-            .unwrap_or(0o100644);
+        let mode = spec.new_file_mode.or(spec.new_mode).unwrap_or(0o100644);
         out.extend_from_slice(format!("new file mode {mode:o}\n").as_bytes());
     } else if spec.full_delete {
         let mode = spec.old_mode.unwrap_or(0o100644);
@@ -860,25 +851,21 @@ fn write_file_header(out: &mut Vec<u8>, spec: &HeaderSpec) {
         }
         let old = spec.old_side_path.as_deref().unwrap_or_default();
         let new = spec.new_side_path.as_deref().unwrap_or_default();
-        out.extend_from_slice(
-            format!("rename from {}\n", quote_path(old, None)).as_bytes(),
-        );
-        out.extend_from_slice(
-            format!("rename to {}\n", quote_path(new, None)).as_bytes(),
-        );
+        out.extend_from_slice(format!("rename from {}\n", quote_path(old, None)).as_bytes());
+        out.extend_from_slice(format!("rename to {}\n", quote_path(new, None)).as_bytes());
     }
 
     if spec.has_hunks {
         match &spec.old_side_path {
-            Some(path) => out.extend_from_slice(
-                format!("--- {}\n", quote_path(path, Some(b'a'))).as_bytes(),
-            ),
+            Some(path) => {
+                out.extend_from_slice(format!("--- {}\n", quote_path(path, Some(b'a'))).as_bytes())
+            }
             None => out.extend_from_slice(b"--- /dev/null\n"),
         }
         match &spec.new_side_path {
-            Some(path) => out.extend_from_slice(
-                format!("+++ {}\n", quote_path(path, Some(b'b'))).as_bytes(),
-            ),
+            Some(path) => {
+                out.extend_from_slice(format!("+++ {}\n", quote_path(path, Some(b'b'))).as_bytes())
+            }
             None => out.extend_from_slice(b"+++ /dev/null\n"),
         }
     }
@@ -1120,7 +1107,12 @@ pub fn changed_lines(patch: &FilePatch) -> Vec<(LineKind, Option<u32>, Option<u3
     for hunk in &patch.hunks {
         for line in &hunk.lines {
             if line.kind != LineKind::Context {
-                lines.push((line.kind, line.old_lineno, line.new_lineno, line.content.as_str()));
+                lines.push((
+                    line.kind,
+                    line.old_lineno,
+                    line.new_lineno,
+                    line.content.as_str(),
+                ));
             }
         }
     }

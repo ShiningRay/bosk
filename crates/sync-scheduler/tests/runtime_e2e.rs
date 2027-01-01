@@ -22,8 +22,8 @@ use common::{
     wait_until, worktree_snapshot,
 };
 use sync_scheduler::{
-    CancelToken, Clock, Connectivity, FetchDriver, FetchOutcome, FetchRequest, FailureKind,
-    FailureReason, FetchScheduleConfig, FetchStatus, GitFetchDriver, GlobalSchedule, Interval,
+    CancelToken, Clock, Connectivity, FailureKind, FailureReason, FetchDriver, FetchOutcome,
+    FetchRequest, FetchScheduleConfig, FetchStatus, GitFetchDriver, GlobalSchedule, Interval,
     ManualClock, ScheduleStore, SchedulerOptions, SkipReason, SyncScheduler, SystemClock,
 };
 
@@ -71,7 +71,8 @@ fn scheduled_fetch_updates_remote_tracking_ref_and_keeps_worktree_and_local_bran
     assert_eq!(initial_head, initial_origin_main);
 
     // 模拟别人推送：本地尚未 fetch，remote-tracking ref 仍指向旧提交。
-    let upstream_one = fx.upstream_commit("upstream-1.txt", "first upstream change\n", "upstream one");
+    let upstream_one =
+        fx.upstream_commit("upstream-1.txt", "first upstream change\n", "upstream one");
     assert_ne!(upstream_one, initial_origin_main);
 
     let clock = Arc::new(ManualClock::new(T0));
@@ -117,7 +118,10 @@ fn scheduled_fetch_updates_remote_tracking_ref_and_keeps_worktree_and_local_bran
     assert_eq!(status.next_due, Some(T0 + 300_000));
 
     // 远端引用更新；工作区、本地分支、HEAD 均不变。
-    assert_eq!(rev_parse(&fx.local, "refs/remotes/origin/main"), upstream_one);
+    assert_eq!(
+        rev_parse(&fx.local, "refs/remotes/origin/main"),
+        upstream_one
+    );
     assert_eq!(rev_parse(&fx.local, "HEAD"), initial_head);
     assert_eq!(local_branch_refs(&fx.local), initial_branches);
     assert_eq!(worktree_snapshot(&fx.local), initial_worktree);
@@ -137,7 +141,8 @@ fn scheduled_fetch_updates_remote_tracking_ref_and_keeps_worktree_and_local_bran
     assert_eq!(persisted.repos[0].outcome, Some(FetchOutcome::Updated));
 
     // 第二轮：先确认未到周期不 fetch，到点自动 fetch 新提交。
-    let upstream_two = fx.upstream_commit("upstream-2.txt", "second upstream change\n", "upstream two");
+    let upstream_two =
+        fx.upstream_commit("upstream-2.txt", "second upstream change\n", "upstream two");
     clock.advance_ms(4 * 60 * 1000); // T0 + 4min，未到 5min 周期
     scheduler.wake();
     std::thread::sleep(Duration::from_millis(150));
@@ -146,7 +151,10 @@ fn scheduled_fetch_updates_remote_tracking_ref_and_keeps_worktree_and_local_bran
         Some(T0),
         "must not fetch before next_due"
     );
-    assert_eq!(rev_parse(&fx.local, "refs/remotes/origin/main"), upstream_one);
+    assert_eq!(
+        rev_parse(&fx.local, "refs/remotes/origin/main"),
+        upstream_one
+    );
 
     clock.advance_ms(60 * 1000); // T0 + 5min = next_due
     scheduler.wake();
@@ -162,7 +170,10 @@ fn scheduled_fetch_updates_remote_tracking_ref_and_keeps_worktree_and_local_bran
     let status = scheduler.status(&fx.local).expect("status");
     assert_eq!(status.outcome, Some(FetchOutcome::Updated));
     assert_eq!(status.next_due, Some(T0 + 600_000));
-    assert_eq!(rev_parse(&fx.local, "refs/remotes/origin/main"), upstream_two);
+    assert_eq!(
+        rev_parse(&fx.local, "refs/remotes/origin/main"),
+        upstream_two
+    );
     assert_eq!(rev_parse(&fx.local, "HEAD"), initial_head);
     assert_eq!(local_branch_refs(&fx.local), initial_branches);
     assert_eq!(worktree_snapshot(&fx.local), initial_worktree);
@@ -198,13 +209,19 @@ fn no_remote_repo_is_skipped_without_backoff_or_status_file_when_disabled() {
 
     assert!(
         wait_until(Duration::from_secs(20), || {
-            scheduler.status(&repo).and_then(|status| status.outcome).is_some()
+            scheduler
+                .status(&repo)
+                .and_then(|status| status.outcome)
+                .is_some()
         }),
         "no-remote repo did not reach a skipped status; status={:?}",
         scheduler.status(&repo)
     );
     let status = scheduler.status(&repo).expect("status");
-    assert_eq!(status.outcome, Some(FetchOutcome::Skipped(SkipReason::NoRemote)));
+    assert_eq!(
+        status.outcome,
+        Some(FetchOutcome::Skipped(SkipReason::NoRemote))
+    );
     assert_eq!(status.consecutive_failures, 0);
     assert_eq!(status.last_attempt_at, Some(T0));
     assert_eq!(status.last_success_at, None);
@@ -273,14 +290,20 @@ impl FetchDriver for ProbeDriver {
             self.active.fetch_sub(1, Ordering::SeqCst);
             let mut inner = self.state.inner.lock().expect("probe mutex");
             inner.active_total -= 1;
-            inner.active_by_gitdir.entry(lock_key.clone()).and_modify(|count| *count -= 1);
+            inner
+                .active_by_gitdir
+                .entry(lock_key.clone())
+                .and_modify(|count| *count -= 1);
             self.state.cv.notify_all();
             return FetchOutcome::Failed(FailureReason::cancelled());
         }
         self.active.fetch_sub(1, Ordering::SeqCst);
         let mut inner = self.state.inner.lock().expect("probe mutex");
         inner.active_total -= 1;
-        inner.active_by_gitdir.entry(lock_key).and_modify(|count| *count -= 1);
+        inner
+            .active_by_gitdir
+            .entry(lock_key)
+            .and_modify(|count| *count -= 1);
         self.state.cv.notify_all();
         FetchOutcome::Updated
     }
@@ -338,22 +361,37 @@ fn runtime_serializes_same_gitdir_worktrees_and_caps_global_concurrency() {
         let inner = probe.inner.lock().expect("probe mutex");
         inner.calls.len() == 2 && inner.active_total == 2
     });
-    assert!(blocked, "expected exactly two blocked fetch calls; state={:?}", {
-        let inner = probe.inner.lock().expect("probe mutex");
-        (inner.calls.clone(), inner.active_total)
-    });
+    assert!(
+        blocked,
+        "expected exactly two blocked fetch calls; state={:?}",
+        {
+            let inner = probe.inner.lock().expect("probe mutex");
+            (inner.calls.clone(), inner.active_total)
+        }
+    );
     {
         let inner = probe.inner.lock().expect("probe mutex");
         assert_eq!(inner.max_total, 2);
         let main_layout = sync_scheduler::resolve_repo_layout(&main);
         let wt_layout = sync_scheduler::resolve_repo_layout(&wt);
         assert_eq!(main_layout.lock_key, wt_layout.lock_key);
-        let main_active = inner.active_by_gitdir.get(&main_layout.lock_key).copied().unwrap_or(0);
-        assert_eq!(main_active, 1, "main and linked worktree must never run concurrently");
+        let main_active = inner
+            .active_by_gitdir
+            .get(&main_layout.lock_key)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            main_active, 1,
+            "main and linked worktree must never run concurrently"
+        );
         let calls = inner.calls.clone();
         assert!(calls.contains(&main) || calls.contains(&wt));
         assert!(calls.contains(&other));
-        assert_eq!(calls.iter().filter(|path| *path == &wt).count() + calls.iter().filter(|path| *path == &main).count(), 1);
+        assert_eq!(
+            calls.iter().filter(|path| *path == &wt).count()
+                + calls.iter().filter(|path| *path == &main).count(),
+            1
+        );
     }
 
     // 释放阻塞：其余仓库随后完成，任何时刻同 gitdir 并发不超过 1、全局不超过 2。
@@ -375,7 +413,11 @@ fn runtime_serializes_same_gitdir_worktrees_and_caps_global_concurrency() {
     );
     {
         let inner = probe.inner.lock().expect("probe mutex");
-        assert!(inner.max_total <= 2, "global concurrency exceeded: {}", inner.max_total);
+        assert!(
+            inner.max_total <= 2,
+            "global concurrency exceeded: {}",
+            inner.max_total
+        );
         assert!(
             inner.max_by_gitdir.values().all(|max| *max <= 1),
             "same gitdir ran concurrently: {:?}",
@@ -449,10 +491,17 @@ fn runtime_offline_connectivity_skips_without_calling_driver_then_recovers() {
             .is_some_and(|status| status.outcome.is_some())
     }));
     let status = scheduler.status(&repo).expect("status");
-    assert_eq!(status.outcome, Some(FetchOutcome::Skipped(SkipReason::Offline)));
+    assert_eq!(
+        status.outcome,
+        Some(FetchOutcome::Skipped(SkipReason::Offline))
+    );
     assert_eq!(status.consecutive_failures, 1);
     assert_eq!(status.next_due, Some(T0 + 30_000));
-    assert_eq!(attempts.load(Ordering::SeqCst), 0, "offline must not call driver");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        0,
+        "offline must not call driver"
+    );
 
     online.store(true, Ordering::SeqCst);
     clock.advance_ms(30_000);
@@ -605,7 +654,11 @@ fn stop_cancels_inflight_fetch_and_is_idempotent() {
         "timer thread must exit before stop() returns"
     );
     scheduler.stop(); // 幂等
-    assert!(scheduler.set_config(config(Interval::MIN_5, false)).is_err());
+    assert!(
+        scheduler
+            .set_config(config(Interval::MIN_5, false))
+            .is_err()
+    );
 }
 
 #[test]
@@ -699,19 +752,29 @@ fn git_driver_fetches_all_remotes_prunes_and_honors_remote_filter() {
     };
     let outcome = driver.fetch(&request, &cancel);
     assert_eq!(outcome, FetchOutcome::Updated);
-    assert!(git_succeeds(&fx.local, &["rev-parse", "--verify", "refs/remotes/origin/gone"]));
+    assert!(git_succeeds(
+        &fx.local,
+        &["rev-parse", "--verify", "refs/remotes/origin/gone"]
+    ));
 
     // 上游删除分支；auto_prune=true 的下一次 fetch 移除 stale remote-tracking ref。
     git(&fx.seed, &["push", "-q", "origin", "--delete", "gone"]);
     let outcome = driver.fetch(&request, &cancel);
     assert_eq!(outcome, FetchOutcome::Updated);
-    assert!(!git_succeeds(&fx.local, &["rev-parse", "--verify", "refs/remotes/origin/gone"]));
+    assert!(!git_succeeds(
+        &fx.local,
+        &["rev-parse", "--verify", "refs/remotes/origin/gone"]
+    ));
     assert_eq!(rev_parse(&fx.local, "HEAD"), initial_head);
     assert_eq!(local_branch_refs(&fx.local), initial_branches);
     assert_eq!(worktree_snapshot(&fx.local), initial_worktree);
 
     // 按配置仅 fetch 指定 remote。
-    let upstream = fx.upstream_commit("specific.txt", "specific remote\n", "specific remote commit");
+    let upstream = fx.upstream_commit(
+        "specific.txt",
+        "specific remote\n",
+        "specific remote commit",
+    );
     let specific_request = FetchRequest {
         repo: fx.local.clone(),
         gitdir: fx.local.join(".git"),
@@ -743,10 +806,21 @@ fn git_driver_fetches_all_remotes_prunes_and_honors_remote_filter() {
     git(&second_bare, &["init", "--bare", "-q", "-b", "main"]);
     let second_seed = fx.root.join("second-seed");
     init_repo_with_commit(&second_seed);
-    git(&second_seed, &["remote", "add", "origin", second_bare.to_str().expect("utf8")]);
+    git(
+        &second_seed,
+        &[
+            "remote",
+            "add",
+            "origin",
+            second_bare.to_str().expect("utf8"),
+        ],
+    );
     git(&second_seed, &["push", "-q", "-u", "origin", "main"]);
     let second_head = rev_parse(&second_seed, "HEAD");
-    git(&fx.local, &["remote", "add", "second", &file_url(&second_bare)]);
+    git(
+        &fx.local,
+        &["remote", "add", "second", &file_url(&second_bare)],
+    );
     let all_request = FetchRequest {
         repo: fx.local.clone(),
         gitdir: fx.local.join(".git"),
@@ -755,7 +829,10 @@ fn git_driver_fetches_all_remotes_prunes_and_honors_remote_filter() {
     };
     let outcome = driver.fetch(&all_request, &cancel);
     assert_eq!(outcome, FetchOutcome::Updated);
-    assert_eq!(rev_parse(&fx.local, "refs/remotes/second/main"), second_head);
+    assert_eq!(
+        rev_parse(&fx.local, "refs/remotes/second/main"),
+        second_head
+    );
     // 只 fetch origin 时不再碰 second。
     let second_seed_head = rev_parse(&second_seed, "HEAD");
     write_commit(&second_seed, "second2.txt", "second change\n", "second two");

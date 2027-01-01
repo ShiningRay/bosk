@@ -17,8 +17,8 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::Ordering::AcqRel;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -118,23 +118,34 @@ impl TaskCell {
 
     /// 排队 → 运行（worker 取到任务时）。已被取消则失败（任务不得运行）。
     fn take_over(&self) -> bool {
-        self.0.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_ok()
+        self.0
+            .compare_exchange(QUEUED, RUNNING, AcqRel, Acquire)
+            .is_ok()
     }
 
     /// 排队/运行 → 取消（句柄、LatestSlot、池关停共用入口）。
     fn cancel(&self) -> bool {
-        self.0.compare_exchange(QUEUED, CANCELLED, AcqRel, Acquire).is_ok()
-            || self.0.compare_exchange(RUNNING, CANCELLED, AcqRel, Acquire).is_ok()
+        self.0
+            .compare_exchange(QUEUED, CANCELLED, AcqRel, Acquire)
+            .is_ok()
+            || self
+                .0
+                .compare_exchange(RUNNING, CANCELLED, AcqRel, Acquire)
+                .is_ok()
     }
 
     /// 运行 → 完成（赢者才能投递 `Completed`）。
     fn finish(&self) -> bool {
-        self.0.compare_exchange(RUNNING, FINISHED, AcqRel, Acquire).is_ok()
+        self.0
+            .compare_exchange(RUNNING, FINISHED, AcqRel, Acquire)
+            .is_ok()
     }
 
     /// 运行 → panic（赢者才能投递 `Panicked`）。
     fn mark_panicked(&self) -> bool {
-        self.0.compare_exchange(RUNNING, PANICKED, AcqRel, Acquire).is_ok()
+        self.0
+            .compare_exchange(RUNNING, PANICKED, AcqRel, Acquire)
+            .is_ok()
     }
 
     fn status(&self) -> TaskStatus {
@@ -333,7 +344,12 @@ impl Scheduler {
 
     /// 「最新任务」模式（issue #14 / plan §6.3：切换 commit 即取消旧任务）：
     /// 每次提交自动取消上一个仍在跑的任务，旧结果即使已算完也不投递。
-    pub fn spawn_latest<F, T>(&self, slot: &LatestSlot, priority: Priority, task: F) -> LatestHandle<T>
+    pub fn spawn_latest<F, T>(
+        &self,
+        slot: &LatestSlot,
+        priority: Priority,
+        task: F,
+    ) -> LatestHandle<T>
     where
         F: FnOnce(CancelToken) -> T + Send + 'static,
         T: Send + 'static,
@@ -407,7 +423,12 @@ impl Scheduler {
         }
     }
 
-    fn spawn_with_token<F, T>(&self, token: CancelToken, priority: Priority, task: F) -> TaskHandle<T>
+    fn spawn_with_token<F, T>(
+        &self,
+        token: CancelToken,
+        priority: Priority,
+        task: F,
+    ) -> TaskHandle<T>
     where
         F: FnOnce(CancelToken) -> T + Send + 'static,
         T: Send + 'static,
@@ -505,11 +526,16 @@ impl SchedulerBuilder {
             on_panic: self.on_panic,
             worker_count,
         });
-        let scheduler = Scheduler { inner: inner.clone() };
+        let scheduler = Scheduler {
+            inner: inner.clone(),
+        };
         for index in 0..worker_count {
             let inner = inner.clone();
             let name = format!("{}-{index}", self.thread_name_prefix);
-            match thread::Builder::new().name(name).spawn(move || worker_loop(inner)) {
+            match thread::Builder::new()
+                .name(name)
+                .spawn(move || worker_loop(inner))
+            {
                 Ok(handle) => scheduler
                     .inner
                     .workers
@@ -715,7 +741,8 @@ mod tests {
         heap.push(entry(Priority::Interactive, 3));
         heap.push(entry(Priority::Normal, 4));
         heap.push(entry(Priority::Background, 5));
-        let order: Vec<(Priority, u64)> = std::iter::from_fn(|| heap.pop().map(|e| (e.priority, e.seq))).collect();
+        let order: Vec<(Priority, u64)> =
+            std::iter::from_fn(|| heap.pop().map(|e| (e.priority, e.seq))).collect();
         assert_eq!(
             order,
             vec![

@@ -20,10 +20,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "bosk-viewmodels-it-{name}-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("bosk-viewmodels-it-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create fixture dir");
         for args in [
@@ -53,7 +51,8 @@ impl Fixture {
             let message = format!("commit {i}\n");
             let content = format!("content {i}\n");
             write!(writer, "commit refs/heads/main\nmark :{i}\n").expect("write commit line");
-            writeln!(writer, "author Bosk Test <test@bosk.local> {ts} +0000").expect("write author");
+            writeln!(writer, "author Bosk Test <test@bosk.local> {ts} +0000")
+                .expect("write author");
             write!(
                 writer,
                 "committer Bosk Test <test@bosk.local> {ts} +0000\ndata {}\n{message}",
@@ -124,11 +123,7 @@ fn wait_until_complete(session: &RepoSession<()>, timeout: Duration) -> CommitLi
     }
 }
 
-fn count_subscriber() -> (
-    Arc<AtomicU64>,
-    Arc<AtomicU64>,
-    Arc<Mutex<Vec<u64>>>,
-) {
+fn count_subscriber() -> (Arc<AtomicU64>, Arc<AtomicU64>, Arc<Mutex<Vec<u64>>>) {
     (
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),
@@ -144,13 +139,19 @@ fn stream_commits_feeds_commit_list_model_end_to_end() {
     let (hits, events_sum, revisions) = count_subscriber();
     let _subscription;
     {
-        let (hits, events_sum, revisions) =
-            (Arc::clone(&hits), Arc::clone(&events_sum), Arc::clone(&revisions));
+        let (hits, events_sum, revisions) = (
+            Arc::clone(&hits),
+            Arc::clone(&events_sum),
+            Arc::clone(&revisions),
+        );
         // 订阅句柄必须持有：drop 即退订。
         _subscription = session.subscribe(move |notice: &ChangeNotice| {
             hits.fetch_add(1, Ordering::Relaxed);
             events_sum.fetch_add(notice.events, Ordering::Relaxed);
-            revisions.lock().expect("revisions lock").push(notice.revision);
+            revisions
+                .lock()
+                .expect("revisions lock")
+                .push(notice.revision);
         });
     }
 
@@ -174,8 +175,16 @@ fn stream_commits_feeds_commit_list_model_end_to_end() {
     assert_eq!(snapshot.window_start(), 0);
     assert_eq!(snapshot.total_seen(), 200);
     for (i, row) in snapshot.rows().iter().enumerate() {
-        assert_eq!(row.oid.to_string(), expected[i], "第 {i} 行 oid 与 rev-list 一致");
-        assert_eq!(row.subject, format!("commit {}", 200 - i), "顺序确定（新→旧）");
+        assert_eq!(
+            row.oid.to_string(),
+            expected[i],
+            "第 {i} 行 oid 与 rev-list 一致"
+        );
+        assert_eq!(
+            row.subject,
+            format!("commit {}", 200 - i),
+            "顺序确定（新→旧）"
+        );
     }
     assert!(snapshot.is_complete());
     assert!(
@@ -188,7 +197,11 @@ fn stream_commits_feeds_commit_list_model_end_to_end() {
         "reset + 4 批 + complete 全部合并交付"
     );
     let delivered = revisions.lock().expect("revisions lock").last().copied();
-    assert_eq!(delivered, Some(session.revision()), "最终通知携带最新 revision");
+    assert_eq!(
+        delivered,
+        Some(session.revision()),
+        "最终通知携带最新 revision"
+    );
     println!(
         "[viewmodels e2e] 200 commits: {elapsed:?}, {} notify 次（{} 事件合并）",
         hits.load(Ordering::Relaxed),

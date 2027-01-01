@@ -2,7 +2,9 @@
 //! 默认 Dock 布局 → dump → JSON → load（经 PanelRegistry 重建面板）→ dump，
 //! 两次 dump 必须完全一致；并断言默认形状（center/left/bottom + 面板名）。
 
-use gpui_kit::component::dock::{DockArea, DockAreaState, DockSkin, DockPlacement, DockState, PanelInfo};
+use gpui_kit::component::dock::{
+    DockArea, DockAreaState, DockPlacement, DockSkin, DockState, PanelInfo,
+};
 use gpui_kit::{AppContext as _, TestAppContext, VisualContext as _};
 use ui_workbench::{STATE_VERSION, install_default_layout, register_workbench_panels};
 

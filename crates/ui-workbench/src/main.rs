@@ -33,7 +33,10 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use git_engine::Oid;
-use gpui_kit::{AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
+use gpui_kit::{
+    AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px,
+    size,
+};
 use ui_workbench::{
     BenchRun, COMMIT_GRAPH_WINDOW, DiffBenchRun, LayoutStore, SettingsGlobal, SettingsStore,
     SidebarBenchRun, StatusBenchRun, WINDOW_TITLE, WorkbenchView, default_state_dir,
@@ -102,10 +105,7 @@ fn parse_cli() -> Cli {
 /// 侧栏 bench 夹具：临时仓库 + 5,001 refs（2,500 本地分支 + 1,500 远程分支
 /// 分布在 origin/upstream/fork + 1,000 轻量标签 + 1 个 annotated tag）。
 fn build_sidebar_bench_fixture() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "bosk-sidebar-bench-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("bosk-sidebar-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create sidebar bench repo dir");
     let git = |args: &[&str]| {
@@ -197,10 +197,7 @@ fn build_sidebar_bench_fixture() -> PathBuf {
 /// diff bench 夹具：临时仓库 + 普通 commit（≤2000 行 diff）+ 大 commit
 ///（50k 行 diff）。返回 (repo 路径, small oid, large oid, 大文件路径, 大文件新增行数)。
 fn build_diff_bench_fixture() -> (PathBuf, Oid, Oid, String, usize) {
-    let dir = std::env::temp_dir().join(format!(
-        "bosk-workbench-diffbench-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("bosk-workbench-diffbench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).expect("create fixture dir");
     let git = |args: &[&str]| {
@@ -247,7 +244,10 @@ fn build_diff_bench_fixture() -> (PathBuf, Oid, Oid, String, usize) {
     std::fs::write(dir.join("src/lib.rs"), lib.join("\n")).expect("write");
     std::fs::write(
         dir.join("src/feature.rs"),
-        (0..600).map(|i| format!("feature fn {i}() {{}}")).collect::<Vec<_>>().join("\n"),
+        (0..600)
+            .map(|i| format!("feature fn {i}() {{}}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
     )
     .expect("write");
     git(&["add", "."]);
@@ -265,7 +265,12 @@ fn build_diff_bench_fixture() -> (PathBuf, Oid, Oid, String, usize) {
     )
     .expect("write big file");
     git(&["add", "."]);
-    git(&["commit", "-m", "large commit (50k lines) for diff bench", "-q"]);
+    git(&[
+        "commit",
+        "-m",
+        "large commit (50k lines) for diff bench",
+        "-q",
+    ]);
     let large = rev("HEAD");
 
     println!(
@@ -274,7 +279,13 @@ fn build_diff_bench_fixture() -> (PathBuf, Oid, Oid, String, usize) {
         small.hex_prefix(7),
         large.hex_prefix(7),
     );
-    (dir, small, large, "src/big_50k.txt".to_string(), large_lines)
+    (
+        dir,
+        small,
+        large,
+        "src/big_50k.txt".to_string(),
+        large_lines,
+    )
 }
 
 fn base_lines(tag: &str, count: usize) -> Vec<String> {
@@ -300,13 +311,17 @@ fn main() {
             fixture_started.elapsed().as_secs_f64()
         );
     }
-    let bench_repo = cli.bench_repo.clone().unwrap_or_else(|| PathBuf::from(BENCH_DEFAULT_REPO));
+    let bench_repo = cli
+        .bench_repo
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(BENCH_DEFAULT_REPO));
     let repos = if cli.status_bench {
         // status bench：dirty-50k 夹具（--repo 可覆盖）。
-        vec![cli
-            .bench_repo
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(STATUS_BENCH_DEFAULT_REPO))]
+        vec![
+            cli.bench_repo
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(STATUS_BENCH_DEFAULT_REPO)),
+        ]
     } else if let Some(dir) = &sidebar_bench_fixture {
         vec![dir.clone()]
     } else if let Some((dir, ..)) = &diff_bench_fixture {
@@ -376,9 +391,13 @@ fn main() {
             cx.bind_keys(tab_action_bindings());
             cx.bind_keys(preferences_key_bindings());
             register_workbench_panels(cx);
-            cx.set_global(SettingsGlobal { store: settings_store });
+            cx.set_global(SettingsGlobal {
+                store: settings_store,
+            });
             if cli.bench {
-                cx.set_global(BenchRun { max_count: cli.bench_count });
+                cx.set_global(BenchRun {
+                    max_count: cli.bench_count,
+                });
             }
             if let Some(run) = diff_bench_run {
                 cx.set_global(run);

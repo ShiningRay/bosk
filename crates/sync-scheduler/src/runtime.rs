@@ -152,18 +152,21 @@ impl SyncSchedulerBuilder {
             thread::Builder::new()
                 .name("sync-scheduler-timer".into())
                 .spawn(move || {
-                    timer_loop(TimerContext {
-                        core,
-                        clock,
-                        driver,
-                        connectivity,
-                        workers,
-                        tx: tx_for_timer,
-                        store,
-                        on_status,
-                        options: timer_options,
-                        cancel: cancel_for_timer,
-                    }, rx);
+                    timer_loop(
+                        TimerContext {
+                            core,
+                            clock,
+                            driver,
+                            connectivity,
+                            workers,
+                            tx: tx_for_timer,
+                            store,
+                            on_status,
+                            options: timer_options,
+                            cancel: cancel_for_timer,
+                        },
+                        rx,
+                    );
                 })?
         };
         Ok(SyncScheduler {
@@ -373,7 +376,12 @@ fn timer_loop(context: TimerContext, rx: Receiver<Control>) {
                     callback(status);
                 }
             }
-            persist_status(&context.core, context.store.as_ref(), context.options.persist_status, now_ms);
+            persist_status(
+                &context.core,
+                context.store.as_ref(),
+                context.options.persist_status,
+                now_ms,
+            );
         }
         for task in dispatches {
             spawn_fetch(&context, task);
@@ -403,29 +411,35 @@ fn spawn_fetch(context: &TimerContext, task: DispatchTask) {
     let tx = context.tx.clone();
     let attempt_id = task.attempt_id;
     let request = task.request;
-    let handle = context.workers.spawn(Priority::Background, move |_pool_token| {
-        let outcome = if cancel.is_cancelled() {
-            FetchOutcome::Failed(FailureReason::cancelled())
-        } else {
-            match catch_unwind(AssertUnwindSafe(|| driver.fetch(&request, &cancel))) {
-                Ok(outcome) => outcome,
-                Err(_) => FetchOutcome::Failed(FailureReason::other("fetch driver panicked")),
-            }
-        };
-        let finished_at_ms = clock.now_ms();
-        let _ = tx.send(Control::Completion(Completion {
-            attempt_id,
-            outcome,
-            finished_at_ms,
-        }));
-    });
+    let handle = context
+        .workers
+        .spawn(Priority::Background, move |_pool_token| {
+            let outcome = if cancel.is_cancelled() {
+                FetchOutcome::Failed(FailureReason::cancelled())
+            } else {
+                match catch_unwind(AssertUnwindSafe(|| driver.fetch(&request, &cancel))) {
+                    Ok(outcome) => outcome,
+                    Err(_) => FetchOutcome::Failed(FailureReason::other("fetch driver panicked")),
+                }
+            };
+            let finished_at_ms = clock.now_ms();
+            let _ = tx.send(Control::Completion(Completion {
+                attempt_id,
+                outcome,
+                finished_at_ms,
+            }));
+        });
     handle.detach();
 }
 
 fn apply_completion(context: &TimerContext, completion: Completion) {
     let status = {
         let mut core = lock_core(&context.core);
-        core.complete(completion.attempt_id, completion.outcome, completion.finished_at_ms)
+        core.complete(
+            completion.attempt_id,
+            completion.outcome,
+            completion.finished_at_ms,
+        )
     };
     let Some(status) = status else {
         return;

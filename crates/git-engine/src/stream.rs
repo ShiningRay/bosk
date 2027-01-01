@@ -5,9 +5,9 @@
 //!（逐提交检查）停止。两条路径都会置位 stopped 标志，宿主可用
 //! [`CommitStream::wait_stopped`] 观察线程收尾。
 
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::error::EngineError;
@@ -65,8 +65,16 @@ pub struct CommitStream {
 }
 
 impl CommitStream {
-    pub(crate) fn new(rx: Receiver<StreamEvent>, stopped: Arc<AtomicBool>, cancel: Arc<AtomicBool>) -> Self {
-        Self { rx, stopped, cancel }
+    pub(crate) fn new(
+        rx: Receiver<StreamEvent>,
+        stopped: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            rx,
+            stopped,
+            cancel,
+        }
     }
 
     /// 显式取消：读取线程在下一个提交边界停止（逐提交检查原子标记）。
@@ -113,8 +121,16 @@ pub fn drain_available(
             Ok(StreamEvent::Batch { start_index, rows }) => {
                 on_event(DrainEvent::Batch { start_index, rows })
             }
-            Ok(StreamEvent::Done { total, elapsed_ms, cutoff_applied }) => {
-                on_event(DrainEvent::Done { total, elapsed_ms, cutoff_applied });
+            Ok(StreamEvent::Done {
+                total,
+                elapsed_ms,
+                cutoff_applied,
+            }) => {
+                on_event(DrainEvent::Done {
+                    total,
+                    elapsed_ms,
+                    cutoff_applied,
+                });
                 return DrainOutcome::Finished;
             }
             Err(TryRecvError::Disconnected) => return DrainOutcome::Finished,

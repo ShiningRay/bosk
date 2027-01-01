@@ -34,7 +34,11 @@ fn main() {
                 repo = PathBuf::from(args.next().expect("--repo needs a value"));
             }
             "--count" => {
-                count = args.next().expect("--count needs a value").parse().expect("count");
+                count = args
+                    .next()
+                    .expect("--count needs a value")
+                    .parse()
+                    .expect("count");
             }
             other => panic!("unknown arg: {other}"),
         }
@@ -44,8 +48,7 @@ fn main() {
     println!("repo: {}", repo.display());
     println!("unique blobs in HEAD tree: {}", oids.len());
     assert!(!oids.is_empty(), "fixture repo has no blobs");
-    let total: Vec<&str> =
-        (0..count).map(|i| oids[i % oids.len()].as_str()).collect();
+    let total: Vec<&str> = (0..count).map(|i| oids[i % oids.len()].as_str()).collect();
     println!("ops per mode: {}", total.len());
 
     // 正确性对照：池化 vs 逐次 spawn 逐字节一致（抽样前 100 个全比 + 全部长度比）。
@@ -111,9 +114,15 @@ fn main() {
         );
     };
     println!("---- results ----");
-    report("metadata (batch-check)", spawn_check_total, pool_check_total);
+    report(
+        "metadata (batch-check)",
+        spawn_check_total,
+        pool_check_total,
+    );
     report("content (batch)", spawn_read_total, pool_read_total);
-    println!("pool live processes: check={pool_live_after_check} read={pool_live_after_read} (max 4 + 2)");
+    println!(
+        "pool live processes: check={pool_live_after_check} read={pool_live_after_read} (max 4 + 2)"
+    );
 
     // 引擎读路径抽查（read_blob 走池）：10 个 blob 与 spawn 一致。
     let engine = open(&repo).expect("open engine");
@@ -141,7 +150,12 @@ fn list_head_blob_oids(repo: &PathBuf) -> Vec<String> {
         if entry.is_empty() {
             continue;
         }
-        let meta = String::from_utf8_lossy(&entry[..entry.iter().position(|&b| b == b'\t').unwrap_or(entry.len())]);
+        let meta = String::from_utf8_lossy(
+            &entry[..entry
+                .iter()
+                .position(|&b| b == b'\t')
+                .unwrap_or(entry.len())],
+        );
         let mut parts = meta.split_whitespace();
         let _mode = parts.next();
         let kind = parts.next();
@@ -159,7 +173,11 @@ fn list_head_blob_oids(repo: &PathBuf) -> Vec<String> {
 fn spawn_check(repo: &PathBuf, oid: &str) -> (String, u64) {
     let mut child = spawn_cat_file(repo, true);
     let mut stdin: ChildStdin = child.stdin.take().expect("stdin");
-    stdin.write_all(oid.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush()).expect("write request");
+    stdin
+        .write_all(oid.as_bytes())
+        .and_then(|_| stdin.write_all(b"\n"))
+        .and_then(|_| stdin.flush())
+        .expect("write request");
     drop(stdin);
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
     let mut header = String::new();
@@ -173,7 +191,11 @@ fn spawn_check(repo: &PathBuf, oid: &str) -> (String, u64) {
 fn spawn_read(repo: &PathBuf, oid: &str) -> Vec<u8> {
     let mut child = spawn_cat_file(repo, false);
     let mut stdin: ChildStdin = child.stdin.take().expect("stdin");
-    stdin.write_all(oid.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush()).expect("write request");
+    stdin
+        .write_all(oid.as_bytes())
+        .and_then(|_| stdin.write_all(b"\n"))
+        .and_then(|_| stdin.flush())
+        .expect("write request");
     drop(stdin);
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
     let mut header = String::new();
@@ -196,7 +218,9 @@ fn spawn_cat_file(repo: &PathBuf, check: bool) -> Child {
     } else {
         cmd.arg("--batch");
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     cmd.spawn().expect("spawn git cat-file")
 }
 

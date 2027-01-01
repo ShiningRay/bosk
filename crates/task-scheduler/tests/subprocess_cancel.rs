@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use task_scheduler::{CancelToken, SubprocessOutcome, run_cancelable, run_cancelable_with_interval};
+use task_scheduler::{
+    CancelToken, SubprocessOutcome, run_cancelable, run_cancelable_with_interval,
+};
 
 fn silent(mut command: Command) -> Command {
     command.stdout(Stdio::null());
@@ -60,7 +62,8 @@ fn uncancelled_child_exits_normally() {
         command.args(["-c", "exit 7"]);
         command
     };
-    let outcome = run_cancelable_with_interval(&token, &mut command, Duration::from_millis(5)).unwrap();
+    let outcome =
+        run_cancelable_with_interval(&token, &mut command, Duration::from_millis(5)).unwrap();
     match outcome {
         SubprocessOutcome::Exited(status) => assert_eq!(status.code(), Some(7)),
         other => panic!("未取消应正常退出，实际 {other:?}"),
@@ -94,7 +97,10 @@ fn cancel_before_spawn_never_starts_child() {
     );
     // 观察窗：若 bug 复现，子进程会在启动后立即写标记。
     thread::sleep(Duration::from_millis(150));
-    assert!(!marker.exists(), "取消后不应 spawn 子进程（marker 不应存在）");
+    assert!(
+        !marker.exists(),
+        "取消后不应 spawn 子进程（marker 不应存在）"
+    );
 
     let _ = std::fs::remove_file(&marker);
     let _ = std::fs::remove_dir(&dir);
@@ -179,7 +185,9 @@ fn cancel_kills_whole_process_tree_windows() {
             .args(["-NoProfile", "-NonInteractive", "-Command", &query])
             .output();
         if let Ok(output) = output
-            && let Ok(count) = String::from_utf8_lossy(&output.stdout).trim().parse::<u32>()
+            && let Ok(count) = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u32>()
             && count == 0
         {
             gone = true;

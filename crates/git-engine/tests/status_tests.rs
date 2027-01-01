@@ -9,8 +9,8 @@ use std::path::Path;
 use std::process::Command;
 
 use git_engine::{
-    GitEngine, StatusEntry, StatusImpl, StatusKind, StatusState, SubmoduleState, compare_status_sets,
-    open,
+    GitEngine, StatusEntry, StatusImpl, StatusKind, StatusState, SubmoduleState,
+    compare_status_sets, open,
 };
 
 /// 夹具：临时 git 仓库（含需要一并清理的仓库外目录）。
@@ -32,7 +32,10 @@ impl Fixture {
         git(&path, &["init", "-b", "main"]);
         git(&path, &["config", "user.email", "test@bosk.local"]);
         git(&path, &["config", "user.name", "Bosk Test"]);
-        Fixture { path, cleanup: Vec::new() }
+        Fixture {
+            path,
+            cleanup: Vec::new(),
+        }
     }
 
     fn engine(&self) -> git_engine::GixEngine {
@@ -50,7 +53,11 @@ impl Drop for Fixture {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(dir).output().expect("spawn git");
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("spawn git");
     assert!(
         out.status.success(),
         "git {args:?} failed: {}",
@@ -134,17 +141,34 @@ fn scenario_submodules(name: &str) -> Fixture {
     let dir = &f.path;
     git(
         dir,
-        &["-c", "protocol.file.allow=always", "submodule", "add", &sm1.to_string_lossy(), "mysub"],
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sm1.to_string_lossy(),
+            "mysub",
+        ],
     );
     git(
         dir,
-        &["-c", "protocol.file.allow=always", "submodule", "add", &sm2.to_string_lossy(), "mysub2"],
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sm2.to_string_lossy(),
+            "mysub2",
+        ],
     );
     git(dir, &["commit", "-m", "add submodules"]);
     // mysub：内容脏（S.M. 形态）。
     write(&dir.join("mysub"), "s.txt", "s2 modified\n");
     // mysub2：子仓内新提交（SC.. 形态）。
-    git(&dir.join("mysub2"), &["commit", "--allow-empty", "-m", "sm c2"]);
+    git(
+        &dir.join("mysub2"),
+        &["commit", "--allow-empty", "-m", "sm c2"],
+    );
     f
 }
 
@@ -171,10 +195,7 @@ fn assert_set(entries: &[StatusEntry], expected: &[StatusEntry]) {
     actual.sort_by(|a, b| a.path.cmp(&b.path));
     let mut expected: Vec<StatusEntry> = expected.to_vec();
     expected.sort_by(|a, b| a.path.cmp(&b.path));
-    assert_eq!(
-        actual, expected,
-        "status 集合不符；实际 = {actual:#?}"
-    );
+    assert_eq!(actual, expected, "status 集合不符；实际 = {actual:#?}");
 }
 
 fn u(path: &str) -> StatusEntry {
@@ -206,7 +227,10 @@ fn both_impls_parity_on_basic_dirty_scenario() {
     );
     assert_eq!(diff.identical, cli.len());
 
-    let mk = |path: &str, index: Option<StatusState>, worktree: Option<StatusState>, kind: StatusKind| StatusEntry {
+    let mk = |path: &str,
+              index: Option<StatusState>,
+              worktree: Option<StatusState>,
+              kind: StatusKind| StatusEntry {
         path: path.into(),
         orig_path: None,
         index,
@@ -214,19 +238,49 @@ fn both_impls_parity_on_basic_dirty_scenario() {
         kind,
         submodule: None,
     };
-    let mut renamed = mk("ren-new.txt", Some(StatusState::Renamed), None, StatusKind::Renamed);
+    let mut renamed = mk(
+        "ren-new.txt",
+        Some(StatusState::Renamed),
+        None,
+        StatusKind::Renamed,
+    );
     renamed.orig_path = Some("ren-old.txt".into());
 
     assert_set(
         &cli,
         &[
-            mk("base.txt", Some(StatusState::Modified), None, StatusKind::Modified),
-            mk("copy-dst.txt", Some(StatusState::Added), None, StatusKind::Added),
+            mk(
+                "base.txt",
+                Some(StatusState::Modified),
+                None,
+                StatusKind::Modified,
+            ),
+            mk(
+                "copy-dst.txt",
+                Some(StatusState::Added),
+                None,
+                StatusKind::Added,
+            ),
             mk("ita.txt", None, Some(StatusState::Added), StatusKind::Added),
-            mk("kill.txt", Some(StatusState::Deleted), None, StatusKind::Deleted),
-            mk("mod.txt", None, Some(StatusState::Modified), StatusKind::Modified),
+            mk(
+                "kill.txt",
+                Some(StatusState::Deleted),
+                None,
+                StatusKind::Deleted,
+            ),
+            mk(
+                "mod.txt",
+                None,
+                Some(StatusState::Modified),
+                StatusKind::Modified,
+            ),
             renamed,
-            mk("sub/deep.txt", None, Some(StatusState::Deleted), StatusKind::Deleted),
+            mk(
+                "sub/deep.txt",
+                None,
+                Some(StatusState::Deleted),
+                StatusKind::Deleted,
+            ),
             u("newdir/"),
             u("untracked file.txt"),
             u("中文-未跟踪.txt"),
@@ -249,17 +303,27 @@ fn both_impls_parity_on_submodule_scenarios() {
     );
 
     // CLI 输出应包含两条子模块记录，状态位与探针实测一致。
-    let find = |path: &str| cli.iter().find(|e| e.path == path).unwrap_or_else(|| panic!("missing {path}"));
+    let find = |path: &str| {
+        cli.iter()
+            .find(|e| e.path == path)
+            .unwrap_or_else(|| panic!("missing {path}"))
+    };
     let dirty = find("mysub");
     assert_eq!(dirty.kind, StatusKind::Modified);
     assert_eq!(
         dirty.submodule,
-        Some(SubmoduleState { content_modified: true, ..SubmoduleState::default() })
+        Some(SubmoduleState {
+            content_modified: true,
+            ..SubmoduleState::default()
+        })
     );
     let ahead = find("mysub2");
     assert_eq!(
         ahead.submodule,
-        Some(SubmoduleState { commit_differs: true, ..SubmoduleState::default() })
+        Some(SubmoduleState {
+            commit_differs: true,
+            ..SubmoduleState::default()
+        })
     );
 }
 
@@ -290,7 +354,10 @@ fn unborn_repo_reports_empty_for_both_impls() {
     let engine = f.engine();
     for backend in [StatusImpl::GitCli, StatusImpl::Gix] {
         let entries = engine.status_with(backend).expect("status on unborn");
-        assert!(entries.is_empty(), "{backend:?} on unborn repo: {entries:?}");
+        assert!(
+            entries.is_empty(),
+            "{backend:?} on unborn repo: {entries:?}"
+        );
     }
 }
 
@@ -339,11 +406,25 @@ fn ignored_files_not_emitted_by_default_but_parseable() {
     let out = Command::new("git")
         .args(["-C"])
         .arg(dir)
-        .args(["--no-optional-locks", "status", "--porcelain=v2", "-z", "--ignored=matching"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--ignored=matching",
+        ])
         .output()
         .expect("run git status --ignored");
     assert!(out.status.success());
     let entries = git_engine::parse_porcelain_v2(&out.stdout).expect("parse");
-    assert!(entries.iter().any(|e| e.kind == StatusKind::Ignored && e.path == "build/"));
-    assert!(entries.iter().any(|e| e.kind == StatusKind::Ignored && e.path == "trace.log"));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.kind == StatusKind::Ignored && e.path == "build/")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.kind == StatusKind::Ignored && e.path == "trace.log")
+    );
 }

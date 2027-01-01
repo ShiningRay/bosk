@@ -382,10 +382,10 @@ mod tests {
             commit: oid_hex(7),
             path: "src/lib.rs".to_string(),
         };
+        assert_eq!(file.to_string(), format!("{}:src/lib.rs", oid_hex(7)));
         assert_eq!(
-            file.to_string(),
-            format!("{}:src/lib.rs", oid_hex(7))
+            DiffTarget::Commit(oid_hex(7)).to_string(),
+            format!("commit {}", oid_hex(7))
         );
-        assert_eq!(DiffTarget::Commit(oid_hex(7)).to_string(), format!("commit {}", oid_hex(7)));
     }
 }

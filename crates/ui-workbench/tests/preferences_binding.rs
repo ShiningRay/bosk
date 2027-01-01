@@ -58,7 +58,8 @@ fn ctrl_comma_dispatches_open_preferences(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-,");
     cx.update(|_, cx| {
         assert_eq!(
-            view.read(cx).preferences_opens, 1,
+            view.read(cx).preferences_opens,
+            1,
             "Ctrl+, must dispatch OpenPreferences through the keymap"
         );
     });

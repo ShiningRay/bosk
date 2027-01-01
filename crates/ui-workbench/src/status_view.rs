@@ -51,8 +51,8 @@ use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    TestSupportExt as _, Window, div, point, px, rgb,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, WeakEntity, Window, div, point, px, rgb,
 };
 use watcher::{ChangeBatch, RepoWatcher, watch_repo};
 
@@ -245,8 +245,12 @@ impl StatusViewData {
                 _ => {
                     let mut pushed_side = false;
                     if let Some(state) = entry.index {
-                        data.staged
-                            .push(row_for_side(entry, entry_index, StatusGroup::Staged, state));
+                        data.staged.push(row_for_side(
+                            entry,
+                            entry_index,
+                            StatusGroup::Staged,
+                            state,
+                        ));
                         pushed_side = true;
                     }
                     if let Some(state) = entry.worktree {
@@ -313,7 +317,10 @@ impl StatusViewData {
     /// 展平为虚拟列表行：非空分组 = 分组头 + 条目行。
     pub fn flatten(&self) -> Vec<FlatRow> {
         let mut out = Vec::with_capacity(
-            4 + self.staged.len() + self.unstaged.len() + self.untracked.len() + self.unmerged.len(),
+            4 + self.staged.len()
+                + self.unstaged.len()
+                + self.untracked.len()
+                + self.unmerged.len(),
         );
         for group in StatusGroup::ALL {
             let rows = self.group(group);
@@ -676,10 +683,7 @@ impl RowProvider for StatusRows {
         match flat_row {
             Some(FlatRow::Header { group, count }) => render_header(group, count, cx),
             Some(FlatRow::Entry(entry)) => render_entry(&entry, cx),
-            None => div()
-                .h(px(STATUS_ROW_HEIGHT))
-                .w_full()
-                .into_any_element(),
+            None => div().h(px(STATUS_ROW_HEIGHT)).w_full().into_any_element(),
         }
     }
 
@@ -1329,9 +1333,15 @@ fn status_bench_tick(panel: WeakEntity<StatusPanel>, window: &mut Window, cx: &m
             let ready = panel
                 .read_with(cx, |this, _| {
                     this.status_view().and_then(|view| {
-                        view.data
-                            .as_ref()
-                            .map(|data| (data.total_entries, view.loading, view.counts, view.flat_count, view.last_scan_ms))
+                        view.data.as_ref().map(|data| {
+                            (
+                                data.total_entries,
+                                view.loading,
+                                view.counts,
+                                view.flat_count,
+                                view.last_scan_ms,
+                            )
+                        })
                     })
                 })
                 .unwrap_or(None);
@@ -1381,12 +1391,7 @@ fn status_bench_tick(panel: WeakEntity<StatusPanel>, window: &mut Window, cx: &m
                         }
                         let step = (max_y / 200.0).max(240.0);
                         let target = (cur + step).min(max_y);
-                        let handle = view
-                            .list
-                            .read(cx)
-                            .scroll_handle()
-                            .base_handle()
-                            .clone();
+                        let handle = view.list.read(cx).scroll_handle().base_handle().clone();
                         handle.set_offset(point(px(0.0), px(-target)));
                         bench.scroll_frames += 1;
                         bench.scroll_distance_px = target as f64;
@@ -1531,13 +1536,7 @@ mod tests {
                 Some(StatusState::Unmerged),
                 StatusKind::Unmerged,
             ),
-            entry(
-                "ignored.log",
-                None,
-                None,
-                None,
-                StatusKind::Ignored,
-            ),
+            entry("ignored.log", None, None, None, StatusKind::Ignored),
         ]
     }
 
@@ -1568,7 +1567,10 @@ mod tests {
         let counts = data.counts();
         assert_eq!(counts.unmerged, 1);
         assert_eq!(counts.staged, 5, "4 条纯 staged + both.txt 的 index 侧");
-        assert_eq!(counts.unstaged, 3, "2 条纯 unstaged + both.txt 的 worktree 侧");
+        assert_eq!(
+            counts.unstaged, 3,
+            "2 条纯 unstaged + both.txt 的 worktree 侧"
+        );
         assert_eq!(counts.untracked, 1);
         assert_eq!(counts.total_entries, 9, "ignored 不计入");
         assert_eq!(data.staged.len(), 5);

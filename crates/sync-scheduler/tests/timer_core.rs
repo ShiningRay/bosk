@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::{TempRoot, git, init_repo_with_commit};
 use sync_scheduler::{
-    DispatchTask, FetchOutcome, FetchScheduleConfig, FetchStatus, FailureReason, GlobalSchedule,
+    DispatchTask, FailureReason, FetchOutcome, FetchScheduleConfig, FetchStatus, GlobalSchedule,
     Interval, RepoOverride, ScheduleCore, SchedulerOptions, SkipReason, TickResult,
     backoff_ms_for_failures, resolve_repo_layout,
 };
@@ -106,7 +106,11 @@ fn interval_scheduling_order_and_next_grid() {
     let tick0 = rig.tick(true);
     assert_eq!(tick0.dispatches.len(), 1);
     assert_eq!(tick0.dispatches[0].repo, repos[0]);
-    assert_eq!(rig.core.next_wake_ms(T0), None, "in-flight repo blocks wake hint");
+    assert_eq!(
+        rig.core.next_wake_ms(T0),
+        None,
+        "in-flight repo blocks wake hint"
+    );
     let status = rig.complete(&tick0.dispatches[0], FetchOutcome::Updated);
     assert_eq!(status.outcome, Some(FetchOutcome::Updated));
     assert_eq!(status.last_attempt_at, Some(T0));
@@ -164,7 +168,13 @@ fn stagger_distribution_is_even_and_clamped_to_interval() {
     );
     let offsets: Vec<i64> = repos
         .iter()
-        .map(|repo| core.status_for(repo).expect("status").next_due.expect("due") - T0)
+        .map(|repo| {
+            core.status_for(repo)
+                .expect("status")
+                .next_due
+                .expect("due")
+                - T0
+        })
         .collect();
     assert_eq!(offsets, vec![0, 7_500, 15_000, 22_500]);
     assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
@@ -179,7 +189,13 @@ fn stagger_distribution_is_even_and_clamped_to_interval() {
     );
     let offsets: Vec<i64> = repos
         .iter()
-        .map(|repo| core.status_for(repo).expect("status").next_due.expect("due") - T0)
+        .map(|repo| {
+            core.status_for(repo)
+                .expect("status")
+                .next_due
+                .expect("due")
+                - T0
+        })
         .collect();
     assert_eq!(offsets, vec![0, 2_500, 5_000, 7_500]);
     assert!(*offsets.last().expect("last") < 10_000);
@@ -212,8 +228,14 @@ fn no_remote_skip_is_not_backed_off() {
     let mut rig = Rig::new(core, T0);
     let tick = rig.tick(true);
     assert_eq!(tick.dispatches.len(), 1);
-    let status = rig.complete(&tick.dispatches[0], FetchOutcome::Skipped(SkipReason::NoRemote));
-    assert_eq!(status.outcome, Some(FetchOutcome::Skipped(SkipReason::NoRemote)));
+    let status = rig.complete(
+        &tick.dispatches[0],
+        FetchOutcome::Skipped(SkipReason::NoRemote),
+    );
+    assert_eq!(
+        status.outcome,
+        Some(FetchOutcome::Skipped(SkipReason::NoRemote))
+    );
     assert_eq!(status.consecutive_failures, 0);
     assert_eq!(status.last_success_at, None);
     assert_eq!(status.next_due, Some(T0 + 300_000));
@@ -341,7 +363,11 @@ fn clock_jump_after_sleep_reschedules_once_without_storm() {
     let sleep_ms = 3 * 60 * 60 * 1000;
     let jump = rig.jump_tick(sleep_ms, true);
     let jump_now = pre_sleep_now + sleep_ms;
-    assert_eq!(jump.dispatches.len(), 1, "only offset 0 repo runs at wake tick");
+    assert_eq!(
+        jump.dispatches.len(),
+        1,
+        "only offset 0 repo runs at wake tick"
+    );
     assert_eq!(jump.dispatches[0].repo, repos[0]);
     let wake_due: Vec<i64> = repos
         .iter()
@@ -362,7 +388,10 @@ fn clock_jump_after_sleep_reschedules_once_without_storm() {
         let _ = cursor;
     }
     assert_eq!(wake_dispatches.len(), 3);
-    let mut order: Vec<PathBuf> = wake_dispatches.iter().map(|task| task.repo.clone()).collect();
+    let mut order: Vec<PathBuf> = wake_dispatches
+        .iter()
+        .map(|task| task.repo.clone())
+        .collect();
     for task in &wake_dispatches {
         rig.complete(task, FetchOutcome::UpToDate);
     }
@@ -403,7 +432,10 @@ fn offline_tick_skips_with_backoff_and_recovers_online() {
     assert!(offline.dispatches.is_empty(), "offline must not dispatch");
     assert_eq!(offline.status_updates.len(), 1);
     let status = rig.status(&repo);
-    assert_eq!(status.outcome, Some(FetchOutcome::Skipped(SkipReason::Offline)));
+    assert_eq!(
+        status.outcome,
+        Some(FetchOutcome::Skipped(SkipReason::Offline))
+    );
     assert_eq!(status.last_attempt_at, Some(T0));
     assert_eq!(status.last_success_at, None);
     assert_eq!(status.consecutive_failures, 1);
@@ -445,7 +477,10 @@ fn gitdir_lock_serializes_worktrees_and_global_concurrency_caps() {
     let other_layout = resolve_repo_layout(&other);
     assert_ne!(wt_layout.gitdir, main_layout.gitdir);
     assert_eq!(wt_layout.common_dir, main_layout.common_dir);
-    assert_eq!(wt_layout.lock_key, main_layout.lock_key, "worktree shares repos' common gitdir lock");
+    assert_eq!(
+        wt_layout.lock_key, main_layout.lock_key,
+        "worktree shares repos' common gitdir lock"
+    );
     assert_ne!(other_layout.lock_key, main_layout.lock_key);
 
     let repos = vec![main.clone(), wt.clone(), other.clone()];
@@ -460,7 +495,11 @@ fn gitdir_lock_serializes_worktrees_and_global_concurrency_caps() {
     // 三仓同时到期、并发上限 2：main 与 wt 同 gitdir 只能先派一个，另
     // 一个槽位给 other。
     let tick0 = rig.tick(true);
-    let dispatched: Vec<PathBuf> = tick0.dispatches.iter().map(|task| task.repo.clone()).collect();
+    let dispatched: Vec<PathBuf> = tick0
+        .dispatches
+        .iter()
+        .map(|task| task.repo.clone())
+        .collect();
     assert_eq!(dispatched, vec![main.clone(), other.clone()]);
     assert!(tick0.dispatches.iter().all(|task| task.repo != wt));
 
@@ -503,7 +542,10 @@ fn disabled_repos_are_skipped_and_config_changes_reschedule() {
     let mut rig = Rig::new(core, T0);
 
     let status_b = rig.status(&repo_b);
-    assert_eq!(status_b.outcome, Some(FetchOutcome::Skipped(SkipReason::Disabled)));
+    assert_eq!(
+        status_b.outcome,
+        Some(FetchOutcome::Skipped(SkipReason::Disabled))
+    );
     assert_eq!(status_b.next_due, None);
     let tick = rig.tick(true);
     assert_eq!(tick.dispatches.len(), 1);
@@ -518,7 +560,11 @@ fn disabled_repos_are_skipped_and_config_changes_reschedule() {
     assert_eq!(status_b.outcome, None);
     assert_eq!(status_b.next_due, Some(rig.now));
     let tick = rig.tick(true);
-    let dispatched: Vec<PathBuf> = tick.dispatches.iter().map(|task| task.repo.clone()).collect();
+    let dispatched: Vec<PathBuf> = tick
+        .dispatches
+        .iter()
+        .map(|task| task.repo.clone())
+        .collect();
     assert!(dispatched.contains(&repo_a));
     assert!(dispatched.contains(&repo_b));
 
@@ -531,7 +577,10 @@ fn disabled_repos_are_skipped_and_config_changes_reschedule() {
     rig.core.set_config(config.clone(), rig.now);
     for repo in &repos {
         let status = rig.status(repo);
-        assert_eq!(status.outcome, Some(FetchOutcome::Skipped(SkipReason::Disabled)));
+        assert_eq!(
+            status.outcome,
+            Some(FetchOutcome::Skipped(SkipReason::Disabled))
+        );
         assert_eq!(status.next_due, None);
     }
     assert!(rig.tick(true).dispatches.is_empty());

@@ -43,7 +43,13 @@ fn rev_list(repo: &Path, order: Option<&str>, extra: &[&str]) -> Result<Vec<Stri
 /// `git rev-list --parents`：每行 `child parent1 parent2...`。
 fn rev_list_parents(repo: &Path, max_count: usize) -> Result<Vec<(String, Vec<String>)>, String> {
     let out = Command::new("git")
-        .args(["rev-list", "--parents", "--max-count", &max_count.to_string(), "HEAD"])
+        .args([
+            "rev-list",
+            "--parents",
+            "--max-count",
+            &max_count.to_string(),
+            "HEAD",
+        ])
         .current_dir(repo)
         .output()
         .map_err(|err| format!("spawn git rev-list --parents: {err}"))?;
@@ -130,7 +136,8 @@ pub fn verify_against_git_cli(
             b.sort_unstable();
             report.set_ok = a == b;
             // date-order 逐位对照（引擎即按该语义流式产出）。
-            if let Ok(date_order) = rev_list(repo, Some("--date-order"), &["--max-count", &limit_s]) {
+            if let Ok(date_order) = rev_list(repo, Some("--date-order"), &["--max-count", &limit_s])
+            {
                 report.date_order_ok = engine_hashes
                     .iter()
                     .map(String::as_str)
@@ -151,11 +158,13 @@ pub fn verify_against_git_cli(
             .map(|(i, h)| (h.as_str(), i))
             .collect();
         report.children_before_parents_ok = log.iter().all(|(child, parents)| {
-            parents.iter().all(|p| match (position.get(child.as_str()), position.get(p.as_str())) {
-                (Some(&c), Some(&p)) => c < p, // 子提交位置更靠前
-                // 引擎窗口外的条目不参与判断。
-                _ => true,
-            })
+            parents.iter().all(
+                |p| match (position.get(child.as_str()), position.get(p.as_str())) {
+                    (Some(&c), Some(&p)) => c < p, // 子提交位置更靠前
+                    // 引擎窗口外的条目不参与判断。
+                    _ => true,
+                },
+            )
         });
     }
     report

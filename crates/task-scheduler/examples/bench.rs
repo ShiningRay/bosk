@@ -7,8 +7,8 @@
 //! 运行：`cargo run --release -p task-scheduler --example bench`
 
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,9 @@ use task_scheduler::{
 };
 
 fn main() {
-    let cpus = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(0);
+    let cpus = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(0);
     println!("== task-scheduler micro bench (cpus={cpus}) ==");
 
     // 1) 提交 1,000 个任务的完成耗时
@@ -96,26 +98,21 @@ fn main() {
             SubprocessOutcome::Cancelled { .. } => "cancelled",
             SubprocessOutcome::Exited(_) => "exited",
         };
-        println!(
-            "proc-cancel: {kind} {elapsed:?} after cancel@150ms (poll interval 10ms)"
-        );
+        println!("proc-cancel: {kind} {elapsed:?} after cancel@150ms (poll interval 10ms)");
     }
 
     // 4) 限频合并器：持续 1s 事件流的回调率
     {
         let callbacks = Arc::new(AtomicU64::new(0));
         let events = Arc::new(AtomicU64::new(0));
-        let notifier = Notifier::new(
-            |acc: &mut u64, event| *acc += event,
-            {
-                let callbacks = callbacks.clone();
-                let events = events.clone();
-                move |batch: Batch<u64>| {
-                    callbacks.fetch_add(1, Ordering::Relaxed);
-                    events.fetch_add(batch.events, Ordering::Relaxed);
-                }
-            },
-        )
+        let notifier = Notifier::new(|acc: &mut u64, event| *acc += event, {
+            let callbacks = callbacks.clone();
+            let events = events.clone();
+            move |batch: Batch<u64>| {
+                callbacks.fetch_add(1, Ordering::Relaxed);
+                events.fetch_add(batch.events, Ordering::Relaxed);
+            }
+        })
         .unwrap();
         let started = Instant::now();
         let mut pushed = 0u64;

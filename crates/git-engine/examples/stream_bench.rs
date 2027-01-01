@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use git_engine::{CommitQuery, GitEngine, drain_available, DrainOutcome, open};
+use git_engine::{CommitQuery, DrainOutcome, GitEngine, drain_available, open};
 
 fn main() {
     let mut repo: Option<PathBuf> = None;
@@ -65,7 +65,11 @@ fn main() {
                     retained.extend(rows);
                 }
             }
-            git_engine::DrainEvent::Done { total, elapsed_ms, cutoff_applied: applied } => {
+            git_engine::DrainEvent::Done {
+                total,
+                elapsed_ms,
+                cutoff_applied: applied,
+            } => {
                 assert_eq!(total, rows_total, "Done.total 与接收计数一致");
                 engine_walk_ms = Some(elapsed_ms);
                 cutoff_applied = applied;
@@ -87,10 +91,16 @@ fn main() {
     println!("BENCH wall_ms={wall_ms:.1}");
     println!("BENCH rows={rows_total} batches={batches} cutoff_applied={cutoff_applied}");
     if wall_ms > 0.0 {
-        println!("BENCH rows_per_sec={:.0}", rows_total as f64 / (wall_ms / 1000.0));
+        println!(
+            "BENCH rows_per_sec={:.0}",
+            rows_total as f64 / (wall_ms / 1000.0)
+        );
     }
     let retained_bytes = if retain {
-        retained.iter().map(|r| r.subject.len() + r.author.len() + 48 * (1 + r.parents.len())).sum::<usize>()
+        retained
+            .iter()
+            .map(|r| r.subject.len() + r.author.len() + 48 * (1 + r.parents.len()))
+            .sum::<usize>()
     } else {
         0
     };

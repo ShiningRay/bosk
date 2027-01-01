@@ -59,12 +59,10 @@ impl RepoWatcher {
     ) -> WatchResult<(Self, Receiver<ChangeBatch>)> {
         config.validate()?;
         let root_in = root.into();
-        let root = root_in
-            .canonicalize()
-            .map_err(|source| WatchError::Io {
-                path: root_in,
-                source,
-            })?;
+        let root = root_in.canonicalize().map_err(|source| WatchError::Io {
+            path: root_in,
+            source,
+        })?;
         let git_dir = resolve_git_dir(&root);
 
         let classifier = Arc::new(PathClassifier::new(
@@ -174,7 +172,11 @@ fn resolve_git_dir(root: &std::path::Path) -> Option<PathBuf> {
                 continue;
             }
             let path = PathBuf::from(target);
-            let path = if path.is_absolute() { path } else { root.join(path) };
+            let path = if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            };
             return path.canonicalize().ok();
         }
     }
@@ -237,8 +239,11 @@ fn run_worker(
                     );
                     continue;
                 }
-                let classified: Vec<ClassifiedEvent> =
-                    event.paths.iter().map(|path| classifier.classify(path)).collect();
+                let classified: Vec<ClassifiedEvent> = event
+                    .paths
+                    .iter()
+                    .map(|path| classifier.classify(path))
+                    .collect();
                 buffer.ingest(&classified, now);
             }
             Ok(Err(_backend_error)) => {

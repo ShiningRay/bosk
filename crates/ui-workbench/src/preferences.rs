@@ -26,7 +26,9 @@ use gpui_kit::component::setting::{
     NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
     App, AppContext as _, Entity, Global, IntoElement, ParentElement as _, SharedString,
     Styled as _, Subscription, Window, div, px, rgb,
@@ -34,8 +36,8 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::settings::{
-    CustomCommand, SettingsStore, default_value_for_key, format_custom_commands, keys,
-    parse_custom_commands, parse_env_vars, repo_scoped_keys, EXPORT_SANITIZATION_NOTE,
+    CustomCommand, EXPORT_SANITIZATION_NOTE, SettingsStore, default_value_for_key,
+    format_custom_commands, keys, parse_custom_commands, parse_env_vars, repo_scoped_keys,
 };
 
 /// 挂到 `App` 上的设置全局：持有一个 [`SettingsStore`]。
@@ -117,7 +119,9 @@ fn custom_commands_text(cx: &App) -> String {
 // ---------------------------------------------------------------------------
 
 fn bool_item(key: &'static str, title: &'static str, description: &'static str) -> SettingItem {
-    let default = default_value_for_key(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let default = default_value_for_key(key)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     SettingItem::new(
         title,
         SettingField::switch(
@@ -156,7 +160,9 @@ fn number_item_u32(
     max: f64,
     step: f64,
 ) -> SettingItem {
-    let default = default_value_for_key(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let default = default_value_for_key(key)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     SettingItem::new(
         title,
         SettingField::number_input(
@@ -181,7 +187,9 @@ fn number_item_f64(
     max: f64,
     step: f64,
 ) -> SettingItem {
-    let default = default_value_for_key(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let default = default_value_for_key(key)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     SettingItem::new(
         title,
         SettingField::number_input(
@@ -233,16 +241,13 @@ fn textarea_item(key: &'static str, title: &'static str, description: &'static s
         title,
         SettingField::render(move |_options, window, cx| {
             let text = textarea_text(key, cx);
-            let state = window.use_keyed_state(
-                SharedString::from(format!("textarea-state-{key}")),
-                cx,
-                {
+            let state =
+                window.use_keyed_state(SharedString::from(format!("textarea-state-{key}")), cx, {
                     let text = text.clone();
                     move |window, cx| {
                         let ta = cx.new(|cx| TextareaState::new(window, cx).default_value(text));
-                        let writer: FieldWriter = Rc::new({
-                            move |value, cx| textarea_write(key, value, cx)
-                        });
+                        let writer: FieldWriter =
+                            Rc::new(move |value, cx| textarea_write(key, value, cx));
                         let _subscription = cx.subscribe(&ta, {
                             let writer = writer.clone();
                             move |state: &mut TextAreaFieldState, _ta, event: &InputEvent, cx| {
@@ -252,18 +257,16 @@ fn textarea_item(key: &'static str, title: &'static str, description: &'static s
                                 }
                             }
                         });
-                        TextAreaFieldState {
-                            ta,
-                            _subscription,
-                        }
+                        TextAreaFieldState { ta, _subscription }
                     }
-                },
-            );
+                });
             // 设置在面板外被改（恢复默认）时同步回显。
             state.update(cx, |state, cx| {
                 let text = textarea_text(key, cx);
                 if state.ta.read(cx).value() != text {
-                    state.ta.update(cx, |ta, cx| ta.set_value(SharedString::from(text), window, cx));
+                    state.ta.update(cx, |ta, cx| {
+                        ta.set_value(SharedString::from(text), window, cx)
+                    });
                 }
             });
             Textarea::new(&state.read(cx).ta)
@@ -386,14 +389,13 @@ fn repo_override_item(
                     .into_any_element()
             }
             RepoFieldKind::Text | RepoFieldKind::Number => {
-                let state = window.use_keyed_state(
-                    SharedString::from(format!("repo-input-{key}")),
-                    cx,
-                    {
+                let state =
+                    window.use_keyed_state(SharedString::from(format!("repo-input-{key}")), cx, {
                         let effective_text = effective_text.clone();
                         move |window, cx| {
-                            let input = cx
-                                .new(|cx| InputState::new(window, cx).default_value(effective_text));
+                            let input = cx.new(|cx| {
+                                InputState::new(window, cx).default_value(effective_text)
+                            });
                             let write: FieldWriter = Rc::new({
                                 move |value, cx| {
                                     if kind == RepoFieldKind::Number {
@@ -422,16 +424,11 @@ fn repo_override_item(
                                 _subscription,
                             }
                         }
-                    },
-                );
+                    });
                 state.update(cx, |state, cx| {
                     if state.input.read(cx).value() != effective_text {
                         state.input.update(cx, |input, cx| {
-                            input.set_value(
-                                SharedString::from(effective_text.clone()),
-                                window,
-                                cx,
-                            )
+                            input.set_value(SharedString::from(effective_text.clone()), window, cx)
                         });
                     }
                 });
@@ -496,14 +493,21 @@ fn repo_path_item() -> SettingItem {
 // 占位项（未实现功能，一律 disabled，不做假交互）
 // ---------------------------------------------------------------------------
 
-fn placeholder_button_item(id: &'static str, title: &'static str, note: &'static str) -> SettingItem {
+fn placeholder_button_item(
+    id: &'static str,
+    title: &'static str,
+    note: &'static str,
+) -> SettingItem {
     SettingItem::render(move |_, _, cx| {
         v_flex()
             .gap_1()
             .w_full()
-            .child(h_flex().gap_2().items_center().child(
-                div().text_sm().child(SharedString::from(title)),
-            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().child(SharedString::from(title))),
+            )
             .child(
                 div()
                     .text_sm()
@@ -511,7 +515,11 @@ fn placeholder_button_item(id: &'static str, title: &'static str, note: &'static
                     .child(SharedString::from(note)),
             )
             .child(
-                Button::new(id).label("待实现").disabled(true).small().outline(),
+                Button::new(id)
+                    .label("待实现")
+                    .disabled(true)
+                    .small()
+                    .outline(),
             )
             .into_any_element()
     })
@@ -660,9 +668,7 @@ fn security_note_item() -> SettingItem {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "外部工具命令将以参数数组执行、不拼 shell（执行层在后续 issue 落地）。",
-                    ),
+                    .child("外部工具命令将以参数数组执行、不拼 shell（执行层在后续 issue 落地）。"),
             )
             .into_any_element()
     })
@@ -688,76 +694,78 @@ pub fn preferences_pages() -> Vec<SettingPage> {
 }
 
 fn general_page() -> SettingPage {
-    SettingPage::new("General").description("通用行为（v1.0 P1）").groups([
-        SettingGroup::new().title("后台同步").items([
-            number_item_u32(
-                keys::AUTO_FETCH_INTERVAL,
-                "自动 fetch 间隔（分钟）",
-                "0 = 关闭。当前仅存储；由 #61（定时 fetch 远端，§10.12）消费。",
-                0.0,
-                60.0,
-                1.0,
-            ),
-            bool_item(
-                keys::AUTO_PRUNE,
-                "Auto-Prune",
-                "fetch 后自动清理已删除的远程跟踪引用（`--prune`）。当前仅存储；由 #61 消费。",
-            ),
-        ]),
-        SettingGroup::new().title("仓库与克隆").items([
-            string_item(
-                keys::DEFAULT_BRANCH_NAME,
-                "默认分支名",
-                "init / clone 新仓库时的默认分支名。",
-            ),
-            string_item(
-                keys::DEFAULT_CLONE_DIR,
-                "默认克隆目录",
-                "克隆目标父目录；留空则每次询问。",
-            ),
-            bool_item(
-                keys::REMEMBER_TABS,
-                "记住标签页与布局",
-                "已接入：关闭后启动不再恢复上次的仓库标签与 Dock 布局。",
-            ),
-            bool_item(
-                keys::DELETE_ORIG_FILES,
-                "合并后删除 .orig",
-                "占位：由后续合并流程消费。",
-            ),
-        ]),
-        SettingGroup::new().title("历史加载").items([
-            number_item_u32(
-                keys::INITIAL_COMMIT_COUNT,
-                "初始提交数",
-                "首屏加载的提交数上限；占位，由 #18 Commit Graph 消费。",
-                100.0,
-                100_000.0,
-                100.0,
-            ),
-            bool_item(
-                keys::LAZY_LOAD_HISTORY,
-                "懒加载历史",
-                "滚动到顶部时按需补拉更早提交；占位，由 #18 消费。",
-            ),
-        ]),
-        SettingGroup::new().title("Windows 兼容").items([
-            bool_item(
-                keys::WINDOWS_LONGPATHS,
-                "Windows 长路径",
-                "对应 git config `core.longpaths`；git config 同步方式见 Git 页签说明。",
-            ),
-            dropdown_item(
-                keys::WINDOWS_AUTOCRLF,
-                "AutoCRLF",
-                "对应 git config `core.autocrlf`。",
-                AUTO_CRLF_OPTIONS,
-            ),
-        ]),
-        SettingGroup::new()
-            .title("凭据")
-            .item(forget_credentials_item()),
-    ])
+    SettingPage::new("General")
+        .description("通用行为（v1.0 P1）")
+        .groups([
+            SettingGroup::new().title("后台同步").items([
+                number_item_u32(
+                    keys::AUTO_FETCH_INTERVAL,
+                    "自动 fetch 间隔（分钟）",
+                    "0 = 关闭。当前仅存储；由 #61（定时 fetch 远端，§10.12）消费。",
+                    0.0,
+                    60.0,
+                    1.0,
+                ),
+                bool_item(
+                    keys::AUTO_PRUNE,
+                    "Auto-Prune",
+                    "fetch 后自动清理已删除的远程跟踪引用（`--prune`）。当前仅存储；由 #61 消费。",
+                ),
+            ]),
+            SettingGroup::new().title("仓库与克隆").items([
+                string_item(
+                    keys::DEFAULT_BRANCH_NAME,
+                    "默认分支名",
+                    "init / clone 新仓库时的默认分支名。",
+                ),
+                string_item(
+                    keys::DEFAULT_CLONE_DIR,
+                    "默认克隆目录",
+                    "克隆目标父目录；留空则每次询问。",
+                ),
+                bool_item(
+                    keys::REMEMBER_TABS,
+                    "记住标签页与布局",
+                    "已接入：关闭后启动不再恢复上次的仓库标签与 Dock 布局。",
+                ),
+                bool_item(
+                    keys::DELETE_ORIG_FILES,
+                    "合并后删除 .orig",
+                    "占位：由后续合并流程消费。",
+                ),
+            ]),
+            SettingGroup::new().title("历史加载").items([
+                number_item_u32(
+                    keys::INITIAL_COMMIT_COUNT,
+                    "初始提交数",
+                    "首屏加载的提交数上限；占位，由 #18 Commit Graph 消费。",
+                    100.0,
+                    100_000.0,
+                    100.0,
+                ),
+                bool_item(
+                    keys::LAZY_LOAD_HISTORY,
+                    "懒加载历史",
+                    "滚动到顶部时按需补拉更早提交；占位，由 #18 消费。",
+                ),
+            ]),
+            SettingGroup::new().title("Windows 兼容").items([
+                bool_item(
+                    keys::WINDOWS_LONGPATHS,
+                    "Windows 长路径",
+                    "对应 git config `core.longpaths`；git config 同步方式见 Git 页签说明。",
+                ),
+                dropdown_item(
+                    keys::WINDOWS_AUTOCRLF,
+                    "AutoCRLF",
+                    "对应 git config `core.autocrlf`。",
+                    AUTO_CRLF_OPTIONS,
+                ),
+            ]),
+            SettingGroup::new()
+                .title("凭据")
+                .item(forget_credentials_item()),
+        ])
 }
 
 fn git_page() -> SettingPage {
@@ -809,13 +817,15 @@ fn git_page() -> SettingPage {
 }
 
 fn accounts_page() -> SettingPage {
-    SettingPage::new("Accounts & Profiles").description(
-        "P2 占位：Profiles、托管平台账号与 SSH 密钥管理在后续版本实现（plan.md §10.13）。",
-    ).groups([SettingGroup::new().title("占位（P2）").items([
-        placeholder_item_profiles(),
-        placeholder_item_hosts(),
-        placeholder_item_ssh(),
-    ])])
+    SettingPage::new("Accounts & Profiles")
+        .description(
+            "P2 占位：Profiles、托管平台账号与 SSH 密钥管理在后续版本实现（plan.md §10.13）。",
+        )
+        .groups([SettingGroup::new().title("占位（P2）").items([
+            placeholder_item_profiles(),
+            placeholder_item_hosts(),
+            placeholder_item_ssh(),
+        ])])
 }
 
 fn placeholder_item_profiles() -> SettingItem {
@@ -887,124 +897,125 @@ fn external_tools_page() -> SettingPage {
 }
 
 fn appearance_page() -> SettingPage {
-    SettingPage::new("Appearance").description("主题与 Diff 显示").groups([
-        SettingGroup::new().title("主题与格式").items([
-            dropdown_item(
-                keys::APPEARANCE_THEME,
-                "主题",
-                "light / dark / system；#39 占位：本版只存值，不切换实际主题。",
-                THEME_OPTIONS,
-            ),
-            string_item(
-                keys::APPEARANCE_DATE_FORMAT,
-                "日期时间格式",
-                "提交时间的显示格式；占位。",
-            ),
-            number_item_u32(
-                keys::APPEARANCE_COMMIT_MESSAGE_RULER,
-                "提交信息 Ruler 列宽",
-                "提交信息编辑器的标尺列宽，0 = 关闭；占位。",
-                0.0,
-                200.0,
-                1.0,
-            ),
-        ]),
-        SettingGroup::new().title("Diff").items([
-            number_item_f64(
-                keys::APPEARANCE_DIFF_FONT_SIZE,
-                "Diff 字号",
-                "占位，由 #19 Diff 视图消费。",
-                8.0,
-                32.0,
-                0.5,
-            ),
-            number_item_f64(
-                keys::APPEARANCE_DIFF_TAB_WIDTH,
-                "Tab 宽度",
-                "占位，由 #19 消费。",
-                1.0,
-                16.0,
-                1.0,
-            ),
-            bool_item(
-                keys::APPEARANCE_DIFF_WORD_WRAP,
-                "自动换行（word wrap）",
-                "占位，由 #19 消费。",
-            ),
-            bool_item(
-                keys::APPEARANCE_DIFF_LINE_NUMBERS,
-                "显示行号",
-                "占位，由 #19 消费。",
-            ),
-            bool_item(
-                keys::APPEARANCE_DIFF_SYNTAX_HIGHLIGHTING,
-                "语法高亮",
-                "占位，由 #19 消费。",
-            ),
-            dropdown_item(
-                keys::APPEARANCE_DIFF_VIEW_MODE,
-                "Diff 视图模式",
-                "Inline（合并）或 Side-by-Side（分栏）；占位，由 #19 消费。",
-                DIFF_VIEW_MODE_OPTIONS,
-            ),
-        ]),
-    ])
+    SettingPage::new("Appearance")
+        .description("主题与 Diff 显示")
+        .groups([
+            SettingGroup::new().title("主题与格式").items([
+                dropdown_item(
+                    keys::APPEARANCE_THEME,
+                    "主题",
+                    "light / dark / system；#39 占位：本版只存值，不切换实际主题。",
+                    THEME_OPTIONS,
+                ),
+                string_item(
+                    keys::APPEARANCE_DATE_FORMAT,
+                    "日期时间格式",
+                    "提交时间的显示格式；占位。",
+                ),
+                number_item_u32(
+                    keys::APPEARANCE_COMMIT_MESSAGE_RULER,
+                    "提交信息 Ruler 列宽",
+                    "提交信息编辑器的标尺列宽，0 = 关闭；占位。",
+                    0.0,
+                    200.0,
+                    1.0,
+                ),
+            ]),
+            SettingGroup::new().title("Diff").items([
+                number_item_f64(
+                    keys::APPEARANCE_DIFF_FONT_SIZE,
+                    "Diff 字号",
+                    "占位，由 #19 Diff 视图消费。",
+                    8.0,
+                    32.0,
+                    0.5,
+                ),
+                number_item_f64(
+                    keys::APPEARANCE_DIFF_TAB_WIDTH,
+                    "Tab 宽度",
+                    "占位，由 #19 消费。",
+                    1.0,
+                    16.0,
+                    1.0,
+                ),
+                bool_item(
+                    keys::APPEARANCE_DIFF_WORD_WRAP,
+                    "自动换行（word wrap）",
+                    "占位，由 #19 消费。",
+                ),
+                bool_item(
+                    keys::APPEARANCE_DIFF_LINE_NUMBERS,
+                    "显示行号",
+                    "占位，由 #19 消费。",
+                ),
+                bool_item(
+                    keys::APPEARANCE_DIFF_SYNTAX_HIGHLIGHTING,
+                    "语法高亮",
+                    "占位，由 #19 消费。",
+                ),
+                dropdown_item(
+                    keys::APPEARANCE_DIFF_VIEW_MODE,
+                    "Diff 视图模式",
+                    "Inline（合并）或 Side-by-Side（分栏）；占位，由 #19 消费。",
+                    DIFF_VIEW_MODE_OPTIONS,
+                ),
+            ]),
+        ])
 }
 
 fn repository_page() -> SettingPage {
-    SettingPage::new("Repository").description(
-        "本仓库设置：覆盖项写入 <repo>/.git/bosk-settings.json，不影响其它仓库",
-    ).groups([
-        SettingGroup::new().item(repo_path_item()),
-        SettingGroup::new().title("本仓库覆盖").items([
-            repo_override_item(
-                keys::GIT_USER_NAME,
-                "user.name",
-                "本仓库提交作者名；「恢复继承」回退到全局值。",
-                RepoFieldKind::Text,
-            ),
-            repo_override_item(
-                keys::GIT_USER_EMAIL,
-                "user.email",
-                "本仓库提交作者邮箱；「恢复继承」回退到全局值。",
-                RepoFieldKind::Text,
-            ),
-            repo_override_item(
-                keys::AUTO_FETCH_INTERVAL,
-                "自动 fetch 间隔（分钟）",
-                "仅合法数字会保存；0 = 关闭。覆盖全局默认（接 #61）。",
-                RepoFieldKind::Number,
-            ),
-            repo_override_item(
-                keys::AUTO_PRUNE,
-                "Auto-Prune",
-                "覆盖全局默认（接 #61）。",
-                RepoFieldKind::Bool,
-            ),
-        ]),
-    ])
+    SettingPage::new("Repository")
+        .description("本仓库设置：覆盖项写入 <repo>/.git/bosk-settings.json，不影响其它仓库")
+        .groups([
+            SettingGroup::new().item(repo_path_item()),
+            SettingGroup::new().title("本仓库覆盖").items([
+                repo_override_item(
+                    keys::GIT_USER_NAME,
+                    "user.name",
+                    "本仓库提交作者名；「恢复继承」回退到全局值。",
+                    RepoFieldKind::Text,
+                ),
+                repo_override_item(
+                    keys::GIT_USER_EMAIL,
+                    "user.email",
+                    "本仓库提交作者邮箱；「恢复继承」回退到全局值。",
+                    RepoFieldKind::Text,
+                ),
+                repo_override_item(
+                    keys::AUTO_FETCH_INTERVAL,
+                    "自动 fetch 间隔（分钟）",
+                    "仅合法数字会保存；0 = 关闭。覆盖全局默认（接 #61）。",
+                    RepoFieldKind::Number,
+                ),
+                repo_override_item(
+                    keys::AUTO_PRUNE,
+                    "Auto-Prune",
+                    "覆盖全局默认（接 #61）。",
+                    RepoFieldKind::Bool,
+                ),
+            ]),
+        ])
 }
 
 fn advanced_page() -> SettingPage {
-    SettingPage::new("Advanced").description("存储、安全与导出").groups([
-        SettingGroup::new()
-            .title("存储位置")
-            .item(storage_paths_item()),
-        SettingGroup::new()
-            .title("安全与导出")
-            .item(security_note_item()),
-    ])
+    SettingPage::new("Advanced")
+        .description("存储、安全与导出")
+        .groups([
+            SettingGroup::new()
+                .title("存储位置")
+                .item(storage_paths_item()),
+            SettingGroup::new()
+                .title("安全与导出")
+                .item(security_note_item()),
+        ])
 }
 
 // ---------------------------------------------------------------------------
 // 下拉选项表
 // ---------------------------------------------------------------------------
 
-const THEME_OPTIONS: &[(&str, &str)] = &[
-    ("system", "跟随系统"),
-    ("light", "浅色"),
-    ("dark", "深色"),
-];
+const THEME_OPTIONS: &[(&str, &str)] =
+    &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")];
 
 const DIFF_VIEW_MODE_OPTIONS: &[(&str, &str)] = &[
     ("inline", "Inline（合并视图）"),
@@ -1044,9 +1055,8 @@ pub fn open_preferences(window: &mut Window, cx: &mut App) {
                 )
             })
             .footer(
-                DialogFooter::new().child(
-                    DialogClose::new().trigger(|button| button.label("关闭").outline()),
-                ),
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|button| button.label("关闭").outline())),
             )
     });
 }
@@ -1062,7 +1072,11 @@ mod tests {
     #[test]
     fn pages_cover_all_seven_tabs() {
         let pages = preferences_pages();
-        assert_eq!(pages.len(), 7, "七个分组页签：General/Git/Accounts/External/Appearance/Repository/Advanced");
+        assert_eq!(
+            pages.len(),
+            7,
+            "七个分组页签：General/Git/Accounts/External/Appearance/Repository/Advanced"
+        );
     }
 
     #[test]

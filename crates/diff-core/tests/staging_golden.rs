@@ -17,12 +17,12 @@
 use std::path::Path;
 use std::process::Command;
 
-use diff_core::patch::{parse_patch, FilePatch};
-use diff_core::stage::{
-    changed_lines, selection_for_line_marks, stage, stage_selection, unstage, unstage_selection,
-    FileSelection, StageError, StageOutcome, StageRequest, StageSelection,
-};
 use diff_core::LineKind;
+use diff_core::patch::{FilePatch, parse_patch};
+use diff_core::stage::{
+    FileSelection, StageError, StageOutcome, StageRequest, StageSelection, changed_lines,
+    selection_for_line_marks, stage, stage_selection, unstage, unstage_selection,
+};
 
 // ---------- 测试工具（真实 git CLI） ----------
 
@@ -44,7 +44,10 @@ fn run_git(repo: &Path, args: &[&str]) -> String {
 fn init_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     run_git(dir.path(), &["init", "-q", "-b", "main"]);
-    run_git(dir.path(), &["config", "user.email", "bosk-test@example.com"]);
+    run_git(
+        dir.path(),
+        &["config", "user.email", "bosk-test@example.com"],
+    );
     run_git(dir.path(), &["config", "user.name", "Bosk Test"]);
     // 与暂存引擎一致：测试仓库内强制关闭 autocrlf，字节级精确。
     run_git(dir.path(), &["config", "core.autocrlf", "false"]);
@@ -291,10 +294,7 @@ fn assert_staged_impl(
         .find(|f| f.target_path() == Some(rel))
         .unwrap_or_else(|| panic!("{rel} not in cached diff after staging:\n{cached}"));
     let got_rows = changed_lines(cached_patch);
-    let got: Vec<(LineKind, &str)> = got_rows
-        .iter()
-        .map(|(k, _, _, c)| (*k, *c))
-        .collect();
+    let got: Vec<(LineKind, &str)> = got_rows.iter().map(|(k, _, _, c)| (*k, *c)).collect();
 
     let selected_set: std::collections::HashSet<_> = selected.iter().copied().collect();
     let expected_all = changed_lines(patch);
@@ -417,7 +417,8 @@ fn stage_partial_hunk_with_dropped_deletion_between_changes() {
     // -e/-f 转上下文保持 pre-image 连续，+E2 剔除。
     let repo = init_repo();
     let rel = "code.rs";
-    let old = "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\nfn f() {}\nfn g() {}\nfn h() {}\n";
+    let old =
+        "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\nfn f() {}\nfn g() {}\nfn h() {}\n";
     let new = "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn E2() {}\nfn F2() {}\nfn g() {}\nfn h() {}\n";
     write_file(repo.path(), rel, old);
     commit_all(repo.path(), "baseline");
@@ -435,8 +436,7 @@ fn stage_partial_hunk_with_dropped_deletion_between_changes() {
     assert_eq!(f2_add.len(), 1, "one F2 addition");
     let selected = vec![f2_add[0]];
     // 未选 -e/-f → 两行留在 index；+E2 未选 → 剔除；F2 插在 f 之后。
-    let expected_index =
-        "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\nfn f() {}\nfn F2() {}\nfn g() {}\nfn h() {}\n";
+    let expected_index = "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\nfn f() {}\nfn F2() {}\nfn g() {}\nfn h() {}\n";
     assert_staged_matches_selection(repo.path(), rel, &selected, &diff, expected_index);
 }
 
@@ -583,15 +583,23 @@ fn stage_selection_across_two_files_is_isolated() {
             .collect()
     };
 
-    stage_selection(repo.path(), patch_a, &selection_for_line_marks(patch_a, &marks_of(patch_a)))
-        .expect("stage a");
+    stage_selection(
+        repo.path(),
+        patch_a,
+        &selection_for_line_marks(patch_a, &marks_of(patch_a)),
+    )
+    .expect("stage a");
     let cached = parse_patch(&diff_cached(repo.path())).unwrap();
     assert_eq!(cached.len(), 1, "only a.txt staged");
     assert_eq!(show_index_blob(repo.path(), a), "A1\na2\na3\n");
     assert_eq!(show_index_blob(repo.path(), b), "b1\nb2\nb3\n");
 
-    stage_selection(repo.path(), patch_b, &selection_for_line_marks(patch_b, &marks_of(patch_b)))
-        .expect("stage b");
+    stage_selection(
+        repo.path(),
+        patch_b,
+        &selection_for_line_marks(patch_b, &marks_of(patch_b)),
+    )
+    .expect("stage b");
     assert_eq!(show_index_blob(repo.path(), b), "b1\nB2\nb3\n");
 }
 
@@ -717,10 +725,7 @@ fn stage_lines_across_adjacent_hunks() {
         for line in &hunk.lines {
             let selected = match hunk_index {
                 0 => line.kind != LineKind::Context,
-                1 => {
-                    line.kind == LineKind::Addition
-                        && line.content == "INSERTED AFTER 10"
-                }
+                1 => line.kind == LineKind::Addition && line.content == "INSERTED AFTER 10",
                 _ => false,
             };
             if selected {
@@ -903,7 +908,10 @@ fn stage_no_newline_replace_delete_and_impossible_insert() {
         &StageRequest::lines(patch, selection_for_line_marks(patch, &addition_marks)),
     )
     .expect_err("inserting after a no-newline final line must be rejected");
-    assert!(matches!(err, StageError::Build(_)), "unexpected error: {err:?}");
+    assert!(
+        matches!(err, StageError::Build(_)),
+        "unexpected error: {err:?}"
+    );
     assert_eq!(ls_files(repo.path()), before_ls);
     assert_eq!(cached_diff_renames(repo.path()), before_cached);
 }
@@ -960,8 +968,7 @@ fn stage_empty_file_partial_and_to_empty_content() {
         .lines
         .iter()
         .filter(|line| {
-            line.kind == LineKind::Addition
-                && (line.content == "first" || line.content == "third")
+            line.kind == LineKind::Addition && (line.content == "first" || line.content == "third")
         })
         .map(|line| (line.old_lineno, line.new_lineno))
         .collect();
@@ -989,7 +996,10 @@ fn stage_empty_file_partial_and_to_empty_content() {
     let diff2 = diff_unstaged(repo2.path());
     let files2 = parse_patch(&diff2).unwrap();
     let patch2 = &files2[0];
-    assert!(!patch2.is_deleted, "emptying a file must not delete its index entry");
+    assert!(
+        !patch2.is_deleted,
+        "emptying a file must not delete its index entry"
+    );
     stage_request_roundtrip(
         repo2.path(),
         &StageRequest::whole_file(patch2),
@@ -1117,10 +1127,7 @@ fn stage_new_file_whole_file_content_roundtrip() {
     assert_eq!(cached_diff_normalized(repo.path()), expected_cached);
     assert_ls_files(
         repo.path(),
-        &[
-            (anchor, 0o100644, "anchor\n"),
-            (rel, 0o100644, content),
-        ],
+        &[(anchor, 0o100644, "anchor\n"), (rel, 0o100644, content)],
     );
 
     unstage(repo.path(), &request).expect("unstage new file again");
@@ -1169,8 +1176,7 @@ fn stage_deleted_file_whole_and_partial() {
         .lines
         .iter()
         .filter(|line| {
-            line.kind == LineKind::Deletion
-                && (line.content == "two" || line.content == "three")
+            line.kind == LineKind::Deletion && (line.content == "two" || line.content == "three")
         })
         .map(|line| (line.old_lineno, line.new_lineno))
         .collect();
@@ -1290,8 +1296,7 @@ fn stage_rename_with_modification_partial_and_whole() {
         .map(|line| (line.old_lineno, line.new_lineno))
         .collect();
     assert_eq!(marks.len(), 2);
-    let partial_request =
-        StageRequest::lines(patch, selection_for_line_marks(patch, &marks));
+    let partial_request = StageRequest::lines(patch, selection_for_line_marks(patch, &marks));
     let outcome = stage(repo.path(), &partial_request).expect("stage partial rename");
     assert!(matches!(outcome, StageOutcome::Applied { .. }));
 
@@ -1520,7 +1525,10 @@ fn apply_rejection_and_bad_selection_preserve_index() {
         &StageRequest::new(patch, StageSelection::Hunks(vec![99])),
     )
     .expect_err("out-of-range hunk must be rejected");
-    assert!(matches!(err, StageError::BadSelection(_)), "unexpected error: {err:?}");
+    assert!(
+        matches!(err, StageError::BadSelection(_)),
+        "unexpected error: {err:?}"
+    );
     assert_eq!(ls_files(repo.path()), ls_before);
     assert_eq!(cached_diff_renames(repo.path()), cached_before);
     assert_eq!(

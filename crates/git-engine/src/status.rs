@@ -26,9 +26,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+use gix::ThreadSafeRepository;
 use gix::diff::index::Change as TreeIndexChange;
 use gix::status::{self as gix_status, index_worktree};
-use gix::ThreadSafeRepository;
 
 use crate::error::{EngineError, EngineErrorKind, EngineResult};
 
@@ -264,7 +264,9 @@ pub fn parse_porcelain_v2(raw: &[u8]) -> EngineResult<Vec<StatusEntry>> {
     let mut segments = raw.split(|&b| b == 0).filter(|s| !s.is_empty());
     let mut out = Vec::new();
     while let Some(record) = segments.next() {
-        let key = record.first().ok_or_else(|| malformed("empty record", b""))?;
+        let key = record
+            .first()
+            .ok_or_else(|| malformed("empty record", b""))?;
         let path_of = |bytes: &[u8]| -> String { String::from_utf8_lossy(bytes).into_owned() };
         match key {
             b'1' => {
@@ -365,17 +367,18 @@ pub fn parse_porcelain_v2(raw: &[u8]) -> EngineResult<Vec<StatusEntry>> {
 static DIRECT_GIT: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 fn direct_git_binary() -> &'static Path {
-    DIRECT_GIT.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            crate::proc::resolve_direct_git("git").unwrap_or_else(|| Path::new("git").into())
-        }
-        #[cfg(not(windows))]
-        {
-            Path::new("git").to_path_buf()
-        }
-    })
-    .as_path()
+    DIRECT_GIT
+        .get_or_init(|| {
+            #[cfg(windows)]
+            {
+                crate::proc::resolve_direct_git("git").unwrap_or_else(|| Path::new("git").into())
+            }
+            #[cfg(not(windows))]
+            {
+                Path::new("git").to_path_buf()
+            }
+        })
+        .as_path()
 }
 
 /// CLI 路径：argv 数组 spawn `git status --porcelain=v2 -z`（零 shell 拼接），
@@ -449,7 +452,9 @@ fn submodule_state_from(sm: &gix::submodule::Status) -> SubmoduleState {
     // changes：子模块内部的 status 条目，归纳出内容改动 / 未跟踪内容。
     for item in sm.changes.iter().flatten() {
         match item {
-            gix_status::Item::IndexWorktree(index_worktree::Item::Modification { status, .. }) => {
+            gix_status::Item::IndexWorktree(index_worktree::Item::Modification {
+                status, ..
+            }) => {
                 if matches!(
                     status,
                     gix_status::plumbing::index_as_worktree::EntryStatus::Change(_)
@@ -491,9 +496,8 @@ pub(crate) fn status_via_gix(tsr: &ThreadSafeRepository) -> EngineResult<Vec<Sta
 
     let mut sides: BTreeMap<String, EntrySide> = BTreeMap::new();
     for item in iter {
-        let item = item.map_err(|err| {
-            EngineError::wrap(EngineErrorKind::WalkRead, "status item", err)
-        })?;
+        let item =
+            item.map_err(|err| EngineError::wrap(EngineErrorKind::WalkRead, "status item", err))?;
         match item {
             gix_status::Item::TreeIndex(change) => apply_tree_index_change(&mut sides, change),
             gix_status::Item::IndexWorktree(item) => apply_index_worktree_item(&mut sides, item),
@@ -542,7 +546,8 @@ fn apply_tree_index_change(sides: &mut BTreeMap<String, EntrySide>, change: Tree
             entry_mode,
             ..
         } => {
-            let type_changed = previous_entry_mode.to_tree_entry_mode() != entry_mode.to_tree_entry_mode();
+            let type_changed =
+                previous_entry_mode.to_tree_entry_mode() != entry_mode.to_tree_entry_mode();
             let state = if type_changed {
                 StatusState::TypeChanged
             } else {
@@ -571,7 +576,9 @@ fn apply_index_worktree_item(sides: &mut BTreeMap<String, EntrySide>, item: inde
     use gix_status::plumbing::index_as_worktree::{Change, EntryStatus};
 
     match item {
-        index_worktree::Item::Modification { rela_path, status, .. } => {
+        index_worktree::Item::Modification {
+            rela_path, status, ..
+        } => {
             let path = String::from_utf8_lossy(&rela_path).into_owned();
             let side = sides.entry(path).or_default();
             match status {
@@ -622,7 +629,11 @@ fn apply_index_worktree_item(sides: &mut BTreeMap<String, EntrySide>, item: inde
                 return; // Ignored / Pruned：默认不透出（与 CLI 默认一致）。
             }
             let mut path = String::from_utf8_lossy(&entry.rela_path).into_owned();
-            if entry.disk_kind.is_some_and(|k| matches!(k, gix::dir::entry::Kind::Directory)) && !path.ends_with('/') {
+            if entry
+                .disk_kind
+                .is_some_and(|k| matches!(k, gix::dir::entry::Kind::Directory))
+                && !path.ends_with('/')
+            {
                 path.push('/'); // 折叠目录与 CLI 的 `? dir/` 形态对齐。
             }
             let side = sides.entry(path).or_default();
@@ -641,8 +652,7 @@ fn apply_index_worktree_item(sides: &mut BTreeMap<String, EntrySide>, item: inde
             } else {
                 StatusState::Renamed
             });
-            side.worktree_orig =
-                Some(String::from_utf8_lossy(source.rela_path()).into_owned());
+            side.worktree_orig = Some(String::from_utf8_lossy(source.rela_path()).into_owned());
         }
     }
 }
@@ -670,8 +680,7 @@ impl StatusDiff {
 
 /// 按集合语义比对两份 status 输出（键 = path；同键字段不同记双侧）。
 pub fn compare_status_sets(a: &[StatusEntry], b: &[StatusEntry]) -> StatusDiff {
-    let mut map_b: BTreeMap<&str, &StatusEntry> =
-        b.iter().map(|e| (e.path.as_str(), e)).collect();
+    let mut map_b: BTreeMap<&str, &StatusEntry> = b.iter().map(|e| (e.path.as_str(), e)).collect();
     let mut diff = StatusDiff::default();
     for entry in a {
         match map_b.remove(entry.path.as_str()) {
@@ -786,12 +795,21 @@ mod tests {
         assert_eq!(ita.kind, StatusKind::Added);
 
         let dirty = &entries[1];
-        assert_eq!(dirty.submodule, Some(SubmoduleState { content_modified: true, ..Default::default() }));
+        assert_eq!(
+            dirty.submodule,
+            Some(SubmoduleState {
+                content_modified: true,
+                ..Default::default()
+            })
+        );
 
         let commit_differs = &entries[2];
         assert_eq!(
             commit_differs.submodule,
-            Some(SubmoduleState { commit_differs: true, ..Default::default() })
+            Some(SubmoduleState {
+                commit_differs: true,
+                ..Default::default()
+            })
         );
     }
 
@@ -809,7 +827,8 @@ mod tests {
     #[test]
     fn porcelain_v2_head_records_and_ignored() {
         // `#` head 行（仅 --branch 下出现）应被跳过。
-        let raw = b"# branch.oid 85118c98b0ee253deae8bf855b6e2c171a9f0cd3\0# branch.head main\0? x.txt\0";
+        let raw =
+            b"# branch.oid 85118c98b0ee253deae8bf855b6e2c171a9f0cd3\0# branch.head main\0? x.txt\0";
         let entries = parse_porcelain_v2(raw).expect("parse");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "x.txt");
@@ -830,7 +849,9 @@ mod tests {
         );
         // type-2 记录缺 origPath。
         assert_eq!(
-            parse_porcelain_v2(b"2 R. N... 100644 100644 100644 1 2 R100 p.txt\0").unwrap_err().kind,
+            parse_porcelain_v2(b"2 R. N... 100644 100644 100644 1 2 R100 p.txt\0")
+                .unwrap_err()
+                .kind,
             EngineErrorKind::InvalidInput
         );
     }

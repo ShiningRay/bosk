@@ -22,11 +22,11 @@ pub mod patch;
 pub mod stage;
 pub mod textdiff;
 
-pub use patch::{parse_patch, FilePatch, Hunk, LineKind, ParseError, PatchLine};
+pub use patch::{FilePatch, Hunk, LineKind, ParseError, PatchLine, parse_patch};
 pub use stage::{
-    apply_request, build_staging_patch, changed_lines, line_is_changed,
-    selection_for_line_marks, selection_for_new_lines, stage, stage_selection, unstage,
-    unstage_selection, BuiltPatch, FileSelection, HunkSelection, PatchBuilder, StageDirection,
-    StageError, StageOutcome, StageRequest, StageSelection,
+    BuiltPatch, FileSelection, HunkSelection, PatchBuilder, StageDirection, StageError,
+    StageOutcome, StageRequest, StageSelection, apply_request, build_staging_patch, changed_lines,
+    line_is_changed, selection_for_line_marks, selection_for_new_lines, stage, stage_selection,
+    unstage, unstage_selection,
 };
 pub use textdiff::{line_hunks, word_diff_char_spans, word_hunks};

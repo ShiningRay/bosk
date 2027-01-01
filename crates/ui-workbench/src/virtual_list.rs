@@ -48,7 +48,9 @@ pub trait RowProvider: 'static {
         _row: Option<usize>,
         _window: &mut Window,
         _cx: &mut Context<ListState<VirtualListDelegate<Self>>>,
-    ) where Self: Sized {
+    ) where
+        Self: Sized,
+    {
     }
 }
 
@@ -197,7 +199,10 @@ mod tests {
 
     #[test]
     fn placeholder_row_text_is_stable_and_indexed() {
-        assert_eq!(placeholder_row_text(0), "Row 000001 — placeholder commit — virtual list row 1");
+        assert_eq!(
+            placeholder_row_text(0),
+            "Row 000001 — placeholder commit — virtual list row 1"
+        );
         assert_eq!(
             placeholder_row_text(9_999),
             "Row 010000 — placeholder commit — virtual list row 10000"

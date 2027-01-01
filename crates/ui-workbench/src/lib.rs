@@ -36,29 +36,28 @@ pub use commit_graph::{
     JumpHub, JumpRequest, RefRow, RefsHub, RefsSnapshot, SessionEntry, SessionRegistry,
 };
 pub use diff_view::{
-    AppDiff, ChangedFile, CommitSelection, DiffBenchRun, DiffBridge, DiffPanelView,
-    DIFF_CACHE_MAX_ENTRIES, DIFF_CACHE_MAX_PATCH_BYTES, DIFF_DEGRADE_MAX_BYTES,
-    DIFF_DEGRADE_MAX_LINE_LEN, DIFF_PUMP_INTERVAL, FileListPayload, FileMeta, GitRunError,
-    PatchAnalysis, PatchContent, PatchPayload, SelectionHub, analyze_core_patch, parse_numstat_z,
-    run_git_bounded,
+    AppDiff, ChangedFile, CommitSelection, DIFF_CACHE_MAX_ENTRIES, DIFF_CACHE_MAX_PATCH_BYTES,
+    DIFF_DEGRADE_MAX_BYTES, DIFF_DEGRADE_MAX_LINE_LEN, DIFF_PUMP_INTERVAL, DiffBenchRun,
+    DiffBridge, DiffPanelView, FileListPayload, FileMeta, GitRunError, PatchAnalysis, PatchContent,
+    PatchPayload, SelectionHub, analyze_core_patch, parse_numstat_z, run_git_bounded,
 };
 pub use panels::{
-    install_default_layout, register_workbench_panels, CommitListPanel, DiffPanel, SidebarPanel,
-    StatusPanel,
+    CommitListPanel, DiffPanel, SidebarPanel, StatusPanel, install_default_layout,
+    register_workbench_panels,
 };
+pub use preferences::{SettingsGlobal, open_preferences, preferences_pages};
+pub use settings::{SETTINGS_FILE_NAME, Settings, SettingsStore, keys as settings_keys};
 pub use sidebar::{
     LOCAL_GROUP_ID, REMOTES_GROUP_ID, RefLeaf, RemoteGroup, SIDEBAR_ROW_HEIGHT, SidebarBenchRun,
     SidebarTreeData, SidebarView, TAGS_GROUP_ID, leaf_id, remote_group_id,
 };
-pub use state::{LayoutStore, TabState, WorkbenchState, STATE_VERSION, default_state_dir};
+pub use state::{LayoutStore, STATE_VERSION, TabState, WorkbenchState, default_state_dir};
+pub use status_view::StatusRow;
 pub use status_view::{
     FlatRow, STATUS_ROW_HEIGHT, StatusBenchRun, StatusCounts, StatusGroup, StatusHub, StatusRows,
     StatusSnapshot, StatusView, StatusViewData, kind_letter, state_letter,
 };
-pub use status_view::StatusRow;
-pub use preferences::{SettingsGlobal, open_preferences, preferences_pages};
-pub use settings::{SETTINGS_FILE_NAME, Settings, SettingsStore, keys as settings_keys};
-pub use virtual_list::{virtual_list_state, PlaceholderRows, RowProvider, VirtualListDelegate};
+pub use virtual_list::{PlaceholderRows, RowProvider, VirtualListDelegate, virtual_list_state};
 pub use workbench::{
     ActivateRepoTab1, ActivateRepoTab2, ActivateRepoTab3, ActivateRepoTab4, ActivateRepoTab5,
     ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, OpenPreferences,

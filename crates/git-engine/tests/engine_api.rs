@@ -8,8 +8,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use git_engine::{
-    BlobOptions, CommitGraphInfo, CommitQuery, DrainEvent, DrainOutcome, EngineErrorKind, GitEngine,
-    Oid, open,
+    BlobOptions, CommitGraphInfo, CommitQuery, DrainEvent, DrainOutcome, EngineErrorKind,
+    GitEngine, Oid, open,
 };
 
 /// 夹具：临时 git 仓库 + 确定性递增时间（n 决定时间戳）。
@@ -38,13 +38,23 @@ impl Fixture {
         let ts = 1_700_000_000i64 + n as i64 * 60;
         let date = format!("{ts} +0000");
         let add = self
-            .raw(&[("GIT_AUTHOR_DATE", date.as_str()), ("GIT_COMMITTER_DATE", date.as_str())])
+            .raw(&[
+                ("GIT_AUTHOR_DATE", date.as_str()),
+                ("GIT_COMMITTER_DATE", date.as_str()),
+            ])
             .args(["add", "."])
             .output()
             .expect("git add");
-        assert!(add.status.success(), "git add failed: {}", String::from_utf8_lossy(&add.stderr));
+        assert!(
+            add.status.success(),
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
         let out = self
-            .raw(&[("GIT_AUTHOR_DATE", date.as_str()), ("GIT_COMMITTER_DATE", date.as_str())])
+            .raw(&[
+                ("GIT_AUTHOR_DATE", date.as_str()),
+                ("GIT_COMMITTER_DATE", date.as_str()),
+            ])
             .args(["commit", "-m", message])
             .output()
             .expect("git commit");
@@ -59,7 +69,10 @@ impl Fixture {
         let ts = 1_700_000_000i64 + n as i64 * 60;
         let date = format!("{ts} +0000");
         let out = self
-            .raw(&[("GIT_AUTHOR_DATE", date.as_str()), ("GIT_COMMITTER_DATE", date.as_str())])
+            .raw(&[
+                ("GIT_AUTHOR_DATE", date.as_str()),
+                ("GIT_COMMITTER_DATE", date.as_str()),
+            ])
             .args(["commit", "--allow-empty", "-m", message])
             .output()
             .expect("git commit --allow-empty");
@@ -130,11 +143,18 @@ fn read_all_with_done(
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match git_engine::drain_available(&stream, |event| match event {
-            DrainEvent::Batch { start_index, rows: batch } => {
+            DrainEvent::Batch {
+                start_index,
+                rows: batch,
+            } => {
                 assert_eq!(start_index, rows.len(), "批次必须连续无重叠");
                 rows.extend(batch);
             }
-            DrainEvent::Done { total, cutoff_applied, .. } => done = Some((total, cutoff_applied)),
+            DrainEvent::Done {
+                total,
+                cutoff_applied,
+                ..
+            } => done = Some((total, cutoff_applied)),
         }) {
             DrainOutcome::Finished => break,
             DrainOutcome::Failed(msg) => panic!("engine failed: {msg}"),
@@ -197,7 +217,10 @@ fn head_refs_and_details_roundtrip() {
     // annotated tag 指向 feat tip；轻量 tag 指向 root。
     let feat_tip = rev_list(&f.path, &["--max-count=1", "feat"]).remove(0);
     let root = rev_list(&f.path, &["--max-count=2"]).remove(1);
-    git(&f.path, &["tag", "-a", "v1", "-m", "annotated v1", &feat_tip]);
+    git(
+        &f.path,
+        &["tag", "-a", "v1", "-m", "annotated v1", &feat_tip],
+    );
     git(&f.path, &["tag", "lw", &root]);
     // 远程分支：建 bare remote 并 push。
     let remote = std::env::temp_dir().join(format!("bosk-remote-{}.git", std::process::id()));
@@ -215,7 +238,11 @@ fn head_refs_and_details_roundtrip() {
     let head_commit = head.commit.expect("head commit");
 
     let refs = engine.list_refs().expect("list_refs");
-    let find = |name: &str| refs.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("missing ref {name}: {refs:?}"));
+    let find = |name: &str| {
+        refs.iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("missing ref {name}: {refs:?}"))
+    };
     let main = find("main");
     assert_eq!(main.kind, git_engine::RefKind::LocalBranch);
     assert!(main.is_head);
@@ -228,7 +255,11 @@ fn head_refs_and_details_roundtrip() {
     assert!(!origin_main.is_head, "远程分支不应标 is_head");
     let v1 = find("v1");
     assert_eq!(v1.kind, git_engine::RefKind::Tag);
-    assert_ne!(v1.target, v1.peeled.expect("annotated tag 应有 peeled"), "annotated tag target 是 tag 对象");
+    assert_ne!(
+        v1.target,
+        v1.peeled.expect("annotated tag 应有 peeled"),
+        "annotated tag target 是 tag 对象"
+    );
     assert_eq!(v1.peeled.expect("peeled").to_string(), feat_tip);
     let lw = find("lw");
     assert_eq!(lw.kind, git_engine::RefKind::Tag);
@@ -247,9 +278,18 @@ fn head_refs_and_details_roundtrip() {
     assert_eq!(details.committer.time_unix, details.author.time_unix);
     assert_eq!(details.parents.len(), 1);
     // 树条目：f1.txt / f2.txt（Blob）。
-    let names: Vec<&str> = details.tree_entries.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<&str> = details
+        .tree_entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
     assert_eq!(names, ["f1.txt", "f2.txt"]);
-    assert!(details.tree_entries.iter().all(|e| e.kind == git_engine::EntryKind::Blob));
+    assert!(
+        details
+            .tree_entries
+            .iter()
+            .all(|e| e.kind == git_engine::EntryKind::Blob)
+    );
 
     // 详情：root（无父）。
     let root_oid = Oid::from_hex(&root).expect("parse root oid");
@@ -271,7 +311,7 @@ fn head_refs_and_details_roundtrip() {
 fn tree_blob_and_size_cap() {
     let f = Fixture::new("blob");
     std::fs::create_dir_all(f.path.join("a")).expect("mkdir");
-    std::fs::write(f.path.join("a") .join("nested.txt"), "nested content\n").expect("write");
+    std::fs::write(f.path.join("a").join("nested.txt"), "nested content\n").expect("write");
     std::fs::write(f.path.join("text.txt"), "plain text\nline2\n").expect("write");
     let mut binary_bytes = vec![0x41u8; 64];
     binary_bytes[10] = 0; // NUL → 二进制
@@ -294,7 +334,11 @@ fn tree_blob_and_size_cap() {
     };
     assert_eq!(details.tree_entries.len(), 5);
     assert_eq!(
-        details.tree_entries.iter().find(|e| e.name == "a").map(|e| e.kind),
+        details
+            .tree_entries
+            .iter()
+            .find(|e| e.name == "a")
+            .map(|e| e.kind),
         Some(git_engine::EntryKind::Tree)
     );
 
@@ -340,11 +384,15 @@ fn tree_blob_and_size_cap() {
     assert_eq!(nested.text.as_deref(), Some("nested content\n"));
     // 目录/缺失 → None。
     assert_eq!(
-        engine.read_blob_by_path(head, "a", BlobOptions::default()).expect("dir path"),
+        engine
+            .read_blob_by_path(head, "a", BlobOptions::default())
+            .expect("dir path"),
         None
     );
     assert_eq!(
-        engine.read_blob_by_path(head, "no/such/file", BlobOptions::default()).expect("missing path"),
+        engine
+            .read_blob_by_path(head, "no/such/file", BlobOptions::default())
+            .expect("missing path"),
         None
     );
     // 非法路径 → PathInvalid。
@@ -355,7 +403,9 @@ fn tree_blob_and_size_cap() {
         assert_eq!(err.kind, EngineErrorKind::PathInvalid, "path {bad:?}");
     }
     // blob oid 传给 list_tree → InvalidInput。
-    let err = engine.list_tree(entry("text.txt")).expect_err("blob is not tree");
+    let err = engine
+        .list_tree(entry("text.txt"))
+        .expect_err("blob is not tree");
     assert_eq!(err.kind, EngineErrorKind::InvalidInput);
 }
 
@@ -375,7 +425,11 @@ fn generation_cutoff_prunes_with_commit_graph() {
     // 打开时快照应报告 graph 存在且 generation 可用。
     let cg = engine.repo_info().commit_graph.clone();
     match cg {
-        CommitGraphInfo::Present { commit_count, generations_available, .. } => {
+        CommitGraphInfo::Present {
+            commit_count,
+            generations_available,
+            ..
+        } => {
             assert_eq!(commit_count, 30);
             assert!(generations_available);
         }
@@ -395,7 +449,10 @@ fn generation_cutoff_prunes_with_commit_graph() {
     assert!(rows.iter().all(|r| r.generation.is_some_and(|g| g >= 21)));
     let git_newest10 = rev_list(&f.path, &["--max-count", "10"]);
     let engine_hashes: Vec<String> = rows.iter().map(|r| r.oid.to_string()).collect();
-    assert_eq!(engine_hashes, git_newest10, "截断窗口应与 rev-list --max-count 10 一致");
+    assert_eq!(
+        engine_hashes, git_newest10,
+        "截断窗口应与 rev-list --max-count 10 一致"
+    );
     assert_eq!(done, Some((10, true)), "Done 应透出 cutoff_applied=true");
 
     // cutoff=1（根也算）→ 全量 30 条。
@@ -432,7 +489,11 @@ fn generation_cutoff_falls_back_without_commit_graph() {
             ..Default::default()
         },
     );
-    assert_eq!(rows.len(), 30, "无图时 cutoff 退化为不截断（读全量，受 max_count 约束）");
+    assert_eq!(
+        rows.len(),
+        30,
+        "无图时 cutoff 退化为不截断（读全量，受 max_count 约束）"
+    );
     assert_eq!(done, Some((30, false)), "Done 应透出 cutoff_applied=false");
     let git_all = rev_list(&f.path, &["--max-count", "30"]);
     let engine_hashes: Vec<String> = rows.iter().map(|r| r.oid.to_string()).collect();
@@ -584,7 +645,10 @@ fn sha256_repo_is_rejected_as_unsupported() {
     // （RepoOpen）；若上游能 discover，open 内的 object_hash 检查兜底
     //（Unsupported）。
     assert!(
-        matches!(err.kind, EngineErrorKind::RepoOpen | EngineErrorKind::Unsupported),
+        matches!(
+            err.kind,
+            EngineErrorKind::RepoOpen | EngineErrorKind::Unsupported
+        ),
         "sha256 仓库应被拒绝，实际: {err}"
     );
     let _ = std::fs::remove_dir_all(&path);

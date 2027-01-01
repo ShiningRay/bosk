@@ -52,7 +52,11 @@ fn explicit_cancel_of_queued_task_reports_cancelled() {
 
     let doomed = pool.spawn(Priority::Normal, |_| 1u8);
     doomed.cancel();
-    assert_eq!(doomed.status(), TaskStatus::Cancelled, "排队中取消应同步可见");
+    assert_eq!(
+        doomed.status(),
+        TaskStatus::Cancelled,
+        "排队中取消应同步可见"
+    );
 
     gate.open();
     assert_eq!(holder.join(), Outcome::Completed(0));
@@ -102,7 +106,8 @@ fn detach_lets_task_finish() {
 
     gate.open();
     assert_eq!(holder.join(), Outcome::Completed(0));
-    rx.recv_timeout(Duration::from_secs(5)).expect("detach 后任务应执行");
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("detach 后任务应执行");
 }
 
 #[test]

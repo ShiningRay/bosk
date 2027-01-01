@@ -74,9 +74,15 @@ pub use engine::{GitEngine, open};
 pub use error::{EngineError, EngineErrorKind, EngineResult};
 pub use gix_impl::GixEngine;
 pub use model::{
-    BlobData, BlobOptions, CommitDetails, CommitGraphInfo, CommitQuery, CommitRow, EntryKind,
-    HeadInfo, RefDecoration, RefInfo, RefKind, RepoInfo, Signature, TreeEntry, Oid,
-    CHUNK_SIZE, DEFAULT_BLOB_MAX_BYTES, DEFAULT_MAX_COUNT,
+    BlobData, BlobOptions, CHUNK_SIZE, CommitDetails, CommitGraphInfo, CommitQuery, CommitRow,
+    DEFAULT_BLOB_MAX_BYTES, DEFAULT_MAX_COUNT, EntryKind, HeadInfo, Oid, RefDecoration, RefInfo,
+    RefKind, RepoInfo, Signature, TreeEntry,
+};
+pub use remote::{
+    AskpassRequest, CredentialProvider, CredentialStore, CredentialStoreError, FetchOptions,
+    GitRemote, KeyringCredentialStore, MemoryCredentialStore, ProgressEvent, ProgressPhase,
+    PullOptions, PullStrategy, PushOptions, RemoteError, RemoteEvent, RemoteOutcome, RunOptions,
+    redact_url_credentials,
 };
 pub use status::{
     StatusDiff, StatusEntry, StatusImpl, StatusKind, StatusState, SubmoduleState,
@@ -84,8 +90,3 @@ pub use status::{
 };
 pub use stream::{CommitStream, DrainEvent, DrainOutcome, StreamEvent, drain_available};
 pub use write::{GitWriteEngine, WriteError, WriteErrorKind, WriteEvent, WriteOp, WriteOutcome};
-pub use remote::{
-    redact_url_credentials, AskpassRequest, CredentialProvider, CredentialStore, CredentialStoreError,
-    FetchOptions, GitRemote, KeyringCredentialStore, MemoryCredentialStore, ProgressEvent, ProgressPhase,
-    PullOptions, PullStrategy, PushOptions, RemoteError, RemoteEvent, RemoteOutcome, RunOptions,
-};

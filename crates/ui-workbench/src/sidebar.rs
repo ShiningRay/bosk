@@ -329,12 +329,13 @@ fn build_tree(data: &SidebarTreeData, query: &str, expanded: &HashSet<String>) -
         for (remote, group_leaves) in remote_groups {
             let rg_id = remote_group_id(&remote);
             group_counts.insert(rg_id.clone(), group_leaves.len());
-            let mut remote_item = TreeItem::new(
-                rg_id.clone(),
-                format!("{remote} ({})", group_leaves.len()),
-            )
-            .folder(true)
-            .expanded((filtering && !group_leaves.is_empty()) || expanded.contains(rg_id.as_str()));
+            let mut remote_item =
+                TreeItem::new(rg_id.clone(), format!("{remote} ({})", group_leaves.len()))
+                    .folder(true)
+                    .expanded(
+                        (filtering && !group_leaves.is_empty())
+                            || expanded.contains(rg_id.as_str()),
+                    );
             for leaf in group_leaves {
                 matched += 1;
                 leaves.insert(leaf.id.clone(), leaf.clone());
@@ -417,9 +418,7 @@ impl SidebarView {
     ) -> Self {
         let shared = Arc::new(Mutex::new(SidebarShared::default()));
         let tree = cx.new(|cx| TreeState::new(cx));
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("过滤分支 / 远程 / 标签…")
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("过滤分支 / 远程 / 标签…"));
         let weak = cx.weak_entity();
 
         let tree_subscription = cx.subscribe_in(
@@ -626,7 +625,8 @@ impl SidebarView {
         self.expanded.insert(TAGS_GROUP_ID.to_string());
         if let Some(data) = &self.data {
             for group in &data.remotes {
-                self.expanded.insert(remote_group_id(&group.remote).to_string());
+                self.expanded
+                    .insert(remote_group_id(&group.remote).to_string());
             }
         }
         self.rebuild_tree(cx);
@@ -698,7 +698,11 @@ impl SidebarView {
                 data.tag_count,
                 self.matched,
                 data.total(),
-                if self.query.is_empty() { "" } else { " · 过滤中" },
+                if self.query.is_empty() {
+                    ""
+                } else {
+                    " · 过滤中"
+                },
                 if self.loading { " · 刷新中…" } else { "" },
             );
             if let Some(error) = &self.error {
@@ -772,10 +776,7 @@ impl SidebarView {
             let id = entry.item().id.clone();
             let (leaf, query) = {
                 let shared = shared_row.lock().expect("sidebar shared mutex");
-                (
-                    shared.leaves.get(&id).cloned(),
-                    shared.query.clone(),
-                )
+                (shared.leaves.get(&id).cloned(), shared.query.clone())
             };
             let row_height = px(SIDEBAR_ROW_HEIGHT);
             let depth_pad = px(8.0 + 12.0 * entry.depth() as f32);
@@ -1153,9 +1154,7 @@ fn sidebar_bench_tick(panel: WeakEntity<SidebarPanel>, window: &mut Window, cx: 
             let ready = panel
                 .read_with(cx, |this, _| {
                     this.sidebar_view().and_then(|view| {
-                        view.data
-                            .as_ref()
-                            .map(|data| (data.total(), view.loading))
+                        view.data.as_ref().map(|data| (data.total(), view.loading))
                     })
                 })
                 .unwrap_or(None);
@@ -1330,7 +1329,13 @@ mod tests {
             ref_info("main", RefKind::LocalBranch, true, 7, None),
             ref_info("feature/sidebar", RefKind::LocalBranch, false, 7, None),
             ref_info("origin/main", RefKind::RemoteBranch, false, 7, None),
-            ref_info("origin/feature/sidebar", RefKind::RemoteBranch, false, 7, None),
+            ref_info(
+                "origin/feature/sidebar",
+                RefKind::RemoteBranch,
+                false,
+                7,
+                None,
+            ),
             ref_info("upstream/main", RefKind::RemoteBranch, false, 7, None),
             ref_info("v0.1.0", RefKind::Tag, false, 7, None),
             ref_info("v1.0.0", RefKind::Tag, false, 100, Some(9)),
@@ -1389,8 +1394,16 @@ mod tests {
         assert_eq!(build.matched, 2, "本地 + 远程各一条 feature 命中");
         assert_eq!(build.items.len(), 2, "只保留本地分支与远程分支分组");
         assert!(!build.leaves.is_empty());
-        assert!(build.leaves.contains_key(&leaf_id(RefKind::LocalBranch, "feature/sidebar")));
-        assert!(build.leaves.contains_key(&leaf_id(RefKind::RemoteBranch, "origin/feature/sidebar")));
+        assert!(
+            build
+                .leaves
+                .contains_key(&leaf_id(RefKind::LocalBranch, "feature/sidebar"))
+        );
+        assert!(
+            build
+                .leaves
+                .contains_key(&leaf_id(RefKind::RemoteBranch, "origin/feature/sidebar"))
+        );
         // 过滤时命中分组强制展开（远程根 + origin 子分组）。
         assert!(build.items[0].is_expanded());
         assert!(build.items[1].is_expanded());
@@ -1399,7 +1412,11 @@ mod tests {
         // 匹配 remote 名前缀也能命中其下分支。
         let build = build_tree(&data, "upstream", &default_expanded());
         assert_eq!(build.matched, 1);
-        assert!(build.leaves.contains_key(&leaf_id(RefKind::RemoteBranch, "upstream/main")));
+        assert!(
+            build
+                .leaves
+                .contains_key(&leaf_id(RefKind::RemoteBranch, "upstream/main"))
+        );
 
         // 无命中：无分组。
         let build = build_tree(&data, "zzz-not-found", &default_expanded());

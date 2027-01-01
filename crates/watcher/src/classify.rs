@@ -167,7 +167,13 @@ mod tests {
     #[test]
     fn git_state_files_classify_as_refs() {
         let c = classifier();
-        for rel in ["HEAD", "packed-refs", "MERGE_HEAD", "refs/heads/main", "logs/HEAD"] {
+        for rel in [
+            "HEAD",
+            "packed-refs",
+            "MERGE_HEAD",
+            "refs/heads/main",
+            "logs/HEAD",
+        ] {
             let ev = c.classify(&PathBuf::from("/repo/.git").join(rel));
             assert_eq!(ev.class, ChangeClass::Refs, "path: {rel}");
             assert_eq!(ev.rel_path, None);
@@ -211,7 +217,11 @@ mod tests {
     #[test]
     fn pruned_dirs_are_noise_at_any_depth() {
         let c = classifier();
-        for rel in ["target/debug/x.bin", "node_modules/pkg/index.js", "src/target/junk"] {
+        for rel in [
+            "target/debug/x.bin",
+            "node_modules/pkg/index.js",
+            "src/target/junk",
+        ] {
             let ev = c.classify(&PathBuf::from("/repo").join(rel));
             assert_eq!(ev.class, ChangeClass::Noise, "path: {rel}");
         }

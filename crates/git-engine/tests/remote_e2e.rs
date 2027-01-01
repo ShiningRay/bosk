@@ -25,9 +25,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use git_engine::remote::{
-    AskpassRequest, CredentialProvider, CredentialStore, FetchOptions, GitRemote, KeyringCredentialStore,
-    MemoryCredentialStore, ProgressEvent, PullOptions, PullStrategy, PushOptions, RemoteError, RemoteEvent,
-    RemoteOutcome, RunOptions,
+    AskpassRequest, CredentialProvider, CredentialStore, FetchOptions, GitRemote,
+    KeyringCredentialStore, MemoryCredentialStore, ProgressEvent, PullOptions, PullStrategy,
+    PushOptions, RemoteError, RemoteEvent, RemoteOutcome, RunOptions,
 };
 use task_scheduler::CancelToken;
 
@@ -42,7 +42,10 @@ struct TempRoot {
 
 impl TempRoot {
     fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let path = std::env::temp_dir().join(format!(
             "bosk-remote-e2e-{tag}-{}-{nanos}",
             std::process::id()
@@ -67,7 +70,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always"])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "protocol.file.allow=always",
+        ])
         .args(args)
         .output()
         .expect("spawn git");
@@ -152,13 +160,24 @@ impl Fixture {
         // 用 --no-hardlinks 避免克隆共享对象库，贴近真实远端。
         git(
             root.path.as_path(),
-            &["clone", "-q", "--no-hardlinks", bare.to_str().unwrap(), local.to_str().unwrap()],
+            &[
+                "clone",
+                "-q",
+                "--no-hardlinks",
+                bare.to_str().unwrap(),
+                local.to_str().unwrap(),
+            ],
         );
         git(&local, &["config", "user.email", "local@test"]);
         git(&local, &["config", "user.name", "Local"]);
         // origin 走 file:// URL：经 git transport 子进程（带 --progress 进度流）。
         git(&local, &["remote", "set-url", "origin", &file_url(&bare)]);
-        Self { _root: root, bare, seed, local }
+        Self {
+            _root: root,
+            bare,
+            seed,
+            local,
+        }
     }
 
     /// 模拟「别人」在 seed 上提交并推到 bare；返回新提交 oid。
@@ -180,7 +199,10 @@ impl Fixture {
 }
 
 fn run_default() -> RunOptions {
-    RunOptions { timeout: Some(Duration::from_secs(30)), ..RunOptions::default() }
+    RunOptions {
+        timeout: Some(Duration::from_secs(30)),
+        ..RunOptions::default()
+    }
 }
 
 fn noop(_: RemoteEvent) {}
@@ -197,21 +219,29 @@ fn fetch_updates_remote_refs_then_up_to_date() {
     let mut events: Vec<RemoteEvent> = Vec::new();
     let out = fx
         .remote()
-        .fetch(FetchOptions::default(), &run_default(), &mut |e| events.push(e))
+        .fetch(FetchOptions::default(), &run_default(), &mut |e| {
+            events.push(e)
+        })
         .unwrap();
     assert_eq!(out, RemoteOutcome::Fetched);
     // fetch 摘要行（"* [new branch]" / "abc..def  main -> origin/main"）按 Log 透传。
     assert!(
-        events.iter().any(|e| matches!(e, RemoteEvent::Log(l) if l.contains("->"))),
+        events
+            .iter()
+            .any(|e| matches!(e, RemoteEvent::Log(l) if l.contains("->"))),
         "expected ref update log events, got {events:?}"
     );
-    let remote_head = git(&fx.local, &["rev-parse", "origin/main"]).trim().to_string();
+    let remote_head = git(&fx.local, &["rev-parse", "origin/main"])
+        .trim()
+        .to_string();
     assert_eq!(remote_head, upstream);
 
     let mut second_events = Vec::new();
     let out = fx
         .remote()
-        .fetch(FetchOptions::default(), &run_default(), &mut |e| second_events.push(e))
+        .fetch(FetchOptions::default(), &run_default(), &mut |e| {
+            second_events.push(e)
+        })
         .unwrap();
     assert_eq!(out, RemoteOutcome::UpToDate);
 }
@@ -230,38 +260,59 @@ fn fetch_refspec_and_prune() {
     let out = fx
         .remote()
         .fetch(
-            FetchOptions { refspec: Some("refs/heads/topic:refs/remotes/origin/topic".into()), ..FetchOptions::default() },
+            FetchOptions {
+                refspec: Some("refs/heads/topic:refs/remotes/origin/topic".into()),
+                ..FetchOptions::default()
+            },
             &run_default(),
             &mut noop,
         )
         .unwrap();
     assert_eq!(out, RemoteOutcome::Fetched);
-    let topic_oid = git(&fx.local, &["rev-parse", "refs/remotes/origin/topic"]).trim().to_string();
+    let topic_oid = git(&fx.local, &["rev-parse", "refs/remotes/origin/topic"])
+        .trim()
+        .to_string();
     assert_eq!(topic_oid.len(), 40);
 
     // 上游删除分支。
     git(&fx.seed, &["push", "-q", "origin", "--delete", "topic"]);
 
     // 不带 prune：本地 remote-tracking ref 残留。
-    let out = fx.remote().fetch(FetchOptions::default(), &run_default(), &mut noop).unwrap();
+    let out = fx
+        .remote()
+        .fetch(FetchOptions::default(), &run_default(), &mut noop)
+        .unwrap();
     assert_eq!(out, RemoteOutcome::UpToDate);
-    let (ok, _) = git_err(&fx.local, &["rev-parse", "--verify", "refs/remotes/origin/topic"]);
+    let (ok, _) = git_err(
+        &fx.local,
+        &["rev-parse", "--verify", "refs/remotes/origin/topic"],
+    );
     assert!(ok, "without prune the stale remote-tracking ref stays");
 
     // 带 prune：ref 被同步删除。
     let mut events = Vec::new();
     let out = fx
         .remote()
-        .fetch(FetchOptions { prune: true, ..FetchOptions::default() }, &run_default(), &mut |e| {
-            events.push(e)
-        })
+        .fetch(
+            FetchOptions {
+                prune: true,
+                ..FetchOptions::default()
+            },
+            &run_default(),
+            &mut |e| events.push(e),
+        )
         .unwrap();
     assert_eq!(out, RemoteOutcome::Fetched);
     assert!(
-        events.iter().any(|e| matches!(e, RemoteEvent::Log(l) if l.contains("[deleted]"))),
+        events
+            .iter()
+            .any(|e| matches!(e, RemoteEvent::Log(l) if l.contains("[deleted]"))),
         "prune should report [deleted], got {events:?}"
     );
-    let (ok, _) = git_err(&fx.local, &["rev-parse", "--verify", "refs/remotes/origin/topic"]);
+    let (ok, _) = git_err(
+        &fx.local,
+        &["rev-parse", "--verify", "refs/remotes/origin/topic"],
+    );
     assert!(!ok, "prune removes the stale remote-tracking ref");
 }
 
@@ -276,14 +327,28 @@ fn push_fast_forward_and_up_to_date() {
 
     let out = fx
         .remote()
-        .push(PushOptions { branch: "main".into(), ..PushOptions::default() }, &run_default(), &mut noop)
+        .push(
+            PushOptions {
+                branch: "main".into(),
+                ..PushOptions::default()
+            },
+            &run_default(),
+            &mut noop,
+        )
         .unwrap();
     assert_eq!(out, RemoteOutcome::Pushed);
     assert_eq!(git(&fx.bare, &["rev-parse", "refs/heads/main"]).trim(), oid);
 
     let out = fx
         .remote()
-        .push(PushOptions { branch: "main".into(), ..PushOptions::default() }, &run_default(), &mut noop)
+        .push(
+            PushOptions {
+                branch: "main".into(),
+                ..PushOptions::default()
+            },
+            &run_default(),
+            &mut noop,
+        )
         .unwrap();
     assert_eq!(out, RemoteOutcome::UpToDate);
 }
@@ -297,17 +362,27 @@ fn push_new_branch_with_set_upstream() {
     let out = fx
         .remote()
         .push(
-            PushOptions { branch: "feature/x".into(), set_upstream: true, ..PushOptions::default() },
+            PushOptions {
+                branch: "feature/x".into(),
+                set_upstream: true,
+                ..PushOptions::default()
+            },
             &run_default(),
             &mut noop,
         )
         .unwrap();
     assert_eq!(out, RemoteOutcome::Pushed);
-    assert_eq!(git(&fx.bare, &["rev-parse", "refs/heads/feature/x"]).trim(), oid);
+    assert_eq!(
+        git(&fx.bare, &["rev-parse", "refs/heads/feature/x"]).trim(),
+        oid
+    );
     // tracking 配置建立。
     let merge_ref = git(&fx.local, &["config", "branch.feature/x.merge"]);
     assert_eq!(merge_ref.trim(), "refs/heads/feature/x");
-    assert_eq!(git(&fx.local, &["config", "branch.feature/x.remote"]).trim(), "origin");
+    assert_eq!(
+        git(&fx.local, &["config", "branch.feature/x.remote"]).trim(),
+        "origin"
+    );
 }
 
 #[test]
@@ -318,10 +393,17 @@ fn push_rejected_when_non_fast_forward_and_never_force() {
     fx.local_commit("mine.txt", "mine\n", "local change");
     let local_head = git(&fx.local, &["rev-parse", "HEAD"]).trim().to_string();
 
-    let opts = PushOptions { branch: "main".into(), ..PushOptions::default() };
+    let opts = PushOptions {
+        branch: "main".into(),
+        ..PushOptions::default()
+    };
     // 契约：任何缺省 argv 都不含 --force / --force-with-lease。
     let plan = fx.remote().plan_push(&opts);
-    assert!(!plan.iter().any(|a| a == "--force" || a.starts_with("--force-with-lease")));
+    assert!(
+        !plan
+            .iter()
+            .any(|a| a == "--force" || a.starts_with("--force-with-lease"))
+    );
     assert_eq!(plan.first().map(String::as_str), Some("git"));
 
     let mut events = Vec::new();
@@ -331,12 +413,18 @@ fn push_rejected_when_non_fast_forward_and_never_force() {
         .unwrap();
     match out {
         RemoteOutcome::Rejected { message } => {
-            assert!(message.contains("non-fast-forward") || message.contains("rejected"), "{message}");
+            assert!(
+                message.contains("non-fast-forward") || message.contains("rejected"),
+                "{message}"
+            );
         }
         other => panic!("want Rejected, got {other:?}"),
     }
     // 远端未被改动，本地 HEAD 未变。
-    assert_eq!(git(&fx.bare, &["rev-parse", "refs/heads/main"]).trim(), upstream);
+    assert_eq!(
+        git(&fx.bare, &["rev-parse", "refs/heads/main"]).trim(),
+        upstream
+    );
     assert_eq!(git(&fx.local, &["rev-parse", "HEAD"]).trim(), local_head);
 }
 
@@ -349,17 +437,26 @@ fn push_force_with_lease_only_when_explicit() {
     // 显式开启后：stale lease（本地对 origin/main 的认知仍是最新 fetch 的
     // 状态？注意：未 fetch，所以本地 origin/main 还是旧 oid → lease 基于
     // 旧值，与远端当前值不符 → 仍被拒！先 fetch 建立正确认知再带 lease 推。
-    fx.remote().fetch(FetchOptions::default(), &run_default(), &mut noop).unwrap();
+    fx.remote()
+        .fetch(FetchOptions::default(), &run_default(), &mut noop)
+        .unwrap();
     // fetch 之后 origin/main == upstream；本地的 lease 基于它，但远端==该值，
     // 所以 force-with-lease 会成功覆盖远端。
-    let opts = PushOptions { branch: "main".into(), force_with_lease: true, ..PushOptions::default() };
+    let opts = PushOptions {
+        branch: "main".into(),
+        force_with_lease: true,
+        ..PushOptions::default()
+    };
     let plan = fx.remote().plan_push(&opts);
     assert!(plan.contains(&"--force-with-lease".to_string()));
     assert!(!plan.contains(&"--force".to_string()));
 
     let out = fx.remote().push(opts, &run_default(), &mut noop).unwrap();
     assert_eq!(out, RemoteOutcome::Pushed);
-    assert_eq!(git(&fx.bare, &["rev-parse", "refs/heads/main"]).trim(), local);
+    assert_eq!(
+        git(&fx.bare, &["rev-parse", "refs/heads/main"]).trim(),
+        local
+    );
 }
 
 #[test]
@@ -372,12 +469,19 @@ fn push_force_with_lease_still_rejected_when_remote_moved() {
     let out = fx
         .remote()
         .push(
-            PushOptions { branch: "main".into(), force_with_lease: true, ..PushOptions::default() },
+            PushOptions {
+                branch: "main".into(),
+                force_with_lease: true,
+                ..PushOptions::default()
+            },
             &run_default(),
             &mut noop,
         )
         .unwrap();
-    assert!(matches!(out, RemoteOutcome::Rejected { .. }), "stale lease must be rejected: {out:?}");
+    assert!(
+        matches!(out, RemoteOutcome::Rejected { .. }),
+        "stale lease must be rejected: {out:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -392,7 +496,14 @@ fn pull_ff_only_fast_forwards_and_rejects_diverged() {
     // 快进。
     let out = fx
         .remote()
-        .pull(PullOptions { strategy: PullStrategy::FfOnly, ..PullOptions::default() }, &run_default(), &mut noop)
+        .pull(
+            PullOptions {
+                strategy: PullStrategy::FfOnly,
+                ..PullOptions::default()
+            },
+            &run_default(),
+            &mut noop,
+        )
         .unwrap();
     assert_eq!(out, RemoteOutcome::FastForward);
     assert_eq!(git(&fx.local, &["rev-parse", "HEAD"]).trim(), upstream);
@@ -400,7 +511,14 @@ fn pull_ff_only_fast_forwards_and_rejects_diverged() {
     // 已是最新。
     let out = fx
         .remote()
-        .pull(PullOptions { strategy: PullStrategy::FfOnly, ..PullOptions::default() }, &run_default(), &mut noop)
+        .pull(
+            PullOptions {
+                strategy: PullStrategy::FfOnly,
+                ..PullOptions::default()
+            },
+            &run_default(),
+            &mut noop,
+        )
         .unwrap();
     assert_eq!(out, RemoteOutcome::UpToDate);
 
@@ -409,7 +527,14 @@ fn pull_ff_only_fast_forwards_and_rejects_diverged() {
     let local = fx.local_commit("mine.txt", "mine\n", "local");
     let out = fx
         .remote()
-        .pull(PullOptions { strategy: PullStrategy::FfOnly, ..PullOptions::default() }, &run_default(), &mut noop)
+        .pull(
+            PullOptions {
+                strategy: PullStrategy::FfOnly,
+                ..PullOptions::default()
+            },
+            &run_default(),
+            &mut noop,
+        )
         .unwrap();
     assert!(matches!(out, RemoteOutcome::Rejected { .. }), "got {out:?}");
     assert_eq!(git(&fx.local, &["rev-parse", "HEAD"]).trim(), local);
@@ -423,7 +548,14 @@ fn pull_rebase_replays_local_commits() {
 
     let out = fx
         .remote()
-        .pull(PullOptions { strategy: PullStrategy::Rebase, ..PullOptions::default() }, &run_default(), &mut noop)
+        .pull(
+            PullOptions {
+                strategy: PullStrategy::Rebase,
+                ..PullOptions::default()
+            },
+            &run_default(),
+            &mut noop,
+        )
         .unwrap();
     assert_eq!(out, RemoteOutcome::Rebased);
     // 线性历史：新 HEAD 父 == upstream；本地提交被重放（新 oid）。
@@ -434,8 +566,14 @@ fn pull_rebase_replays_local_commits() {
     assert_eq!(parent, upstream);
     let new_head = git(&fx.local, &["rev-parse", "HEAD"]).trim().to_string();
     assert_ne!(new_head, local, "rebase rewrites the local commit");
-    assert_eq!(std::fs::read_to_string(fx.local.join("mine.txt")).unwrap(), "mine\n");
-    assert_eq!(std::fs::read_to_string(fx.local.join("up.txt")).unwrap(), "up\n");
+    assert_eq!(
+        std::fs::read_to_string(fx.local.join("mine.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.local.join("up.txt")).unwrap(),
+        "up\n"
+    );
 }
 
 #[test]
@@ -446,13 +584,30 @@ fn pull_merge_creates_merge_commit() {
 
     let out = fx
         .remote()
-        .pull(PullOptions { strategy: PullStrategy::Merge, ..PullOptions::default() }, &run_default(), &mut noop)
+        .pull(
+            PullOptions {
+                strategy: PullStrategy::Merge,
+                ..PullOptions::default()
+            },
+            &run_default(),
+            &mut noop,
+        )
         .unwrap();
     assert_eq!(out, RemoteOutcome::Merged);
     let parents = git(&fx.local, &["rev-list", "--parents", "-1", "HEAD"]);
-    assert_eq!(parents.split_whitespace().count(), 3, "merge commit has 2 parents: {parents}");
-    assert_eq!(std::fs::read_to_string(fx.local.join("up.txt")).unwrap(), "up\n");
-    assert_eq!(std::fs::read_to_string(fx.local.join("mine.txt")).unwrap(), "mine\n");
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "merge commit has 2 parents: {parents}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.local.join("up.txt")).unwrap(),
+        "up\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.local.join("mine.txt")).unwrap(),
+        "mine\n"
+    );
 }
 
 #[test]
@@ -463,7 +618,14 @@ fn pull_conflict_is_classified_and_left_for_user() {
 
     let out = fx
         .remote()
-        .pull(PullOptions { strategy: PullStrategy::Merge, ..PullOptions::default() }, &run_default(), &mut noop)
+        .pull(
+            PullOptions {
+                strategy: PullStrategy::Merge,
+                ..PullOptions::default()
+            },
+            &run_default(),
+            &mut noop,
+        )
         .unwrap();
     match out {
         RemoteOutcome::Conflict { message } => assert!(message.contains("CONFLICT"), "{message}"),
@@ -485,13 +647,15 @@ fn pull_rebase_autostash_semantics_verified() {
     std::fs::write(fx.local.join("shared.txt"), "dirty local edit\n").unwrap();
 
     // 1) autostash=false（默认）：git 拒绝 rebase，工作区改动原样保留。
-    let out = fx
-        .remote()
-        .pull(
-            PullOptions { strategy: PullStrategy::Rebase, autostash: false, ..PullOptions::default() },
-            &run_default(),
-            &mut noop,
-        );
+    let out = fx.remote().pull(
+        PullOptions {
+            strategy: PullStrategy::Rebase,
+            autostash: false,
+            ..PullOptions::default()
+        },
+        &run_default(),
+        &mut noop,
+    );
     match out {
         Err(RemoteError::Git { message, .. }) => {
             assert!(
@@ -501,14 +665,21 @@ fn pull_rebase_autostash_semantics_verified() {
         }
         other => panic!("want Git error for dirty rebase without autostash, got {other:?}"),
     }
-    assert_eq!(std::fs::read_to_string(fx.local.join("shared.txt")).unwrap(), "dirty local edit\n");
+    assert_eq!(
+        std::fs::read_to_string(fx.local.join("shared.txt")).unwrap(),
+        "dirty local edit\n"
+    );
 
     // 2) autostash=true：rebase 成功，未提交改动原封不动回到工作区。
     let mut saw_progress = false;
     let out = fx
         .remote()
         .pull(
-            PullOptions { strategy: PullStrategy::Rebase, autostash: true, ..PullOptions::default() },
+            PullOptions {
+                strategy: PullStrategy::Rebase,
+                autostash: true,
+                ..PullOptions::default()
+            },
             &run_default(),
             &mut |e| {
                 if matches!(e, RemoteEvent::Progress(_)) {
@@ -529,7 +700,10 @@ fn pull_rebase_autostash_semantics_verified() {
     it.next();
     assert_eq!(it.next().unwrap(), upstream);
     let status = git(&fx.local, &["status", "--porcelain"]);
-    assert!(status.contains("shared.txt"), "dirty file still reported: {status}");
+    assert!(
+        status.contains("shared.txt"),
+        "dirty file still reported: {status}"
+    );
     // 记录实测：本地传输下 --progress 至少会感知到事件流（进度或日志）。
     let _ = saw_progress;
 }
@@ -562,7 +736,11 @@ impl StallServer {
             }
             drop(held);
         });
-        Self { addr, stop, thread: Some(thread) }
+        Self {
+            addr,
+            stop,
+            thread: Some(thread),
+        }
     }
 
     fn url(&self) -> String {
@@ -601,7 +779,10 @@ fn leftover_remote_helpers() -> usize {
             .args(["-c", "ps -eo args | grep -c '[g]it-remote-http' || true"])
             .output()
             .expect("ps");
-        String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().unwrap_or(0)
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0)
     }
 }
 
@@ -641,9 +822,19 @@ fn cancel_running_fetch_kills_process_tree_without_leftovers() {
     thread::sleep(Duration::from_millis(200));
     canceller.cancel();
     let (out, elapsed) = handle.join().expect("fetch thread");
-    assert_eq!(out, Err(RemoteError::Cancelled), "cancel must map to Cancelled");
-    assert!(elapsed >= Duration::from_millis(150), "fetch should have been in-flight: {elapsed:?}");
-    assert!(elapsed < Duration::from_secs(5), "cancel should be prompt, took {elapsed:?}");
+    assert_eq!(
+        out,
+        Err(RemoteError::Cancelled),
+        "cancel must map to Cancelled"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "fetch should have been in-flight: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cancel should be prompt, took {elapsed:?}"
+    );
 
     // 进程树被杀：等一小会儿让 OS 回收句柄后，无残留 git-remote-http helper。
     let mut leftover = leftover_remote_helpers();
@@ -665,7 +856,10 @@ fn timeout_kills_process_tree_and_reports_timeout() {
     let remote = GitRemote::open(&repo).with_extra_config("credential.helper", "");
     let before = leftover_remote_helpers();
 
-    let run = RunOptions { timeout: Some(Duration::from_millis(350)), ..RunOptions::default() };
+    let run = RunOptions {
+        timeout: Some(Duration::from_millis(350)),
+        ..RunOptions::default()
+    };
     let started = Instant::now();
     let out = remote.fetch(FetchOptions::default(), &run, &mut |_| {});
     let elapsed = started.elapsed();
@@ -673,7 +867,10 @@ fn timeout_kills_process_tree_and_reports_timeout() {
         Err(RemoteError::Timeout { timeout }) => assert_eq!(timeout, Duration::from_millis(350)),
         other => panic!("want Timeout, got {other:?}"),
     }
-    assert!(elapsed < Duration::from_secs(5), "timeout should be prompt: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "timeout should be prompt: {elapsed:?}"
+    );
 
     let mut leftover = leftover_remote_helpers();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -681,7 +878,10 @@ fn timeout_kills_process_tree_and_reports_timeout() {
         thread::sleep(Duration::from_millis(50));
         leftover = leftover_remote_helpers();
     }
-    assert!(leftover <= before, "leftover helpers: before={before} after={leftover}");
+    assert!(
+        leftover <= before,
+        "leftover helpers: before={before} after={leftover}"
+    );
 }
 
 #[test]
@@ -689,7 +889,10 @@ fn pre_cancelled_token_fails_fast_without_spawning() {
     let fx = Fixture::new("precancel");
     let token = CancelToken::new();
     token.cancel();
-    let run = RunOptions { cancel: token, ..RunOptions::default() };
+    let run = RunOptions {
+        cancel: token,
+        ..RunOptions::default()
+    };
     let started = Instant::now();
     let out = fx.remote().fetch(FetchOptions::default(), &run, &mut noop);
     assert_eq!(out, Err(RemoteError::Cancelled));
@@ -708,11 +911,23 @@ fn base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         out.push(TABLE[(b[0] >> 2) as usize] as char);
         out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(b[2] & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 0x3f) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -750,7 +965,12 @@ impl AuthHttpServer {
                 handle_auth_conn(stream, &root, &want, &seen_thread);
             }
         });
-        Self { addr, stop, thread: Some(thread), seen }
+        Self {
+            addr,
+            stop,
+            thread: Some(thread),
+            seen,
+        }
     }
 
     fn url(&self) -> String {
@@ -832,7 +1052,9 @@ fn handle_auth_conn(
     // 认证通过：把 path 映射到 bare 目录内的文件（拒绝 .. 与绝对段）。
     let rel = path.trim_start_matches('/');
     let safe = !rel.is_empty()
-        && !rel.split('/').any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+        && !rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
         && !rel.contains('\\');
     let file = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     if safe && file.is_file() {
@@ -900,7 +1122,10 @@ struct FakeProvider {
 }
 
 impl FakeProvider {
-    fn new(username: Option<&str>, password: Option<&str>) -> (Arc<Self>, Arc<Mutex<Vec<AskpassRequest>>>) {
+    fn new(
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> (Arc<Self>, Arc<Mutex<Vec<AskpassRequest>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let provider = Arc::new(Self {
             username: username.map(str::to_string),
@@ -939,13 +1164,17 @@ fn terminal_prompt_disabled_fails_fast_as_auth_failed() {
             // GIT_TERMINAL_PROMPT=0 生效：git 不再尝试终端提示，直接以
             // "terminal prompts disabled" 失败（无 askpass 时）。
             assert!(
-                message.contains("terminal prompts disabled") || message.contains("could not read Username"),
+                message.contains("terminal prompts disabled")
+                    || message.contains("could not read Username"),
                 "message should carry the non-interactive failure: {message}"
             );
         }
         other => panic!("want AuthFailed (terminal prompts disabled), got {other:?}"),
     }
-    assert!(elapsed < Duration::from_secs(10), "must fail fast, not hang: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "must fail fast, not hang: {elapsed:?}"
+    );
     // 至少发生过一次未认证 / 认证失败请求（证明真打到了 HTTP 服务）。
     assert!(!server.requests().is_empty());
 }
@@ -962,26 +1191,53 @@ fn askpass_bridge_with_fake_provider_authenticates_http_fetch() {
 
     let mut events: Vec<RemoteEvent> = Vec::new();
     let out = remote
-        .fetch(FetchOptions::default(), &run_default(), &mut |e| events.push(e))
+        .fetch(FetchOptions::default(), &run_default(), &mut |e| {
+            events.push(e)
+        })
         .unwrap();
-    assert_eq!(out, RemoteOutcome::Fetched, "authenticated dumb-http fetch should succeed");
+    assert_eq!(
+        out,
+        RemoteOutcome::Fetched,
+        "authenticated dumb-http fetch should succeed"
+    );
     // 远端 ref 已取回且指向 bare 的 main。
-    let fetched = git(&repo, &["rev-parse", "refs/remotes/origin/main"]).trim().to_string();
+    let fetched = git(&repo, &["rev-parse", "refs/remotes/origin/main"])
+        .trim()
+        .to_string();
     assert_eq!(fetched, oid);
     // provider 收到了 git 的 askpass 询问（Username + Password），密码类被
     // 标记 is_secret，提示文本可展示。
     let prompts = seen.lock().unwrap().clone();
-    assert!(prompts.iter().any(|r| r.prompt.contains("Username") && !r.is_secret), "{prompts:?}");
-    assert!(prompts.iter().any(|r| r.prompt.contains("Password") && r.is_secret), "{prompts:?}");
+    assert!(
+        prompts
+            .iter()
+            .any(|r| r.prompt.contains("Username") && !r.is_secret),
+        "{prompts:?}"
+    );
+    assert!(
+        prompts
+            .iter()
+            .any(|r| r.prompt.contains("Password") && r.is_secret),
+        "{prompts:?}"
+    );
     // 服务端确实收到了带凭据的请求（Basic 头由 git 经 curl 协商发出）。
     let authed: Vec<_> = server
         .requests()
         .into_iter()
         .filter(|(_, auth)| auth.starts_with("Basic "))
         .collect();
-    assert!(!authed.is_empty(), "expected an authenticated request: {:?}", server.requests());
+    assert!(
+        !authed.is_empty(),
+        "expected an authenticated request: {:?}",
+        server.requests()
+    );
     // 事件流里出现 fetch 摘要（Log）。
-    assert!(events.iter().any(|e| matches!(e, RemoteEvent::Log(l) if l.contains("origin/main"))), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, RemoteEvent::Log(l) if l.contains("origin/main"))),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -997,17 +1253,31 @@ fn askpass_provider_decline_yields_auth_failed_without_secret_leak() {
 
     let started = Instant::now();
     let mut decline_events: Vec<RemoteEvent> = Vec::new();
-    let out = remote.fetch(FetchOptions::default(), &run_default(), &mut |e| decline_events.push(e));
+    let out = remote.fetch(FetchOptions::default(), &run_default(), &mut |e| {
+        decline_events.push(e)
+    });
     let elapsed = started.elapsed();
     match out {
         Ok(RemoteOutcome::AuthFailed { message }) => {
-            assert!(!message.contains(AUTH_PASS), "password must never appear in messages: {message}");
-            assert!(!message.contains("s3cr3t"), "password must never appear in messages: {message}");
+            assert!(
+                !message.contains(AUTH_PASS),
+                "password must never appear in messages: {message}"
+            );
+            assert!(
+                !message.contains("s3cr3t"),
+                "password must never appear in messages: {message}"
+            );
         }
         other => panic!("want AuthFailed after provider decline, got {other:?}"),
     }
-    assert!(!seen.lock().unwrap().is_empty(), "provider should have been asked");
-    assert!(elapsed < Duration::from_secs(10), "decline must not hang: {elapsed:?}");
+    assert!(
+        !seen.lock().unwrap().is_empty(),
+        "provider should have been asked"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "decline must not hang: {elapsed:?}"
+    );
 }
 
 #[test]
@@ -1024,11 +1294,19 @@ fn fetch_over_http_emits_log_events_and_auth_still_works() {
 
     let mut events: Vec<RemoteEvent> = Vec::new();
     let out = remote
-        .fetch(FetchOptions::default(), &run_default(), &mut |e| events.push(e))
+        .fetch(FetchOptions::default(), &run_default(), &mut |e| {
+            events.push(e)
+        })
         .unwrap();
     assert_eq!(out, RemoteOutcome::Fetched);
-    assert_eq!(git(&repo, &["rev-parse", "refs/remotes/origin/main"]).trim(), oid);
-    let logs = events.iter().filter(|e| matches!(e, RemoteEvent::Log(_))).count();
+    assert_eq!(
+        git(&repo, &["rev-parse", "refs/remotes/origin/main"]).trim(),
+        oid
+    );
+    let logs = events
+        .iter()
+        .filter(|e| matches!(e, RemoteEvent::Log(_)))
+        .count();
     assert!(logs > 0, "expected raw log passthrough events: {events:?}");
     for p in events.iter().filter_map(|e| match e {
         RemoteEvent::Progress(p) => Some(p),
@@ -1053,10 +1331,15 @@ fn fetch_and_push_emit_structured_progress_events_over_file_transport() {
     let mut fetch_events: Vec<RemoteEvent> = Vec::new();
     let out = fx
         .remote()
-        .fetch(FetchOptions::default(), &run_default(), &mut |e| fetch_events.push(e))
+        .fetch(FetchOptions::default(), &run_default(), &mut |e| {
+            fetch_events.push(e)
+        })
         .unwrap();
     assert_eq!(out, RemoteOutcome::Fetched);
-    assert_eq!(git(&fx.local, &["rev-parse", "refs/remotes/origin/main"]).trim(), oid);
+    assert_eq!(
+        git(&fx.local, &["rev-parse", "refs/remotes/origin/main"]).trim(),
+        oid
+    );
 
     let fetch_progress: Vec<ProgressEvent> = fetch_events
         .iter()
@@ -1066,9 +1349,10 @@ fn fetch_and_push_emit_structured_progress_events_over_file_transport() {
         })
         .collect();
     assert!(
-        fetch_progress
-            .iter()
-            .any(|p| matches!(p.phase, git_engine::remote::ProgressPhase::Counting) && p.total.is_some()),
+        fetch_progress.iter().any(|p| matches!(
+            p.phase,
+            git_engine::remote::ProgressPhase::Counting
+        ) && p.total.is_some()),
         "expected structured Counting progress from remote side: {fetch_progress:?}"
     );
     assert!(
@@ -1076,19 +1360,30 @@ fn fetch_and_push_emit_structured_progress_events_over_file_transport() {
         "remote-prefixed lines parse into progress with raw preserved"
     );
     assert!(
-        fetch_progress.iter().any(|p| p.finished && p.percent == Some(100)),
+        fetch_progress
+            .iter()
+            .any(|p| p.finished && p.percent == Some(100)),
         "a completed 100% phase line should appear: {fetch_progress:?}"
     );
     // 未知行（From <url> / ref 更新行）按 Log 透传。
     assert!(
-        fetch_events.iter().any(|e| matches!(e, RemoteEvent::Log(l) if l.starts_with("From "))),
+        fetch_events
+            .iter()
+            .any(|e| matches!(e, RemoteEvent::Log(l) if l.starts_with("From "))),
         "From line should be a log event: {fetch_events:?}"
     );
 
     // 先把本地 main 快进到 origin/main（否则本地新提交与远端分叉会 non-ff 被拒）。
     let pulled = fx
         .remote()
-        .pull(PullOptions { strategy: PullStrategy::FfOnly, ..PullOptions::default() }, &run_default(), &mut noop)
+        .pull(
+            PullOptions {
+                strategy: PullStrategy::FfOnly,
+                ..PullOptions::default()
+            },
+            &run_default(),
+            &mut noop,
+        )
         .unwrap();
     assert_eq!(pulled, RemoteOutcome::FastForward);
     // push：本地新提交，push 时 git 计算 pack，stderr 有 Enumerating/Counting/
@@ -1097,9 +1392,14 @@ fn fetch_and_push_emit_structured_progress_events_over_file_transport() {
     let mut push_events: Vec<RemoteEvent> = Vec::new();
     let out = fx
         .remote()
-        .push(PushOptions { branch: "main".into(), ..PushOptions::default() }, &run_default(), &mut |e| {
-            push_events.push(e)
-        })
+        .push(
+            PushOptions {
+                branch: "main".into(),
+                ..PushOptions::default()
+            },
+            &run_default(),
+            &mut |e| push_events.push(e),
+        )
         .unwrap();
     assert_eq!(out, RemoteOutcome::Pushed);
     let push_progress: Vec<ProgressEvent> = push_events
@@ -1111,15 +1411,21 @@ fn fetch_and_push_emit_structured_progress_events_over_file_transport() {
         .collect();
     use git_engine::remote::ProgressPhase;
     assert!(
-        push_progress.iter().any(|p| p.phase == ProgressPhase::Writing),
+        push_progress
+            .iter()
+            .any(|p| p.phase == ProgressPhase::Writing),
         "push should stream Writing objects progress: {push_progress:?}"
     );
     assert!(
-        push_progress.iter().any(|p| p.phase == ProgressPhase::Compressing),
+        push_progress
+            .iter()
+            .any(|p| p.phase == ProgressPhase::Compressing),
         "push should stream Compressing objects progress: {push_progress:?}"
     );
     assert!(
-        push_progress.iter().any(|p| p.phase == ProgressPhase::Total && p.done.is_some()),
+        push_progress
+            .iter()
+            .any(|p| p.phase == ProgressPhase::Total && p.done.is_some()),
         "Total summary line should parse: {push_progress:?}"
     );
     assert!(
@@ -1137,11 +1443,16 @@ fn memory_credential_store_is_usable_as_trait_object() {
     let store: Box<dyn CredentialStore> = Box::new(MemoryCredentialStore::new());
     assert_eq!(store.load("bosk.test", "alice").unwrap(), None);
     store.save("bosk.test", "alice", "token-123").unwrap();
-    assert_eq!(store.load("bosk.test", "alice").unwrap().as_deref(), Some("token-123"));
+    assert_eq!(
+        store.load("bosk.test", "alice").unwrap().as_deref(),
+        Some("token-123")
+    );
     store.delete("bosk.test", "alice").unwrap();
     assert_eq!(store.load("bosk.test", "alice").unwrap(), None);
     // 错误展示不包含 secret（结构上无 secret 字段）。
-    let err = git_engine::remote::CredentialStoreError { backend: "backend down".into() };
+    let err = git_engine::remote::CredentialStoreError {
+        backend: "backend down".into(),
+    };
     assert!(err.to_string().contains("backend down"));
 }
 
@@ -1151,12 +1462,22 @@ fn memory_credential_store_is_usable_as_trait_object() {
 #[test]
 fn keyring_store_roundtrip_real_os_keychain() {
     let store = KeyringCredentialStore::new();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let service = format!("bosk.remote.test.{}", std::process::id());
     let account = format!("roundtrip-{nanos}");
-    assert_eq!(store.load(&service, &account).unwrap(), None, "unique account starts empty");
+    assert_eq!(
+        store.load(&service, &account).unwrap(),
+        None,
+        "unique account starts empty"
+    );
     store.save(&service, &account, "keyring-token-ok").unwrap();
-    assert_eq!(store.load(&service, &account).unwrap().as_deref(), Some("keyring-token-ok"));
+    assert_eq!(
+        store.load(&service, &account).unwrap().as_deref(),
+        Some("keyring-token-ok")
+    );
     store.delete(&service, &account).unwrap();
     store.delete(&service, &account).unwrap(); // 幂等删除
     assert_eq!(store.load(&service, &account).unwrap(), None);

@@ -133,7 +133,12 @@ impl ScrollClock {
     /// 最近 10s 内的事件间隔中位数（ms）与折算 FPS（None=样本不足）。
     fn stats(&self) -> Option<(f64, f64)> {
         let cutoff = Instant::now() - Duration::from_secs(10);
-        let recent: Vec<Instant> = self.events.iter().copied().filter(|t| *t >= cutoff).collect();
+        let recent: Vec<Instant> = self
+            .events
+            .iter()
+            .copied()
+            .filter(|t| *t >= cutoff)
+            .collect();
         if recent.len() < 4 {
             return None;
         }
@@ -316,7 +321,8 @@ impl DiffDemo {
             }
             if let Some(quit) = quit_after {
                 cx.background_executor().timer(quit).await;
-                this.update_in(cx, |view, _window, _cx| view.log_summary()).ok();
+                this.update_in(cx, |view, _window, _cx| view.log_summary())
+                    .ok();
                 let log_path = this
                     .update(cx, |view, _cx| view.log.path())
                     .unwrap_or_default();
@@ -332,7 +338,8 @@ impl DiffDemo {
     pub fn set_mode(&mut self, mode: DiffMode, window: &mut Window, cx: &mut Context<Self>) {
         let t0 = Instant::now();
         self.mode = mode;
-        self.diff_state.update(cx, |state, cx| state.set_mode(mode, cx));
+        self.diff_state
+            .update(cx, |state, cx| state.set_mode(mode, cx));
         let weak = cx.entity().downgrade();
         window.on_next_frame(move |_window, cx| {
             // 该回调在新模式的第一帧渲染完成后执行。
@@ -366,7 +373,8 @@ impl DiffDemo {
     }
 
     fn scroll_first_change(&mut self, cx: &mut Context<Self>) {
-        self.diff_state.update(cx, |state, cx| state.next_change(cx));
+        self.diff_state
+            .update(cx, |state, cx| state.next_change(cx));
     }
 
     fn scroll_prev_change(&mut self, cx: &mut Context<Self>) {
@@ -376,21 +384,18 @@ impl DiffDemo {
 
     /// 滚动到 patch 最后一处变更（自动 bench 用）。
     fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
-        let position = self
-            .parsed
-            .last()
-            .and_then(|f| {
-                let path = f.target_path()?.to_string();
-                f.hunks.last().and_then(|h| h.lines.last()).map(|l| {
-                    let side = if l.new_lineno.is_some() {
-                        DiffSide::Modified
-                    } else {
-                        DiffSide::Original
-                    };
-                    let line = l.new_lineno.or(l.old_lineno).unwrap_or(1) as usize;
-                    DiffLinePosition::new(path, side, line)
-                })
-            });
+        let position = self.parsed.last().and_then(|f| {
+            let path = f.target_path()?.to_string();
+            f.hunks.last().and_then(|h| h.lines.last()).map(|l| {
+                let side = if l.new_lineno.is_some() {
+                    DiffSide::Modified
+                } else {
+                    DiffSide::Original
+                };
+                let line = l.new_lineno.or(l.old_lineno).unwrap_or(1) as usize;
+                DiffLinePosition::new(path, side, line)
+            })
+        });
         let Some(position) = position else {
             return;
         };
@@ -402,12 +407,7 @@ impl DiffDemo {
 
     // ---------- 帧测量（on_next_frame 连续重绘） ----------
 
-    pub fn start_measure(
-        &mut self,
-        measure_ms: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn start_measure(&mut self, measure_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
         let ms = if measure_ms == 0 { 5_000 } else { measure_ms };
         self.measure = Some(MeasureRun {
             deadline: Instant::now() + Duration::from_millis(ms),
@@ -556,10 +556,8 @@ impl DiffDemo {
         let Some(repo) = self.repo.clone() else {
             return;
         };
-        let text = match diff_core::gitcli::git_text(
-            &repo,
-            &["-c", "core.autocrlf=false", "diff"],
-        ) {
+        let text = match diff_core::gitcli::git_text(&repo, &["-c", "core.autocrlf=false", "diff"])
+        {
             Ok(t) => t,
             Err(e) => {
                 self.status = format!("读取 git diff 失败：{e}");
@@ -634,38 +632,31 @@ impl DiffDemo {
         );
 
         let row1 = row1
-            .child(
-                Button::new("expand").label("展开上下文").on_click({
-                    let weak = weak.clone();
-                    move |_, _, cx| {
-                        weak.update(cx, |view, cx| view.expand_all(cx)).ok();
-                    }
-                }),
-            )
-            .child(
-                Button::new("collapse").label("折叠上下文").on_click({
-                    let weak = weak.clone();
-                    move |_, _, cx| {
-                        weak.update(cx, |view, cx| view.collapse_all(cx)).ok();
-                    }
-                }),
-            )
-            .child(
-                Button::new("next-change").label("↓ 下一处变更").on_click({
-                    let weak = weak.clone();
-                    move |_, _, cx| {
-                        weak.update(cx, |view, cx| view.scroll_first_change(cx)).ok();
-                    }
-                }),
-            )
-            .child(
-                Button::new("prev-change").label("↑ 上一处变更").on_click({
-                    let weak = weak.clone();
-                    move |_, _, cx| {
-                        weak.update(cx, |view, cx| view.scroll_prev_change(cx)).ok();
-                    }
-                }),
-            );
+            .child(Button::new("expand").label("展开上下文").on_click({
+                let weak = weak.clone();
+                move |_, _, cx| {
+                    weak.update(cx, |view, cx| view.expand_all(cx)).ok();
+                }
+            }))
+            .child(Button::new("collapse").label("折叠上下文").on_click({
+                let weak = weak.clone();
+                move |_, _, cx| {
+                    weak.update(cx, |view, cx| view.collapse_all(cx)).ok();
+                }
+            }))
+            .child(Button::new("next-change").label("↓ 下一处变更").on_click({
+                let weak = weak.clone();
+                move |_, _, cx| {
+                    weak.update(cx, |view, cx| view.scroll_first_change(cx))
+                        .ok();
+                }
+            }))
+            .child(Button::new("prev-change").label("↑ 上一处变更").on_click({
+                let weak = weak.clone();
+                move |_, _, cx| {
+                    weak.update(cx, |view, cx| view.scroll_prev_change(cx)).ok();
+                }
+            }));
 
         let row2 = h_flex()
             .gap_2()
@@ -677,19 +668,17 @@ impl DiffDemo {
                         let weak = weak.clone();
                         let measure_ms = self.measure_ms;
                         move |_, window, cx| {
-                            weak.update(cx, |view, cx| {
-                                view.start_measure(measure_ms, window, cx)
-                            })
-                            .ok();
+                            weak.update(cx, |view, cx| view.start_measure(measure_ms, window, cx))
+                                .ok();
                         }
                     }),
             )
             .child(
-                Button::new("gpui-overlay").label("GPUI 帧叠加").on_click(
-                    |_, window, _| {
+                Button::new("gpui-overlay")
+                    .label("GPUI 帧叠加")
+                    .on_click(|_, window, _| {
                         window.cycle_debug_frame_overlay_mode();
-                    },
-                ),
+                    }),
             );
 
         let mut bar = v_flex()
@@ -716,21 +705,21 @@ impl DiffDemo {
                             }),
                     )
                     .child(
-                        Button::new("unstage").label("取消暂存（--reverse）").on_click({
-                            let weak = weak.clone();
-                            move |_, _, cx| {
-                                weak.update(cx, |view, cx| view.run_unstage(cx)).ok();
-                            }
-                        }),
+                        Button::new("unstage")
+                            .label("取消暂存（--reverse）")
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, _, cx| {
+                                    weak.update(cx, |view, cx| view.run_unstage(cx)).ok();
+                                }
+                            }),
                     )
-                    .child(
-                        Button::new("refresh").label("刷新 diff").on_click({
-                            let weak = weak.clone();
-                            move |_, _, cx| {
-                                weak.update(cx, |view, cx| view.refresh_diff(cx)).ok();
-                            }
-                        }),
-                    ),
+                    .child(Button::new("refresh").label("刷新 diff").on_click({
+                        let weak = weak.clone();
+                        move |_, _, cx| {
+                            weak.update(cx, |view, cx| view.refresh_diff(cx)).ok();
+                        }
+                    })),
             );
         }
         bar

@@ -46,8 +46,16 @@ pub struct EngineError {
 }
 
 impl EngineError {
-    pub(crate) fn new(kind: EngineErrorKind, context: &'static str, message: impl Into<String>) -> Self {
-        Self { kind, context, message: message.into() }
+    pub(crate) fn new(
+        kind: EngineErrorKind,
+        context: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            context,
+            message: message.into(),
+        }
     }
 
     pub(crate) fn wrap(
@@ -66,7 +74,11 @@ impl EngineError {
 
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "git-engine {}: {} ({:?})", self.context, self.message, self.kind)
+        write!(
+            f,
+            "git-engine {}: {} ({:?})",
+            self.context, self.message, self.kind
+        )
     }
 }
 
