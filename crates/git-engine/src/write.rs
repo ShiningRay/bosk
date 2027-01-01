@@ -9,6 +9,11 @@
 //!   后才落 `impl GitWriteEngine for GitCliEngine`。
 //! - 交互红线（§6.2 凭据行）：子进程环境强制 `GIT_TERMINAL_PROMPT=0`，
 //!   凭据交互走 ASKPASS/keyring，绝不挂在写路径上等待看不见的终端。
+//! - **remote 子集（fetch/pull/push）已由 [`crate::remote::GitRemote`]
+//!   实现**（issue #27：流式进度 / 取消超时 / 凭据助手；`WriteOp` 的同步
+//!   `run(op)` 形状装不下进度回调与取消令牌，故独立建模）。其余写操作
+//!   （staging/commit/branch/stash/tag 等）仍待后续 issue 提供
+//!   `impl GitWriteEngine for GitCliEngine`，届时组合 [`crate::remote`]。
 
 use std::path::PathBuf;
 
