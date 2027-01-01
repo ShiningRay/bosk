@@ -94,6 +94,12 @@ pub mod keys {
     pub const APPEARANCE_DIFF_SYNTAX_HIGHLIGHTING: &str = "appearance.diff_syntax_highlighting";
     pub const APPEARANCE_DIFF_VIEW_MODE: &str = "appearance.diff_view_mode";
     pub const APPEARANCE_COMMIT_MESSAGE_RULER: &str = "appearance.commit_message_ruler";
+
+    // Accounts & Profiles（issue #65）：只存 GitHub 账号元数据，绝不存 token。
+    pub const GITHUB_HOST: &str = "accounts.github_host";
+    pub const GITHUB_LOGIN: &str = "accounts.github_login";
+    pub const GITHUB_AUTH_METHOD: &str = "accounts.github_auth_method";
+    pub const GITHUB_CLIENT_ID: &str = "accounts.github_client_id";
 }
 
 /// 允许写入仓库级覆盖层的键（Bosk 专属仓库设置；v1.0 P1 子集）。
@@ -452,6 +458,35 @@ impl Default for AppearanceSettings {
     }
 }
 
+/// Accounts & Profiles 分组设置（GitHub 账号元数据；**不含 token**）。
+///
+/// token 只存 OS keychain（`github::GITHUB_KEYCHAIN_SERVICE`，account = host）；
+/// settings JSON 只存 host / login / 认证方式 / OAuth App client_id（非机密）。
+/// 多账号为后续扩展：当前每个 host 一个活动账号元数据。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountsSettings {
+    /// GitHub host：`github.com` 或 GitHub Enterprise 主机名。
+    pub github_host: String,
+    /// 最近一次连接成功的 GitHub login（仅元数据）。
+    pub github_login: String,
+    /// 认证方式：`device_flow` / `pat` / `gh_cli` / `github_app_user`。
+    pub github_auth_method: String,
+    /// OAuth App client_id（非机密；留空回退环境变量 `BOSK_GITHUB_CLIENT_ID`）。
+    pub github_client_id: String,
+}
+
+impl Default for AccountsSettings {
+    fn default() -> Self {
+        Self {
+            github_host: "github.com".to_string(),
+            github_login: String::new(),
+            github_auth_method: String::new(),
+            github_client_id: String::new(),
+        }
+    }
+}
+
 /// 合并后的完整设置视图（分层 resolve 的输出）。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -460,6 +495,7 @@ pub struct Settings {
     pub git: GitSettings,
     pub external: ExternalToolsSettings,
     pub appearance: AppearanceSettings,
+    pub accounts: AccountsSettings,
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,6 +1223,69 @@ mod tests {
                 "schema must not carry `{hint}` fields"
             );
         }
+    }
+
+    // ---- Accounts & Profiles（issue #65）：元数据入 JSON，token 只进 keychain ----
+
+    #[test]
+    fn accounts_metadata_roundtrips_without_any_token() {
+        let dir = temp_dir("accounts-metadata");
+        let mut store = SettingsStore::new(&dir, None);
+        let defaults = store.resolve().accounts;
+        assert_eq!(defaults.github_host, "github.com");
+        assert!(defaults.github_login.is_empty());
+        assert!(defaults.github_auth_method.is_empty());
+
+        for (key, value) in [
+            (keys::GITHUB_HOST, json!("ghe.example.com")),
+            (keys::GITHUB_LOGIN, json!("octocat")),
+            (keys::GITHUB_AUTH_METHOD, json!("pat")),
+            (keys::GITHUB_CLIENT_ID, json!("Iv1.exampleclientid")),
+        ] {
+            assert!(!is_secret_key(key), "{key} is account metadata, not a secret");
+            store.set_user(key, value).unwrap();
+        }
+
+        let mut reloaded = SettingsStore::open(&dir, None).unwrap();
+        let accounts = reloaded.resolve().accounts;
+        assert_eq!(accounts.github_host, "ghe.example.com");
+        assert_eq!(accounts.github_login, "octocat");
+        assert_eq!(accounts.github_auth_method, "pat");
+        assert_eq!(accounts.github_client_id, "Iv1.exampleclientid");
+
+        // 模拟 keychain 存 token：token 只进 keychain，settings.json 绝不含明文。
+        let host = github::GitHubHost::parse("ghe.example.com").unwrap();
+        let token_store = github::MemoryTokenStore::new();
+        github::save_host_token(&token_store, &host, &github::SecretToken::new("ghp_never_in_json_123"))
+            .unwrap();
+        assert_eq!(
+            github::load_host_token(&token_store, &host)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "ghp_never_in_json_123"
+        );
+        let json_text = fs::read_to_string(reloaded.user_file()).unwrap();
+        assert!(!json_text.contains("ghp_never_in_json_123"), "{json_text}");
+        assert!(!json_text.to_lowercase().contains("token"), "{json_text}");
+        assert!(json_text.contains("octocat"), "{json_text}");
+        assert!(json_text.contains("ghe.example.com"), "{json_text}");
+
+        // 敏感键（token）写入仍被拒绝。
+        let err = reloaded
+            .set_user("accounts.github_token", json!("ghp_never_in_json_123"))
+            .expect_err("token key must stay rejected");
+        assert!(matches!(err, SettingsError::SecretKey(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn accounts_defaults_resolve_for_frozen_keys() {
+        let store = SettingsStore::new(temp_dir("accounts-defaults"), None);
+        assert_eq!(store.resolve_value(keys::GITHUB_HOST), Some(json!("github.com")));
+        assert_eq!(store.resolve_value(keys::GITHUB_LOGIN), Some(json!("")));
+        assert_eq!(store.resolve_value(keys::GITHUB_AUTH_METHOD), Some(json!("")));
+        assert_eq!(store.resolve_value(keys::GITHUB_CLIENT_ID), Some(json!("")));
     }
 
     // ---- 健壮性 ---------------------------------------------------------

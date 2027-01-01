@@ -38,6 +38,9 @@ diff-core = { path = "../diff-core" }
 # Status 面板（issue #20）：watcher::watch_repo 驱动防抖刷新（同仓 path
 # 依赖；watcher 自身只有已锁定的 notify = 9.0.1，不引入新第三方）。
 watcher = { path = "../watcher" }
+# GitHub 集成基础（issue #65）：Device Flow / PAT / gh CLI token 校验与
+# OS keychain 存储；Accounts 页只存 host/login 元数据到设置 JSON。
+github = { path = "../github" }
 
 # dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
 # 不影响正常构建产物。
