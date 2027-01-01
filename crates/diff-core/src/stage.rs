@@ -1,63 +1,188 @@
-//! 行选区 → 最小 patch 构造 → `git apply --cached` 暂存引擎。
+//! 行/Hunk 暂存引擎：选区 → 最小 patch → `git apply --cached`。
+//!
+//! 写操作 100% 通过系统 `git apply --cached`（取消暂存用 `--reverse --cached`）
+//! 落盘；子进程参数始终为 argv 数组，绝不拼接 shell 字符串，patch 经 stdin 喂入。
+//! apply 前先执行 `git apply --check --cached`，被拒绝时 index 保持不变。
 //!
 //! 核心算法（docs/plan.md §6.3「行/Hunk 暂存引擎」）：
 //!
-//! 1. 输入：解析过的 [`FilePatch`] + 每个被选 hunk 内选中的行下标集合。
-//! 2. 归约：只保留被选中的增/删行；未选中的**删除行转成上下文行**
+//! 1. 输入：解析过的 [`FilePatch`] 与选区。选区模型统一为 [`StageSelection`]：
+//!    - [`StageSelection::WholeFile`]：整个文件（含 rename/mode/新文件/删除文件
+//!      等文件级元数据，以及全部 hunk）；
+//!    - [`StageSelection::Hunks`]：按 hunk 下标选择整个 hunk（可多选，顺序无关，
+//!      重复自动去重）；构造只含这些 hunk 的 patch；
+//!    - [`StageSelection::Lines`]：在 hunk 内任意选择增/删行（现有
+//!      [`FileSelection`] / [`HunkSelection`] 行选区模型）。
+//! 2. 行级归约：只保留被选中的增/删行；未选中的**删除行转成上下文行**
 //!    （内容仍在 index 里，保持 pre-image 连续可匹配）；未选中的**新增行
 //!    整行剔除**（不进 index，也不参与对齐）；选区首尾各保留最多
-//!    [`CONTEXT_LINES`] 行上下文用于锚定。中间的上下文行全部保留以维持
+//!    [`CONTEXT_LINES`] 行上下文用于锚定；中间的上下文行全部保留以维持
 //!    行号对齐。
-//! 3. 重新编号：头部的 `-a,b +c,d` 取「首个保留的旧侧/新侧行」在原始
-//!    hunk 中的行号（count 为 0 时 git 的头本来就是边界语义，直接沿用）；
-//!    行体按 unified diff 语义从头部起顺序推进计数。
-//! 4. `\ No newline at end of file` 标记随所属行保留/剔除。
-//! 5. 经 stdin 把 patch 喂给 `git apply --cached`（取消暂存加 `--reverse`），
-//!    子进程参数数组传递，`core.autocrlf=false` 保证字节级精确。
+//! 3. 重新编号：按 pre-image 旧行号与「此前已选变更的净行数」重算 `@@` 头；
+//!    hunk 内部首行、多 hunk 累积位移、纯插入/纯删除的 0 计数边界均按
+//!    unified diff 语义重建。`\ No newline at end of file` 标记随所属行保留。
+//! 4. 文件级语义：新文件（含空文件）/删除文件（含空文件）/rename/文件模式
+//!    变化按 git 头格式重建；删除文件只选了部分行时降级为普通修改 patch，
+//!    不误删 index entry；rename 的部分行暂存保留 rename 元数据。
+//! 5. 二进制文件不进入文本 patch 构造，明确返回 [`StageError::Binary`]，
+//!    index 不受影响。
 //!
-//! 归约后的 patch 的 pre-image（上下文+删除行序列）恒为原旧文件的**连续
-//! 切片**，因此 `git apply --cached` 总能按行号命中；post-image 恰为
-//! 「index 旧内容 + 被选变更」，即 `git diff --cached` 的变更行与选区逐字一致。
+//! 兼容入口：[`build_staging_patch`]、[`stage_selection`]、[`unstage_selection`]
+//! 保持原有签名与行为；新代码建议使用 [`StageRequest`] + [`PatchBuilder`] +
+//! [`stage`] / [`unstage`]。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::gitcli::{git_text_with_stdin, GitError};
-use crate::patch::{FilePatch, Hunk, LineKind};
+use crate::gitcli::{GitError, git_text_with_stdin};
+use crate::patch::{FilePatch, Hunk, LineKind, PatchLine};
 
 /// 归约 hunk 时在选区首尾保留的上下文行数（与 git 默认一致）。
 pub const CONTEXT_LINES: usize = 3;
 
-/// 一个 hunk 内的选区：hunk 下标 + 选中的行下标集合。
-#[derive(Debug, Clone, Default)]
+/// 一个 hunk 内的行选区：hunk 下标 + 选中的行下标集合。
+///
+/// 行下标是 [`Hunk::lines`] 的下标；选中上下文行不产生变更（只有选中
+/// `Addition` / `Deletion` 行才会被暂存）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HunkSelection {
     pub hunk_index: usize,
     pub line_indices: BTreeSet<usize>,
 }
 
-/// 一个文件 patch 上的选区。
-#[derive(Debug, Clone, Default)]
+/// 一个文件 patch 上的行选区。[`FileSelection::hunks`] 中同一 hunk 的多个
+/// 条目会合并，hunk 顺序不敏感。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileSelection {
     pub hunks: Vec<HunkSelection>,
 }
 
-/// 暂存引擎错误。
+/// 统一选区模型：整文件 / 整 hunk 集合 / hunk 内行集合。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageSelection {
+    /// 整个文件 diff：全部 hunk + 文件级元数据（new file/deleted file/
+    /// rename/old mode/new mode）。元数据-only 的文件（rename-only、mode-only、
+    /// 空的新文件/删除文件）也必须用此选项暂存/取消暂存。
+    WholeFile,
+    /// 按 hunk 下标选择整个 hunk（可多选，顺序无关，重复去重）。
+    /// 保留 hunk 的完整上下文；rename 元数据会随内容一起保留；mode 变化
+    /// 属于文件级元数据，仅在 [`StageSelection::WholeFile`] 中暂存。
+    Hunks(Vec<usize>),
+    /// 在 hunk 内选择任意行子集（沿用现有 [`FileSelection`] 模型）。
+    Lines(FileSelection),
+}
+
+impl StageSelection {
+    /// 构造按 hunk 下标选择的选区。
+    pub fn hunks(indices: impl IntoIterator<Item = usize>) -> Self {
+        Self::Hunks(indices.into_iter().collect())
+    }
+
+    /// 构造行级选区。
+    pub fn lines(selection: FileSelection) -> Self {
+        Self::Lines(selection)
+    }
+}
+
+/// 一次暂存/取消暂存请求：目标文件 patch + 选区。
+#[derive(Debug, Clone)]
+pub struct StageRequest<'a> {
+    pub file: &'a FilePatch,
+    pub selection: StageSelection,
+}
+
+impl<'a> StageRequest<'a> {
+    pub fn new(file: &'a FilePatch, selection: StageSelection) -> Self {
+        Self { file, selection }
+    }
+
+    pub fn whole_file(file: &'a FilePatch) -> Self {
+        Self::new(file, StageSelection::WholeFile)
+    }
+
+    pub fn hunks(file: &'a FilePatch, indices: impl IntoIterator<Item = usize>) -> Self {
+        Self::new(file, StageSelection::hunks(indices))
+    }
+
+    pub fn lines(file: &'a FilePatch, selection: FileSelection) -> Self {
+        Self::new(file, StageSelection::lines(selection))
+    }
+
+    /// 暂存本请求。
+    pub fn stage(&self, repo: &Path) -> Result<StageOutcome, StageError> {
+        stage(repo, self)
+    }
+
+    /// 取消暂存本请求（反向应用）。
+    pub fn unstage(&self, repo: &Path) -> Result<StageOutcome, StageError> {
+        unstage(repo, self)
+    }
+}
+
+/// 构造出的暂存 patch（stdin 字节 + 是否需要 `--unidiff-zero`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltPatch {
+    pub bytes: Vec<u8>,
+    pub needs_unidiff_zero: bool,
+}
+
+/// 操作方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageDirection {
+    Stage,
+    Unstage,
+}
+
+/// 暂存/取消暂存执行结果。空选区或只有上下文行时是 [`StageOutcome::NoOp`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageOutcome {
+    NoOp,
+    Applied {
+        direction: StageDirection,
+        patch_bytes: usize,
+    },
+}
+
+/// 暂存引擎错误（明确分类）。
 #[derive(Debug)]
 pub enum StageError {
-    /// patch 构造失败。
+    /// patch 构造失败（如无尾换行规则下无法构造合法的部分选区、行号溢出）。
     Build(String),
-    /// git 子进程失败。
-    Git(GitError),
-    /// 选区无效（越界等）。
+    /// 选区无效（hunk/行下标越界等）。
     BadSelection(String),
+    /// 二进制文件：文本 patch 无法安全表达，明确拒绝且不触碰 index。
+    Binary { path: String },
+    /// `git apply --check --cached` 或 `git apply --cached` 拒绝 patch；
+    /// preflight 在真正 apply 之前失败，index 不会改变。
+    ApplyRejected { command: String, stderr: String },
+    /// git 子进程本身出错（spawn 失败、非法 UTF-8 等）。
+    Git(GitError),
+}
+
+impl StageError {
+    /// 是否为二进制文件拒绝。
+    pub fn is_binary(&self) -> bool {
+        matches!(self, StageError::Binary { .. })
+    }
+
+    /// 是否为 git apply 检查/应用拒绝（而非子进程启动错误）。
+    pub fn is_apply_rejected(&self) -> bool {
+        matches!(self, StageError::ApplyRejected { .. })
+    }
 }
 
 impl std::fmt::Display for StageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StageError::Build(m) => write!(f, "failed to build staging patch: {m}"),
-            StageError::Git(e) => write!(f, "git apply --cached failed: {e}"),
             StageError::BadSelection(m) => write!(f, "invalid selection: {m}"),
+            StageError::Binary { path } => {
+                write!(f, "binary file {path:?} cannot be staged via text patch")
+            }
+            StageError::ApplyRejected { command, stderr } => {
+                write!(f, "git apply rejected patch ({command}): {}", stderr.trim())
+            }
+            StageError::Git(e) => write!(f, "git subprocess failed: {e}"),
         }
     }
 }
@@ -70,6 +195,235 @@ impl From<GitError> for StageError {
     }
 }
 
+/// 从 [`FilePatch`] 构造暂存/取消暂存 patch 的 builder。
+///
+/// 纯构造，不触碰仓库；同一 builder 可对同一 patch 多次构造不同选区的 patch。
+#[derive(Debug, Clone, Copy)]
+pub struct PatchBuilder<'a> {
+    file: &'a FilePatch,
+}
+
+impl<'a> PatchBuilder<'a> {
+    pub fn new(file: &'a FilePatch) -> Self {
+        Self { file }
+    }
+
+    pub fn file(&self) -> &'a FilePatch {
+        self.file
+    }
+
+    /// 按统一选区构造 patch。无事可做时返回 `Ok(None)`。
+    pub fn build(&self, selection: &StageSelection) -> Result<Option<BuiltPatch>, StageError> {
+        match selection {
+            StageSelection::WholeFile => self.build_whole_file(),
+            StageSelection::Hunks(indices) => self.build_hunks(indices),
+            StageSelection::Lines(selection) => self.build_lines(selection),
+        }
+    }
+
+    /// 整文件 patch：全部 hunk + 文件级元数据（rename/mode/新文件/删除文件）。
+    pub fn build_whole_file(&self) -> Result<Option<BuiltPatch>, StageError> {
+        self.ensure_text()?;
+        let has_content = self.file.hunks.iter().any(hunk_has_changes);
+        let has_metadata = self.file.is_new_file
+            || self.file.is_deleted
+            || self.file.is_rename
+            || self.file.has_mode_change();
+        if !has_content && !has_metadata {
+            return Ok(None);
+        }
+
+        let spec = HeaderSpec::new(self.file, self.file.is_deleted, true, has_content);
+        let mut out = Vec::new();
+        write_file_header(&mut out, &spec);
+
+        let mut cum_delta = 0i64;
+        if has_content {
+            for hunk in &self.file.hunks {
+                if !hunk_has_changes(hunk) {
+                    continue;
+                }
+                let emitted: Vec<(usize, Emitted)> = hunk
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, line)| (i, Emitted::from_line_kind(line.kind)))
+                    .collect();
+                cum_delta = serialize_hunk(&mut out, hunk, &emitted, cum_delta)?;
+            }
+        }
+        Ok(Some(BuiltPatch {
+            bytes: out,
+            needs_unidiff_zero: false,
+        }))
+    }
+
+    /// 整 hunk 选区 patch：只包含给定 hunk（整段原始行），按原顺序输出。
+    pub fn build_hunks(&self, hunk_indices: &[usize]) -> Result<Option<BuiltPatch>, StageError> {
+        self.ensure_text()?;
+        for &index in hunk_indices {
+            if index >= self.file.hunks.len() {
+                return Err(StageError::BadSelection(format!(
+                    "hunk {index} out of range (file patch has {} hunks)",
+                    self.file.hunks.len()
+                )));
+            }
+        }
+        let mut indices = hunk_indices.to_vec();
+        indices.sort_unstable();
+        indices.dedup();
+        let chosen: Vec<usize> = indices
+            .into_iter()
+            .filter(|&index| hunk_has_changes(&self.file.hunks[index]))
+            .collect();
+        if chosen.is_empty() {
+            return Ok(None);
+        }
+
+        let all_hunks_selected = self.file.is_deleted
+            && chosen.len() == self.file.hunks.len()
+            && chosen
+                .iter()
+                .enumerate()
+                .all(|(position, &index)| position == index);
+        let spec = HeaderSpec::new(self.file, all_hunks_selected, false, true);
+        let mut out = Vec::new();
+        write_file_header(&mut out, &spec);
+
+        let mut cum_delta = 0i64;
+        for index in chosen {
+            let hunk = &self.file.hunks[index];
+            let emitted: Vec<(usize, Emitted)> = hunk
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| (i, Emitted::from_line_kind(line.kind)))
+                .collect();
+            cum_delta = serialize_hunk(&mut out, hunk, &emitted, cum_delta)?;
+        }
+        Ok(Some(BuiltPatch {
+            bytes: out,
+            needs_unidiff_zero: false,
+        }))
+    }
+
+    /// 行级选区 patch（兼容原 [`build_staging_patch`] 语义）。
+    pub fn build_lines(&self, selection: &FileSelection) -> Result<Option<BuiltPatch>, StageError> {
+        self.ensure_text()?;
+        let mut normalized: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for hunk_selection in &selection.hunks {
+            let hunk = self.file.hunks.get(hunk_selection.hunk_index).ok_or_else(|| {
+                StageError::BadSelection(format!(
+                    "hunk {} out of range (file patch has {} hunks)",
+                    hunk_selection.hunk_index,
+                    self.file.hunks.len()
+                ))
+            })?;
+            for &line_index in &hunk_selection.line_indices {
+                if line_index >= hunk.lines.len() {
+                    return Err(StageError::BadSelection(format!(
+                        "line index {line_index} out of range (hunk {} has {} lines)",
+                        hunk_selection.hunk_index,
+                        hunk.lines.len()
+                    )));
+                }
+            }
+            normalized
+                .entry(hunk_selection.hunk_index)
+                .or_default()
+                .extend(hunk_selection.line_indices.iter().copied());
+        }
+
+        let selected_hunks: Vec<(usize, BTreeSet<usize>)> = normalized
+            .into_iter()
+            .filter(|(index, selected)| {
+                self.file.hunks[*index]
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .any(|(i, line)| line.kind != LineKind::Context && selected.contains(&i))
+            })
+            .collect();
+        if selected_hunks.is_empty() {
+            return Ok(None);
+        }
+
+        let full_delete = self.file.is_deleted
+            && !self.file.hunks.is_empty()
+            && selection_covers_all_changes(self.file, &selected_hunks);
+        let spec = HeaderSpec::new(self.file, full_delete, false, true);
+        let mut out = Vec::new();
+        write_file_header(&mut out, &spec);
+
+        let last_hunk_index = self.file.hunks.len().saturating_sub(1);
+        let file_last_old_lineno = self
+            .file
+            .hunks
+            .last()
+            .and_then(|hunk| hunk.lines.iter().filter_map(|line| line.old_lineno).max());
+        let mut cum_delta = 0i64;
+        let mut needs_unidiff_zero = false;
+        let mut emitted_any = false;
+
+        for (hunk_index, selected) in selected_hunks {
+            let hunk = &self.file.hunks[hunk_index];
+            let is_last_hunk = hunk_index == last_hunk_index;
+            let Some(reduced) =
+                reduce_hunk(hunk, &selected, is_last_hunk, file_last_old_lineno)?
+            else {
+                continue;
+            };
+            cum_delta = serialize_hunk(&mut out, hunk, &reduced.emitted, cum_delta)?;
+            emitted_any = true;
+            needs_unidiff_zero |= reduced.needs_unidiff_zero;
+        }
+        if !emitted_any {
+            return Ok(None);
+        }
+        Ok(Some(BuiltPatch {
+            bytes: out,
+            needs_unidiff_zero,
+        }))
+    }
+
+    fn ensure_text(&self) -> Result<(), StageError> {
+        if self.file.is_binary {
+            return Err(StageError::Binary {
+                path: self
+                    .file
+                    .target_path()
+                    .unwrap_or("<unknown>")
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn selection_covers_all_changes(
+    file: &FilePatch,
+    selected_hunks: &[(usize, BTreeSet<usize>)],
+) -> bool {
+    file.hunks.iter().enumerate().all(|(hunk_index, hunk)| {
+        let Some((_, selected)) = selected_hunks
+            .iter()
+            .find(|(index, _)| *index == hunk_index)
+        else {
+            return hunk.lines.iter().all(|line| line.kind == LineKind::Context);
+        };
+        hunk.lines
+            .iter()
+            .enumerate()
+            .all(|(line_index, line)| {
+                line.kind == LineKind::Context || selected.contains(&line_index)
+            })
+    })
+}
+
+fn hunk_has_changes(hunk: &Hunk) -> bool {
+    hunk.lines.iter().any(|line| line.kind != LineKind::Context)
+}
+
 /// 归约 hunk 的中间表示：保留哪一行、以什么类型保留。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Emitted {
@@ -79,64 +433,32 @@ enum Emitted {
     Deletion,
 }
 
-/// 把选区归约为「仅包含被选变更」的最小 unified patch。
-/// 选区不含任何变更行时返回 `None`（无事可做）。
-/// 布尔值表示是否需要 `git apply --unidiff-zero`（见 `reduce_hunk`）。
-pub fn build_staging_patch(
-    patch: &FilePatch,
-    sel: &FileSelection,
-) -> Result<Option<(Vec<u8>, bool)>, StageError> {
-    if patch.is_binary {
-        return Err(StageError::Build(
-            "binary file patches cannot be staged line-wise".into(),
-        ));
-    }
-    let mut out = Vec::new();
-    let mut staged_any = false;
-    let mut needs_unidiff_zero = false;
-    let last_hunk_index = patch.hunks.len().saturating_sub(1);
-    let file_last_old_lineno = patch
-        .hunks
-        .last()
-        .and_then(|h| h.lines.iter().filter_map(|l| l.old_lineno).max());
-
-    for hsel in &sel.hunks {
-        let hunk = patch.hunks.get(hsel.hunk_index).ok_or_else(|| {
-            StageError::BadSelection(format!("hunk {} out of range", hsel.hunk_index))
-        })?;
-        let is_last_hunk = hsel.hunk_index == last_hunk_index;
-        if let Some((bytes, zero)) = reduce_hunk(hunk, &hsel.line_indices, is_last_hunk, file_last_old_lineno)? {
-            if !staged_any {
-                write_file_header(&mut out, patch);
-                staged_any = true;
-            }
-            out.extend_from_slice(&bytes);
-            needs_unidiff_zero |= zero;
+impl Emitted {
+    fn from_line_kind(kind: LineKind) -> Self {
+        match kind {
+            LineKind::Context => Emitted::Context,
+            LineKind::Addition => Emitted::Addition,
+            LineKind::Deletion => Emitted::Deletion,
         }
-    }
-
-    if staged_any {
-        Ok(Some((out, needs_unidiff_zero)))
-    } else {
-        Ok(None)
     }
 }
 
-/// 对单个 hunk 执行归约并产出 patch 字节（`@@` 头 + 行）。
-/// 无有效变更时返回 `None`。布尔值表示是否需要 `--unidiff-zero`
-/// （片段没有尾随上下文且 pre-image 不在文件末尾时，git apply 的
-/// match_end 规则会拒绝应用，此时只能放宽锚定）。
+struct ReducedHunk {
+    emitted: Vec<(usize, Emitted)>,
+    needs_unidiff_zero: bool,
+}
+
+/// 对单个 hunk 执行行级归约；无选中变更时返回 `None`。
 fn reduce_hunk(
     hunk: &Hunk,
     selected: &BTreeSet<usize>,
     is_last_hunk: bool,
     file_last_old_lineno: Option<u32>,
-) -> Result<Option<(Vec<u8>, bool)>, StageError> {
-    // 1. 校验选区并找到被选变更行的范围。
-    for &i in selected.iter() {
-        if i >= hunk.lines.len() {
+) -> Result<Option<ReducedHunk>, StageError> {
+    for &index in selected {
+        if index >= hunk.lines.len() {
             return Err(StageError::BadSelection(format!(
-                "line index {i} out of range (hunk has {} lines)",
+                "line index {index} out of range (hunk has {} lines)",
                 hunk.lines.len()
             )));
         }
@@ -144,24 +466,16 @@ fn reduce_hunk(
     let mut changed_selected: Vec<usize> = selected
         .iter()
         .copied()
-        .filter(|&i| hunk.lines[i].kind != LineKind::Context)
+        .filter(|&index| hunk.lines[index].kind != LineKind::Context)
         .collect();
     if changed_selected.is_empty() {
-        return Ok(None); // 只选了上下文行：无变更可暂存。
+        return Ok(None);
     }
     changed_selected.sort_unstable();
     let first = changed_selected[0];
     let last = *changed_selected.last().expect("non-empty checked above");
 
-    // 2. 归约：决定每行的去留与保留类型。
-    //
-    // 关键不变量（pre-image 连续性）：从首个发出的旧侧行到最后一个发出的
-    // 旧侧行之间，每个 Context/Deletion 行都必须发出（Context 或转 Context），
-    // 否则 git apply 在 index 里找不到连续匹配块。因此：
-    // - 选区前后的锚定上下文只沿**连续的 Context 行**收缩（遇到删除行即停，
-    //   未选删除行转 Context 保留）；
-    // - 选区内部：未选删除行转 Context；未选新增行剔除（不在 pre-image 里，
-    //   不破坏连续性）。
+    // 选区首尾各保留最多 CONTEXT_LINES 行连续上下文。
     let mut lead_start = first;
     let mut kept = 0usize;
     while lead_start > 0
@@ -181,60 +495,60 @@ fn reduce_hunk(
         kept += 1;
     }
 
-    let mut emitted: Vec<(usize, Emitted)> = Vec::with_capacity(hunk.lines.len());
-    for (i, line) in hunk.lines.iter().enumerate() {
-        let action = if i < lead_start || i > trail_end {
-            None
-        } else {
-            match line.kind {
-                LineKind::Context => Some(Emitted::Context),
-                LineKind::Addition => {
-                    if selected.contains(&i) {
-                        Some(Emitted::Addition)
-                    } else {
-                        None // 未选新增：整行剔除（不影响 pre-image）。
-                    }
-                }
-                LineKind::Deletion => {
-                    if selected.contains(&i) {
-                        Some(Emitted::Deletion)
-                    } else {
-                        // 未选删除：转上下文（内容留在 index，保持连续性）。
-                        Some(Emitted::Context)
-                    }
+    let mut emitted: Vec<(usize, Emitted)> = Vec::with_capacity(trail_end - lead_start + 1);
+    for (index, line) in hunk.lines.iter().enumerate() {
+        if index < lead_start || index > trail_end {
+            continue;
+        }
+        match line.kind {
+            LineKind::Context => emitted.push((index, Emitted::Context)),
+            LineKind::Addition => {
+                if selected.contains(&index) {
+                    emitted.push((index, Emitted::Addition));
                 }
             }
-        };
-    if let Some(e) = action {
-            emitted.push((i, e));
+            LineKind::Deletion => {
+                if selected.contains(&index) {
+                    emitted.push((index, Emitted::Deletion));
+                } else {
+                    // 未选删除转上下文：内容仍在 index，保持 pre-image 连续。
+                    emitted.push((index, Emitted::Context));
+                }
+            }
         }
     }
 
-    // git apply（apply.c）的 match_end 规则：片段的尾随上下文行数为 0 时，
-    // 要求 pre-image 一路匹配到文件 EOF。若发出的片段以 Addition/Deletion
-    // 结尾（无尾随上下文）且 pre-image 末行不是文件末行，则补一行尾随
-    // 上下文（Context 或未选删除行转的 Context）；hunk 已无行可补时，
-    // 调用方需加 `--unidiff-zero` 放宽锚定。
+    // git apply 的 match_end 规则：片段的尾随上下文为 0 时要求 pre-image
+    // 匹配到文件 EOF。若选区结尾不是 EOF 且后面还有可发出的旧侧行，补一行
+    // 尾随上下文；否则标记需要 `--unidiff-zero` 放宽锚定。
     let mut needs_unidiff_zero = false;
-    let trailing_ctx = emitted
+    let trailing_context = emitted
         .iter()
         .rev()
-        .take_while(|(_, e)| *e == Emitted::Context)
+        .take_while(|(_, emitted)| *emitted == Emitted::Context)
         .count();
-    if trailing_ctx == 0 {
+    if trailing_context == 0 {
+        let old_before = hunk_old_before(hunk);
         let pre_end = emitted
             .iter()
             .rev()
-            .find(|(_, e)| matches!(e, Emitted::Context | Emitted::Deletion))
-            .map(|(i, _)| *i);
+            .find(|(_, emitted)| matches!(emitted, Emitted::Context | Emitted::Deletion))
+            .copied();
         let at_eof = match pre_end {
-            Some(i) => {
-                let line = &hunk.lines[i];
+            Some((index, _)) => {
+                let line = &hunk.lines[index];
                 line.no_newline
-                    || (is_last_hunk && line.old_lineno.is_some() && line.old_lineno == file_last_old_lineno)
+                    || (is_last_hunk
+                        && line.old_lineno.is_some()
+                        && line.old_lineno == file_last_old_lineno)
             }
-            // 纯插入片段：pre-image 为空，match_end 对空匹配恒真。
-            None => true,
+            None => match emitted.first() {
+                Some(&(index, _)) => match file_last_old_lineno {
+                    Some(last_old) => old_before[index] >= last_old,
+                    None => true,
+                },
+                None => true,
+            },
         };
         if !at_eof {
             let mut extended = false;
@@ -243,7 +557,6 @@ fn reduce_hunk(
                 probe += 1;
                 match hunk.lines[probe].kind {
                     LineKind::Context | LineKind::Deletion => {
-                        // Deletion 转为上下文：内容留在 index，pre-image 延续。
                         emitted.push((probe, Emitted::Context));
                         extended = true;
                     }
@@ -257,65 +570,143 @@ fn reduce_hunk(
         }
     }
 
-    // 3. 原始 hunk 的隐式行号（对齐重建的基准）。
-    let mut pos_old = hunk.old_start;
-    let mut pos_new = hunk.new_start;
-    let mut implied: Vec<(u32, u32)> = Vec::with_capacity(hunk.lines.len());
+    Ok(Some(ReducedHunk {
+        emitted,
+        needs_unidiff_zero,
+    }))
+}
+
+/// hunk 中每一行之前的旧侧行数（0-based，即插入点/旧行号 - 1）。
+fn hunk_old_before(hunk: &Hunk) -> Vec<u32> {
+    let mut before = Vec::with_capacity(hunk.lines.len());
+    let mut next = if hunk.old_count == 0 {
+        hunk.old_start
+    } else {
+        hunk.old_start.saturating_sub(1)
+    };
     for line in &hunk.lines {
-        implied.push((pos_old, pos_new));
-        match line.kind {
-            LineKind::Context => {
-                pos_old += 1;
-                pos_new += 1;
+        before.push(next);
+        if line.kind != LineKind::Addition {
+            next = next.saturating_add(1);
+        }
+    }
+    before
+}
+
+/// 序列化一个 hunk：按已发出的行重算 `@@` 头并输出正文。
+/// 返回计入本 hunk 后的累计净行数（新增 - 删除），供后续 hunk 计算新侧行号。
+fn serialize_hunk(
+    out: &mut Vec<u8>,
+    hunk: &Hunk,
+    emitted: &[(usize, Emitted)],
+    cumulative_delta: i64,
+) -> Result<i64, StageError> {
+    if emitted.is_empty() {
+        return Ok(cumulative_delta);
+    }
+
+    // 无尾换行行（上下文或新增）之后不能再跟任何发出行；否则 patch 非法。
+    for (position, &(line_index, kind)) in emitted.iter().enumerate() {
+        if kind != Emitted::Deletion
+            && hunk.lines[line_index].no_newline
+            && position + 1 < emitted.len()
+        {
+            return Err(StageError::Build(
+                "cannot stage a partial selection across a line without trailing newline; \
+                 select the deletion/replacement together"
+                    .into(),
+            ));
+        }
+    }
+    // 在无尾换行的旧末行之后插入新增行时，若该旧行既未作为删除发出，
+    // 也未被选中删除（仍是 index 里的无换行末行），行式 patch 无法安全
+    // 表达该换行边界（git apply 会把新增内容拼到末行）。
+    for &(line_index, kind) in emitted {
+        if kind != Emitted::Addition {
+            continue;
+        }
+        let previous_old = hunk.lines[..line_index]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, line)| line.kind != LineKind::Addition);
+        if let Some((previous_index, previous_line)) = previous_old {
+            let removed = emitted
+                .iter()
+                .any(|&(index, emitted_kind)| {
+                    index == previous_index && emitted_kind == Emitted::Deletion
+                });
+            if previous_line.no_newline && !removed {
+                return Err(StageError::Build(
+                    "cannot insert a line after a line without trailing newline; \
+                     select the deletion/replacement together"
+                        .into(),
+                ));
             }
-            LineKind::Addition => pos_new += 1,
-            LineKind::Deletion => pos_old += 1,
         }
     }
 
-    // 4. 头部行号：首个旧侧/新侧行在原始 hunk 中的行号。
-    // 边界情形（纯插入/纯删除发出，即一侧一行不剩）：若原 hunk 该侧
-    // count 为 0（-U0 型头，本就是边界语义）直接沿用首行行号；否则该侧
-    // 计数语义是「下一行号」，头部要退一位（插在 old_start 之后 / 删在
-    // new_start 之前），与 git 的 -U0 输出规则一致。
-    let old_start = emitted
-        .iter()
-        .find(|(_, e)| matches!(e, Emitted::Context | Emitted::Deletion))
-        .map(|(i, _)| implied[*i].0)
-        .unwrap_or_else(|| {
-            if hunk.old_count == 0 {
-                implied[first].0
-            } else {
-                implied[first].0 - 1
-            }
-        });
-    let new_start = emitted
-        .iter()
-        .find(|(_, e)| matches!(e, Emitted::Context | Emitted::Addition))
-        .map(|(i, _)| implied[*i].1)
-        .unwrap_or_else(|| {
-            if hunk.new_count == 0 {
-                implied[first].1
-            } else {
-                implied[first].1 - 1
-            }
-        });
-
+    let old_before = hunk_old_before(hunk);
     let mut old_count = 0u32;
     let mut new_count = 0u32;
-    for (_, e) in &emitted {
-        match e {
+    let mut old_start: Option<u32> = None;
+    let mut new_start: Option<u32> = None;
+    let mut local_additions_before = 0i64;
+    let mut local_deletions_before = 0i64;
+    let mut delta = 0i64;
+
+    for &(line_index, kind) in emitted {
+        let before = old_before[line_index];
+        match kind {
             Emitted::Context => {
                 old_count += 1;
                 new_count += 1;
+                if old_start.is_none() {
+                    old_start = Some(before.saturating_add(1));
+                }
+                if new_start.is_none() {
+                    let line_number = i64::from(before) + 1 + cumulative_delta
+                        + local_additions_before
+                        - local_deletions_before;
+                    new_start = Some(to_u32_line(line_number, "new-side start")?);
+                }
             }
-            Emitted::Addition => new_count += 1,
-            Emitted::Deletion => old_count += 1,
+            Emitted::Deletion => {
+                old_count += 1;
+                if old_start.is_none() {
+                    old_start = Some(before.saturating_add(1));
+                }
+                local_deletions_before += 1;
+                delta -= 1;
+            }
+            Emitted::Addition => {
+                new_count += 1;
+                if new_start.is_none() {
+                    let line_number = i64::from(before) + 1 + cumulative_delta
+                        + local_additions_before
+                        - local_deletions_before;
+                    new_start = Some(to_u32_line(line_number, "new-side start")?);
+                }
+                local_additions_before += 1;
+                delta += 1;
+            }
         }
     }
 
-    // 5. 序列化。
-    let mut out = Vec::new();
+    // 无旧侧行（纯插入）：旧范围空，old_start 为插入点之前的旧行数。
+    let old_start = match old_start {
+        Some(value) => value,
+        None => old_before[emitted[0].0],
+    };
+    // 无新侧行（纯删除）：新范围空，new_start 为删除点之前保留下来的新行数。
+    let new_start = match new_start {
+        Some(value) => value,
+        None => {
+            let line_number = i64::from(old_before[emitted[0].0]) + cumulative_delta;
+            to_u32_line(line_number, "new-side start")?
+        }
+    };
+
     out.extend_from_slice(
         format!(
             "@@ -{} +{} @@\n",
@@ -324,25 +715,13 @@ fn reduce_hunk(
         )
         .as_bytes(),
     );
-    let mut old_no = old_start;
-    let mut new_no = new_start;
-    for (orig_idx, e) in &emitted {
-        let line = &hunk.lines[*orig_idx];
-        let prefix = match e {
-            // 上下文行（含转换来的删除行）同时推进两侧计数。
-            Emitted::Context => {
-                old_no += 1;
-                new_no += 1;
-                b' '
-            }
-            Emitted::Addition => {
-                new_no += 1;
-                b'+'
-            }
-            Emitted::Deletion => {
-                old_no += 1;
-                b'-'
-            }
+
+    for &(line_index, kind) in emitted {
+        let line = &hunk.lines[line_index];
+        let prefix = match kind {
+            Emitted::Context => b' ',
+            Emitted::Addition => b'+',
+            Emitted::Deletion => b'-',
         };
         out.push(prefix);
         out.extend_from_slice(line.content.as_bytes());
@@ -352,9 +731,12 @@ fn reduce_hunk(
             out.push(b'\n');
         }
     }
-    debug_assert_eq!(old_no - old_start, old_count);
-    debug_assert_eq!(new_no - new_start, new_count);
-    Ok(Some((out, needs_unidiff_zero)))
+    Ok(cumulative_delta + delta)
+}
+
+fn to_u32_line(value: i64, what: &str) -> Result<u32, StageError> {
+    u32::try_from(value)
+        .map_err(|_| StageError::Build(format!("invalid {what}: {value} is not a valid line number")))
 }
 
 const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
@@ -368,104 +750,274 @@ fn range(start: u32, count: u32) -> String {
     }
 }
 
-/// 写 `diff --git` / `---` / `+++` 头（必要时 C 风格引号；/dev/null 特判）。
-fn write_file_header(out: &mut Vec<u8>, patch: &FilePatch) {
-    // diff --git 行：两侧路径都带 a//b/ 前缀（新文件/删除时沿用存在的路径）。
-    let old_for_header = patch
-        .old_path
-        .clone()
-        .or_else(|| patch.new_path.clone())
-        .unwrap_or_default();
-    let new_for_header = patch
-        .new_path
-        .clone()
-        .or_else(|| patch.old_path.clone())
-        .unwrap_or_default();
-    out.extend_from_slice(
-        format!(
-            "diff --git {} {}\n",
-            quote_path(&old_for_header, b'a'),
-            quote_path(&new_for_header, b'b')
-        )
-        .as_bytes(),
-    );
-    // 新文件必须带 `new file mode`：否则 git apply 会把 `--- /dev/null`
-    // 当作来自 dev/null 的重命名而报错（实测 git 2.56）。
-    if let Some(mode) = patch.new_file_mode {
-        out.extend_from_slice(format!("new file mode {mode:o}\n").as_bytes());
-    }
-    match &patch.old_path {
-        Some(p) => out.extend_from_slice(format!("--- {}\n", quote_path(p, b'a')).as_bytes()),
-        None => out.extend_from_slice(b"--- /dev/null\n"),
-    }
-    match &patch.new_path {
-        Some(p) => out.extend_from_slice(format!("+++ {}\n", quote_path(p, b'b')).as_bytes()),
-        None => out.extend_from_slice(b"+++ /dev/null\n"),
+/// 重建文件头的元数据描述。
+struct HeaderSpec {
+    git_old_path: String,
+    git_new_path: String,
+    old_side_path: Option<String>,
+    new_side_path: Option<String>,
+    is_new_file: bool,
+    full_delete: bool,
+    is_rename: bool,
+    include_mode_change: bool,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    new_file_mode: Option<u32>,
+    similarity: Option<u32>,
+    has_hunks: bool,
+}
+
+impl HeaderSpec {
+    fn new(
+        file: &FilePatch,
+        full_delete: bool,
+        include_mode_change: bool,
+        has_hunks: bool,
+    ) -> Self {
+        let source = file
+            .old_path
+            .clone()
+            .or_else(|| file.new_path.clone())
+            .unwrap_or_default();
+        let target = file
+            .new_path
+            .clone()
+            .or_else(|| file.old_path.clone())
+            .unwrap_or_default();
+        let git_old_path = if file.is_new_file {
+            target.clone()
+        } else {
+            source.clone()
+        };
+        let git_new_path = if full_delete {
+            source.clone()
+        } else {
+            target.clone()
+        };
+        let old_side_path = if file.is_new_file {
+            None
+        } else {
+            Some(source.clone())
+        };
+        let new_side_path = if full_delete {
+            None
+        } else {
+            Some(target.clone())
+        };
+        let is_rename = file.is_rename
+            && !file.is_new_file
+            && !full_delete
+            && source != target;
+        Self {
+            git_old_path,
+            git_new_path,
+            old_side_path,
+            new_side_path,
+            is_new_file: file.is_new_file,
+            full_delete,
+            is_rename,
+            include_mode_change,
+            old_mode: file.old_mode,
+            new_mode: file.new_mode,
+            new_file_mode: file.new_file_mode,
+            similarity: file.similarity,
+            has_hunks,
+        }
     }
 }
 
-/// git 风格路径引号：含非 ASCII / 空格 / 特殊字符时用 C 风格引号（八进制转义），
-/// 否则裸输出并加 `a/` 或 `b/` 前缀。
-fn quote_path(path: &str, prefix: u8) -> String {
-    let lead = format!("{}/", char::from(prefix));
-    let needs_quote = path.bytes().any(|b| {
-        !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\' || b == b' ' || b == b'\t'
+/// 写 `diff --git` / 元数据 / `---` / `+++` 头。
+fn write_file_header(out: &mut Vec<u8>, spec: &HeaderSpec) {
+    out.extend_from_slice(
+        format!(
+            "diff --git {} {}\n",
+            quote_path(&spec.git_old_path, Some(b'a')),
+            quote_path(&spec.git_new_path, Some(b'b'))
+        )
+        .as_bytes(),
+    );
+
+    if spec.is_new_file {
+        let mode = spec
+            .new_file_mode
+            .or(spec.new_mode)
+            .unwrap_or(0o100644);
+        out.extend_from_slice(format!("new file mode {mode:o}\n").as_bytes());
+    } else if spec.full_delete {
+        let mode = spec.old_mode.unwrap_or(0o100644);
+        out.extend_from_slice(format!("deleted file mode {mode:o}\n").as_bytes());
+    } else if spec.include_mode_change
+        && let (Some(old), Some(new)) = (spec.old_mode, spec.new_mode)
+        && old != new
+    {
+        out.extend_from_slice(format!("old mode {old:o}\n").as_bytes());
+        out.extend_from_slice(format!("new mode {new:o}\n").as_bytes());
+    }
+
+    if spec.is_rename {
+        if let Some(similarity) = spec.similarity {
+            out.extend_from_slice(format!("similarity index {similarity}%\n").as_bytes());
+        }
+        let old = spec.old_side_path.as_deref().unwrap_or_default();
+        let new = spec.new_side_path.as_deref().unwrap_or_default();
+        out.extend_from_slice(
+            format!("rename from {}\n", quote_path(old, None)).as_bytes(),
+        );
+        out.extend_from_slice(
+            format!("rename to {}\n", quote_path(new, None)).as_bytes(),
+        );
+    }
+
+    if spec.has_hunks {
+        match &spec.old_side_path {
+            Some(path) => out.extend_from_slice(
+                format!("--- {}\n", quote_path(path, Some(b'a'))).as_bytes(),
+            ),
+            None => out.extend_from_slice(b"--- /dev/null\n"),
+        }
+        match &spec.new_side_path {
+            Some(path) => out.extend_from_slice(
+                format!("+++ {}\n", quote_path(path, Some(b'b'))).as_bytes(),
+            ),
+            None => out.extend_from_slice(b"+++ /dev/null\n"),
+        }
+    }
+}
+
+/// git 风格路径引号：含非 ASCII / 空白 / 特殊字符时用 C 风格引号（八进制转义）；
+/// `prefix` 为 `Some(b'a')` / `Some(b'b')` 时在引号内/外都带 `a/` / `b/` 前缀。
+fn quote_path(path: &str, prefix: Option<u8>) -> String {
+    let lead = prefix
+        .map(|byte| format!("{}/", char::from(byte)))
+        .unwrap_or_default();
+    let needs_quote = path.bytes().any(|byte| {
+        !(0x20..0x80).contains(&byte)
+            || byte == b'"'
+            || byte == b'\\'
+            || byte == b' '
+            || byte == b'\t'
     });
     if !needs_quote {
         return format!("{lead}{path}");
     }
-    let mut s = String::from("\"");
-    s.push_str(&lead);
-    for b in path.bytes() {
-        match b {
-            b'"' => s.push_str("\\\""),
-            b'\\' => s.push_str("\\\\"),
-            b'\t' => s.push_str("\\t"),
-            0x20..=0x7E => s.push(b as char),
+    let mut quoted = String::from("\"");
+    quoted.push_str(&lead);
+    for byte in path.bytes() {
+        match byte {
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            b'\t' => quoted.push_str("\\t"),
+            0x20..=0x7E => quoted.push(byte as char),
             _ => {
-                let _ = write_octal(&mut s, b);
+                let _ = write_octal(&mut quoted, byte);
             }
         }
     }
-    s.push('"');
-    s
+    quoted.push('"');
+    quoted
 }
 
-fn write_octal(s: &mut String, b: u8) -> std::fmt::Result {
+fn write_octal(s: &mut String, byte: u8) -> std::fmt::Result {
     use std::fmt::Write as _;
-    write!(s, "\\{b:03o}")
+    write!(s, "\\{byte:03o}")
 }
 
-/// 选若干行 → 构造 patch → `git apply --cached`。
+/// 构造行级选区 patch（兼容入口）。
+///
+/// 返回 `Ok(None)` 表示选区不含任何可暂存变更（空选区/只选上下文行）。
+/// 元组第二项表示是否需要给 `git apply` 传 `--unidiff-zero`。
+/// 需要 hunk 级、整文件级、rename/mode/二进制分类时请使用 [`PatchBuilder`]。
+pub fn build_staging_patch(
+    patch: &FilePatch,
+    sel: &FileSelection,
+) -> Result<Option<(Vec<u8>, bool)>, StageError> {
+    Ok(PatchBuilder::new(patch)
+        .build_lines(sel)?
+        .map(|built| (built.bytes, built.needs_unidiff_zero)))
+}
+
+/// 暂存请求（统一入口，自动处理 hunk/行/整文件与元数据）。
+pub fn stage(repo: &Path, request: &StageRequest<'_>) -> Result<StageOutcome, StageError> {
+    apply_request(repo, request, StageDirection::Stage)
+}
+
+/// 取消暂存请求（`git apply --reverse --cached`）；选区语义与 [`stage`] 相同。
+pub fn unstage(repo: &Path, request: &StageRequest<'_>) -> Result<StageOutcome, StageError> {
+    apply_request(repo, request, StageDirection::Unstage)
+}
+
+/// 按方向执行请求；空选区为 [`StageOutcome::NoOp`]。
+pub fn apply_request(
+    repo: &Path,
+    request: &StageRequest<'_>,
+    direction: StageDirection,
+) -> Result<StageOutcome, StageError> {
+    let built = PatchBuilder::new(request.file).build(&request.selection)?;
+    let Some(built) = built else {
+        return Ok(StageOutcome::NoOp);
+    };
+    apply_patch(
+        repo,
+        &built.bytes,
+        direction == StageDirection::Unstage,
+        built.needs_unidiff_zero,
+    )?;
+    Ok(StageOutcome::Applied {
+        direction,
+        patch_bytes: built.bytes.len(),
+    })
+}
+
+/// 兼容入口：选若干行 → 构造 patch → `git apply --cached`。
 /// 选区不含变更行时是 no-op。
-pub fn stage_selection(repo: &Path, patch: &FilePatch, sel: &FileSelection) -> Result<(), StageError> {
-    match build_staging_patch(patch, sel)? {
-        Some((bytes, needs_unidiff_zero)) => apply_patch(repo, &bytes, false, needs_unidiff_zero),
-        None => Ok(()),
-    }
+pub fn stage_selection(
+    repo: &Path,
+    patch: &FilePatch,
+    sel: &FileSelection,
+) -> Result<(), StageError> {
+    apply_lines(repo, patch, sel, false)
 }
 
-/// 选若干行 → 构造 patch → `git apply --cached --reverse`（取消暂存）。
+/// 兼容入口：选若干行 → 构造 patch → `git apply --cached --reverse`。
+/// 选区不含变更行时是 no-op。
 pub fn unstage_selection(
     repo: &Path,
     patch: &FilePatch,
     sel: &FileSelection,
 ) -> Result<(), StageError> {
-    match build_staging_patch(patch, sel)? {
-        Some((bytes, needs_unidiff_zero)) => apply_patch(repo, &bytes, true, needs_unidiff_zero),
-        None => Ok(()),
-    }
+    apply_lines(repo, patch, sel, true)
 }
 
-/// `git apply --cached`（reverse 时加 `--reverse`）。
-/// patch 从 stdin 读入；参数数组传递，绝不拼 shell 字符串。
+fn apply_lines(
+    repo: &Path,
+    patch: &FilePatch,
+    sel: &FileSelection,
+    reverse: bool,
+) -> Result<(), StageError> {
+    if let Some(built) = PatchBuilder::new(patch).build_lines(sel)? {
+        apply_patch(repo, &built.bytes, reverse, built.needs_unidiff_zero)?;
+    }
+    Ok(())
+}
+
+/// `git apply --check --cached` 预检 + `git apply --cached`（reverse 时加
+/// `--reverse`）。patch 从 stdin 读入；参数数组传递，绝不拼 shell 字符串。
+/// 预检失败返回 [`StageError::ApplyRejected`] 且 index 不被修改。
 fn apply_patch(
     repo: &Path,
     patch_bytes: &[u8],
     reverse: bool,
     needs_unidiff_zero: bool,
 ) -> Result<(), StageError> {
-    let mut args: Vec<&str> = vec![
+    let mut check_args = vec![
+        "-c",
+        "core.autocrlf=false",
+        "apply",
+        "--check",
+        "--cached",
+        "--whitespace=nowarn",
+    ];
+    let mut apply_args = vec![
         "-c",
         "core.autocrlf=false",
         "apply",
@@ -473,14 +1025,34 @@ fn apply_patch(
         "--whitespace=nowarn",
     ];
     if reverse {
-        args.push("--reverse");
+        check_args.push("--reverse");
+        apply_args.push("--reverse");
     }
     if needs_unidiff_zero {
-        args.push("--unidiff-zero");
+        check_args.push("--unidiff-zero");
+        apply_args.push("--unidiff-zero");
     }
-    args.push("-");
-    git_text_with_stdin(repo, &args, patch_bytes)?;
-    Ok(())
+    check_args.push("-");
+    apply_args.push("-");
+
+    match git_text_with_stdin(repo, &check_args, patch_bytes) {
+        Ok(_) => {}
+        Err(GitError::Failed { args, stderr }) => {
+            return Err(StageError::ApplyRejected {
+                command: args,
+                stderr,
+            });
+        }
+        Err(err) => return Err(StageError::Git(err)),
+    }
+    match git_text_with_stdin(repo, &apply_args, patch_bytes) {
+        Ok(_) => Ok(()),
+        Err(GitError::Failed { args, stderr }) => Err(StageError::ApplyRejected {
+            command: args,
+            stderr,
+        }),
+        Err(err) => Err(StageError::Git(err)),
+    }
 }
 
 /// 从「新侧行号」构造选区的便捷函数：选中 patch 中所有 `new_lineno`
@@ -544,13 +1116,40 @@ pub fn selection_for_line_marks(
 /// 便捷函数（供测试与 UI 校验用）：收集 patch 的全部变更行
 /// （新增+删除）的 `(类型, 旧行号, 新行号, 内容)`。
 pub fn changed_lines(patch: &FilePatch) -> Vec<(LineKind, Option<u32>, Option<u32>, &str)> {
-    let mut v = Vec::new();
+    let mut lines = Vec::new();
     for hunk in &patch.hunks {
-        for l in &hunk.lines {
-            if l.kind != LineKind::Context {
-                v.push((l.kind, l.old_lineno, l.new_lineno, l.content.as_str()));
+        for line in &hunk.lines {
+            if line.kind != LineKind::Context {
+                lines.push((line.kind, line.old_lineno, line.new_lineno, line.content.as_str()));
             }
         }
     }
-    v
+    lines
+}
+
+/// 供 UI 预检查：该行是否可被行级暂存（非上下文）。
+pub fn line_is_changed(line: &PatchLine) -> bool {
+    line.kind != LineKind::Context
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_path_handles_spaces_and_unicode() {
+        assert_eq!(quote_path("src/lib.rs", Some(b'a')), "a/src/lib.rs");
+        assert_eq!(quote_path("a b.txt", Some(b'a')), "\"a/a b.txt\"");
+        assert_eq!(
+            quote_path("文.txt", Some(b'b')),
+            "\"b/\\346\\226\\207.txt\""
+        );
+        assert_eq!(quote_path("plain.txt", None), "plain.txt");
+    }
+
+    #[test]
+    fn stage_selection_hunks_helper_collects_indices() {
+        let selection = StageSelection::hunks(vec![2, 0, 2]);
+        assert_eq!(selection, StageSelection::Hunks(vec![2, 0, 2]));
+    }
 }

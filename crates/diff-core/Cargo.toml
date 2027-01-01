@@ -1,6 +1,6 @@
 [package]
 name = "diff-core"
-description = "Bosk Phase 0: unified patch parsing, imara-diff line/word diff, and line-selection staging engine (git apply --cached)"
+description = "Bosk: unified patch parsing, imara-diff line/word diff, and hunk/line/file staging engine (git apply --cached)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

@@ -59,8 +59,16 @@ pub struct FilePatch {
     pub new_path: Option<String>,
     pub is_new_file: bool,
     pub is_deleted: bool,
+    /// 文件是否被重命名（`rename from` / `rename to`）。
+    pub is_rename: bool,
     /// `new file mode` 的八进制值（如 0o100644）；新文件时存在。
     pub new_file_mode: Option<u32>,
+    /// 旧文件模式（`old mode` / `deleted file mode` / `index` 行）。
+    pub old_mode: Option<u32>,
+    /// 新文件模式（`new mode` / `new file mode` / `index` 行）。
+    pub new_mode: Option<u32>,
+    /// 重命名相似度百分比（`similarity index N%`）。
+    pub similarity: Option<u32>,
     /// 二进制文件（无文本 hunk，暂存引擎不支持，UI 应提示）。
     pub is_binary: bool,
     pub hunks: Vec<Hunk>,
@@ -70,6 +78,25 @@ impl FilePatch {
     /// `git apply` 语义里的目标路径（新路径优先，删除时退回旧路径）。
     pub fn target_path(&self) -> Option<&str> {
         self.new_path.as_deref().or(self.old_path.as_deref())
+    }
+
+    /// 源路径（旧路径优先，新文件时退回新路径）。
+    pub fn source_path(&self) -> Option<&str> {
+        self.old_path.as_deref().or(self.new_path.as_deref())
+    }
+
+    /// 文件模式是否发生变化（两侧模式都已知且不同）。
+    pub fn has_mode_change(&self) -> bool {
+        matches!((self.old_mode, self.new_mode), (Some(old), Some(new)) if old != new)
+    }
+
+    /// 是否只有文件级元数据变化（无文本 hunk）：新建/删除/重命名/改模式。
+    pub fn is_metadata_only(&self) -> bool {
+        self.hunks.is_empty()
+            && (self.is_new_file
+                || self.is_deleted
+                || self.is_rename
+                || self.has_mode_change())
     }
 }
 
@@ -137,7 +164,11 @@ fn parse_file_section(lines: &[&str], start: usize) -> Result<(FilePatch, usize)
     let mut new_path: Option<String> = None;
     let mut is_new_file = false;
     let mut is_deleted = false;
+    let mut is_rename = false;
     let mut new_file_mode: Option<u32> = None;
+    let mut old_mode: Option<u32> = None;
+    let mut new_mode: Option<u32> = None;
+    let mut similarity: Option<u32> = None;
     let mut is_binary = false;
     let mut hunks = Vec::new();
 
@@ -165,23 +196,63 @@ fn parse_file_section(lines: &[&str], start: usize) -> Result<(FilePatch, usize)
         if line.starts_with("new file mode") {
             is_new_file = true;
             // "new file mode 100644"（八进制文本）。
-            new_file_mode =
-                line.split_whitespace().nth(3).and_then(|m| u32::from_str_radix(m, 8).ok());
+            new_file_mode = line.split_whitespace().nth(3).and_then(parse_mode);
+            new_mode = new_file_mode;
             i += 1;
             continue;
         }
         if line.starts_with("deleted file mode") {
             is_deleted = true;
+            old_mode = line.split_whitespace().nth(3).and_then(parse_mode);
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("old mode ") {
+            old_mode = parse_mode(rest.trim());
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("new mode ") {
+            new_mode = parse_mode(rest.trim());
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("similarity index ") {
+            similarity = rest
+                .trim()
+                .trim_end_matches('%')
+                .parse::<u32>()
+                .ok();
             i += 1;
             continue;
         }
         if line.starts_with("rename from ") {
-            old_path = Some(unescape_path(line.trim_start_matches("rename from ")));
+            is_rename = true;
+            old_path = Some(unescape_path(
+                line.trim_start_matches("rename from ").trim_end_matches('\r'),
+            ));
             i += 1;
             continue;
         }
         if line.starts_with("rename to ") {
-            new_path = Some(unescape_path(line.trim_start_matches("rename to ")));
+            is_rename = true;
+            new_path = Some(unescape_path(
+                line.trim_start_matches("rename to ").trim_end_matches('\r'),
+            ));
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("index ") {
+            // `index <old>..<new>[ <mode>]`：模式变化时 git 不写 mode，
+            // 普通修改则把同一 mode 写在这里。仅作为 missing 时的兜底。
+            if let Some(mode) = rest.split_whitespace().nth(1).and_then(parse_mode) {
+                if old_mode.is_none() && !is_new_file {
+                    old_mode = Some(mode);
+                }
+                if new_mode.is_none() && !is_deleted {
+                    new_mode = Some(mode);
+                }
+            }
             i += 1;
             continue;
         }
@@ -205,30 +276,53 @@ fn parse_file_section(lines: &[&str], start: usize) -> Result<(FilePatch, usize)
         }
     }
 
+    // 与 `--- /dev/null` / `+++ /dev/null` 的规范表示保持一致：
+    // 空的新文件/删除文件没有 `---`/`+++` 行，路径从 diff 头兜底得到，
+    // 这里把不可能存在的旧/新侧路径归一为 None。
+    if is_new_file {
+        old_path = None;
+    }
+    if is_deleted {
+        new_path = None;
+    }
+
     let file = FilePatch {
         old_path,
         new_path,
         is_new_file,
         is_deleted,
+        is_rename,
         new_file_mode,
+        old_mode,
+        new_mode,
+        similarity,
         is_binary,
         hunks,
     };
     Ok((file, i))
 }
 
+/// 解析八进制文件模式（如 `100644`）。
+fn parse_mode(s: &str) -> Option<u32> {
+    u32::from_str_radix(s.trim(), 8).ok()
+}
+
 /// 解析 `--- a/<path>` / `+++ b/<path>`（`/dev/null` → None）。
 fn parse_path_side(rest: &str, prefix: u8) -> Option<String> {
-    let rest = rest.trim_end_matches('\r');
+    let rest = rest.trim_end_matches(['\r', '\n']);
     if rest == "/dev/null" {
         return None;
     }
-    let expected = [prefix, b'/'];
     let decoded = if rest.starts_with('"') {
-        c_unquote(rest)?
+        // 引号路径后可能跟 TAB / 时间戳（git 对含空格路径会追加 TAB）。
+        let end = find_quoted_end(rest)?;
+        c_unquote(&rest[..=end])?
     } else {
-        rest.to_string()
+        // 未引号路径：路径本身含 TAB 时 git 会改用引号，这里按首个 TAB
+        // 截断 git 追加的分隔符/时间戳。
+        rest.split('\t').next().unwrap_or(rest).to_string()
     };
+    let expected = [prefix, b'/'];
     decoded
         .strip_prefix(std::str::from_utf8(&expected).ok()?)
         .map(str::to_string)
@@ -619,6 +713,35 @@ index 111..222 100644\n\
     }
 
     #[test]
+    fn parses_paths_with_git_tab_separator() {
+        let quoted = "diff --git \"a/\\347\\233\\256\\345\\275\\225 with space.txt\" \"b/\\347\\233\\256\\345\\275\\225 with space.txt\"\n\
+--- \"a/\\347\\233\\256\\345\\275\\225 with space.txt\"\t\n\
++++ \"b/\\347\\233\\256\\345\\275\\225 with space.txt\"\t\n\
+@@ -1 +1 @@\n\
+-a\n\
++b\n";
+        let files = parse_patch(quoted).unwrap();
+        assert_eq!(
+            files[0].old_path.as_deref(),
+            Some("目录 with space.txt")
+        );
+        assert_eq!(
+            files[0].new_path.as_deref(),
+            Some("目录 with space.txt")
+        );
+
+        let unquoted = "diff --git a/foo bar.txt b/foo bar.txt\n\
+--- a/foo bar.txt\t\n\
++++ b/foo bar.txt\t\n\
+@@ -1 +1 @@\n\
+-a\n\
++b\n";
+        let files = parse_patch(unquoted).unwrap();
+        assert_eq!(files[0].old_path.as_deref(), Some("foo bar.txt"));
+        assert_eq!(files[0].new_path.as_deref(), Some("foo bar.txt"));
+    }
+
+    #[test]
     fn parses_new_and_deleted_files() {
         let patch = "diff --git a/new.txt b/new.txt\n\
 new file mode 100644\n\
@@ -652,5 +775,69 @@ index 3333333..0000000\n\
             parse_patch(bad),
             Result::Err(ParseError::HunkCountMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn parses_rename_and_mode_metadata() {
+        let patch = concat!(
+            "diff --git a/old.txt b/new.txt\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "similarity index 92%\n",
+            "rename from old.txt\n",
+            "rename to new.txt\n",
+            "--- a/old.txt\n",
+            "+++ b/new.txt\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+        );
+        let files = parse_patch(patch).unwrap();
+        let file = &files[0];
+        assert!(file.is_rename);
+        assert!(!file.is_new_file && !file.is_deleted && !file.is_binary);
+        assert_eq!(file.old_path.as_deref(), Some("old.txt"));
+        assert_eq!(file.new_path.as_deref(), Some("new.txt"));
+        assert_eq!(file.old_mode, Some(0o100644));
+        assert_eq!(file.new_mode, Some(0o100755));
+        assert_eq!(file.similarity, Some(92));
+        assert!(file.has_mode_change());
+        assert!(!file.is_metadata_only());
+    }
+
+    #[test]
+    fn parses_binary_and_metadata_only_files() {
+        let binary = concat!(
+            "diff --git a/bin.dat b/bin.dat\n",
+            "index 1111111..2222222 100644\n",
+            "Binary files a/bin.dat and b/bin.dat differ\n",
+        );
+        let files = parse_patch(binary).unwrap();
+        assert!(files[0].is_binary);
+        assert_eq!(files[0].target_path(), Some("bin.dat"));
+
+        let empty_new =
+            "diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n";
+        let files = parse_patch(empty_new).unwrap();
+        let file = &files[0];
+        assert!(file.is_new_file);
+        assert_eq!(file.old_path, None);
+        assert_eq!(file.new_path.as_deref(), Some("empty"));
+        assert_eq!(file.new_file_mode, Some(0o100644));
+        assert_eq!(file.old_mode, None);
+        assert_eq!(file.new_mode, Some(0o100644));
+        assert!(file.hunks.is_empty());
+        assert!(file.is_metadata_only());
+
+        let empty_deleted =
+            "diff --git a/gone b/gone\ndeleted file mode 100755\nindex e69de29..0000000\n";
+        let files = parse_patch(empty_deleted).unwrap();
+        let file = &files[0];
+        assert!(file.is_deleted);
+        assert_eq!(file.old_path.as_deref(), Some("gone"));
+        assert_eq!(file.new_path, None);
+        assert_eq!(file.old_mode, Some(0o100755));
+        assert_eq!(file.new_mode, None);
+        assert!(file.is_metadata_only());
     }
 }
