@@ -2306,6 +2306,16 @@ name = "git-graph"
 version = "0.1.0"
 
 [[package]]
+name = "github"
+version = "0.1.0"
+dependencies = [
+ "keyring",
+ "reqwest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gix"
 version = "0.91.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7136,6 +7146,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -8589,6 +8600,7 @@ dependencies = [
  "diff-core",
  "git-engine",
  "git-graph",
+ "github",
  "gpui-kit",
  "serde",
  "serde_json",
