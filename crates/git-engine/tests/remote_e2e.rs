@@ -153,6 +153,8 @@ impl Fixture {
         git(&seed, &["init", "-q"]);
         git(&seed, &["config", "user.email", "seed@test"]);
         git(&seed, &["config", "user.name", "Seed"]);
+        // 固定行尾转换，避免宿主全局 core.autocrlf=true 干扰内容断言。
+        git(&seed, &["config", "core.autocrlf", "false"]);
         write_file(&seed, "shared.txt", "base\n");
         commit_all(&seed, "base");
         git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
@@ -170,6 +172,7 @@ impl Fixture {
         );
         git(&local, &["config", "user.email", "local@test"]);
         git(&local, &["config", "user.name", "Local"]);
+        git(&local, &["config", "core.autocrlf", "false"]);
         // origin 走 file:// URL：经 git transport 子进程（带 --progress 进度流）。
         git(&local, &["remote", "set-url", "origin", &file_url(&bare)]);
         Self {
