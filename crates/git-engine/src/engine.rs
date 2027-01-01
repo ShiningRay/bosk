@@ -13,6 +13,7 @@ use crate::model::{
     BlobData, BlobOptions, CommitDetails, CommitQuery, CommitRow, HeadInfo, RepoInfo, RefInfo,
     TreeEntry,
 };
+use crate::status::{StatusEntry, StatusImpl};
 use crate::stream::CommitStream;
 use crate::verify::VerifyReport;
 
@@ -57,6 +58,16 @@ pub trait GitEngine: Send + Sync {
 
     /// commit-graph 内的最大 generation；无图/不可用时 `None`。
     fn max_generation(&self) -> EngineResult<Option<u32>>;
+
+    /// 扫描工作区 status（issue #12，docs/plan.md §6.2「status 扫描」），
+    /// 统一 [`StatusEntry`] 模型，默认走基准胜者 [`StatusImpl::default`]。
+    fn status(&self) -> EngineResult<Vec<StatusEntry>> {
+        self.status_with(StatusImpl::default())
+    }
+
+    /// 以指定后端扫描 status（issue #12 的配置切换入口）。两套实现
+    /// （git CLI porcelain v2 / gix status 平台）输出同一模型。
+    fn status_with(&self, backend: StatusImpl) -> EngineResult<Vec<StatusEntry>>;
 
     /// 与系统 git CLI 对照校验（count / 首条 / 集合 / date-order / 子先父后）。
     /// 需要系统 PATH 中的 `git`；仅测试与 `--verify` 路径使用。

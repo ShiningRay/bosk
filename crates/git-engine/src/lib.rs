@@ -21,6 +21,10 @@
 //!   （每仓默认保活 2–4 个），供 blob 批量读走原生 git 的 pack 解压与
 //!   100% 格式兼容；`GixEngine` 的 `read_blob` / `read_blob_by_path` 默认
 //!   走池、基础设施故障回退 gix，其余读路径仍走 gix（见 [`cat_file`]）。
+//! - **status 扫描**（issue #12，§6.2「status 扫描」）：两套实现（gix
+//!   status 平台 / 系统 git CLI porcelain v2 -z）映射到统一
+//!   [`StatusEntry`] 模型；默认走基准胜者 [`StatusImpl::Gix`]，
+//!   [`GitEngine::status_with`] 配置切换（见 [`status`]）。
 //! - **公开 API 不暴露 gix 类型**：gix 只存在于 crate 内部（`gix_impl`）。
 //!
 //! # 用法
@@ -49,6 +53,7 @@
 pub mod cat_file;
 pub mod error;
 pub mod model;
+pub mod status;
 pub mod stream;
 pub mod verify;
 pub mod write;
@@ -64,6 +69,10 @@ pub use model::{
     BlobData, BlobOptions, CommitDetails, CommitGraphInfo, CommitQuery, CommitRow, EntryKind,
     HeadInfo, RefDecoration, RefInfo, RefKind, RepoInfo, Signature, TreeEntry, Oid,
     CHUNK_SIZE, DEFAULT_BLOB_MAX_BYTES, DEFAULT_MAX_COUNT,
+};
+pub use status::{
+    StatusDiff, StatusEntry, StatusImpl, StatusKind, StatusState, SubmoduleState,
+    compare_status_sets, parse_porcelain_v2,
 };
 pub use stream::{CommitStream, DrainEvent, DrainOutcome, StreamEvent, drain_available};
 pub use write::{GitWriteEngine, WriteError, WriteErrorKind, WriteEvent, WriteOp, WriteOutcome};

@@ -15,5 +15,7 @@ publish.workspace = true
 # parallel：使 ThreadSafeRepository 成为 Send+Sync（GixEngine 可放进
 # Arc<dyn GitEngine> 跨线程共享）；同时启用 pack 并行解压。
 # default-features 关掉 max-performance/extras 等未用重依赖。
-gix = { version = "=0.91.0", default-features = false, features = ["basic", "sha1", "parallel"] }
+# status（issue #12）：gix-status 0.38（worktree-rewrites = rename/copy
+# 检测）+ gix-dir（dirwalk/untracked）+ gix-diff/index（HEAD vs index 树比对）。
+gix = { version = "=0.91.0", default-features = false, features = ["basic", "sha1", "parallel", "status"] }
 
