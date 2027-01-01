@@ -3,7 +3,8 @@
 //!
 //! 用法：
 //! ```text
-//! ui-workbench [--state-dir <dir>] [--bench [--count N] [--repo <path>]] [repo1 repo2 ...]
+//! ui-workbench [--state-dir <dir>] [--bench [--count N] [--repo <path>]]
+//!              [--diff-bench] [repo1 repo2 ...]
 //! ```
 //! - 位置参数：要打开的仓库路径（可多个，一个仓库一个标签）；
 //! - `--state-dir <dir>`：布局 JSON 存放目录（默认平台应用数据目录下的
@@ -12,14 +13,23 @@
 //!   p99/跳转延迟），BENCH 行打印到 stdout；RSS 由外部 Get-Process 采样
 //!   （见报告，不在进程内采）。`--count N` 覆盖加载窗口上限（默认 10 万），
 //!   `--repo <path>` 覆盖基准仓库（默认 repo-1m）。报告打印后 2.5s 自动关窗。
+//! - `--diff-bench`：issue #19 实测模式——临时夹具仓库（普通 commit ≤2000
+//!   行 diff + 50k 行 diff 大 commit）+ 脚本化实测：普通 commit 切换
+//!   ≤80ms、缓存命中 ≤16ms、50k 首屏骨架 ≤150ms + 脚本化滚动帧耗时。
+//!   DIFFBENCH 行打印到 stdout；测量方法见 diff_view 模块文档（选择时刻
+//!   Instant 锚点 → 载荷应用 → on_next_frame 首帧；滚动为逐帧
+//!   scroll_to_line 连续脚本，帧间隔取差值）。
 
 use std::path::PathBuf;
+use std::process::Command;
+use std::time::Instant;
 
+use git_engine::Oid;
 use gpui_kit::{AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
 use ui_workbench::{
-    BenchRun, COMMIT_GRAPH_WINDOW, LayoutStore, SettingsGlobal, SettingsStore, WINDOW_TITLE,
-    WorkbenchView, default_state_dir, preferences_key_bindings, register_workbench_panels,
-    tab_action_bindings,
+    BenchRun, COMMIT_GRAPH_WINDOW, DiffBenchRun, LayoutStore, SettingsGlobal, SettingsStore,
+    WINDOW_TITLE, WorkbenchView, default_state_dir, preferences_key_bindings,
+    register_workbench_panels, tab_action_bindings,
 };
 
 /// bench 默认基准仓库（issue #18：repo-1m 合成基准仓，1,000,000 commits）。
@@ -31,6 +41,7 @@ struct Cli {
     bench: bool,
     bench_count: usize,
     bench_repo: Option<PathBuf>,
+    diff_bench: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -40,6 +51,7 @@ fn parse_cli() -> Cli {
         bench: false,
         bench_count: COMMIT_GRAPH_WINDOW,
         bench_repo: None,
+        diff_bench: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -60,16 +72,123 @@ fn parse_cli() -> Cli {
                     cli.bench_repo = Some(PathBuf::from(v));
                 }
             }
+            "--diff-bench" => cli.diff_bench = true,
             other => cli.repos.push(PathBuf::from(other)),
         }
     }
     cli
 }
 
+// ---------------------------------------------------------------------------
+// --diff-bench 夹具仓库（issue #19 实测口径：真实 git 提交，非合成 patch）
+// ---------------------------------------------------------------------------
+
+/// diff bench 夹具：临时仓库 + 普通 commit（≤2000 行 diff）+ 大 commit
+///（50k 行 diff）。返回 (repo 路径, small oid, large oid, 大文件路径, 大文件新增行数)。
+fn build_diff_bench_fixture() -> (PathBuf, Oid, Oid, String, usize) {
+    let dir = std::env::temp_dir().join(format!(
+        "bosk-workbench-diffbench-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("create fixture dir");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("spawn git in fixture");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let rev = |r: &str| -> Oid {
+        let out = Command::new("git")
+            .args(["rev-parse", r])
+            .current_dir(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("rev-parse");
+        Oid::from_hex(String::from_utf8(out.stdout).expect("utf8").trim())
+            .expect("oid from rev-parse")
+    };
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "bench@bosk.local"]);
+    git(&["config", "user.name", "Bosk Diff Bench"]);
+    git(&["config", "core.autocrlf", "false"]);
+
+    // base：两个小文件。
+    std::fs::write(dir.join("src/lib.rs"), base_lines("base", 300).join("\n")).expect("write");
+    std::fs::write(dir.join("readme.md"), "# diff bench fixture\n").expect("write");
+    git(&["add", "."]);
+    git(&["commit", "-m", "base commit", "-q"]);
+
+    // 普通 commit（≤2000 行 diff）：改写 lib.rs 的一半 + 追加 + 新文件。
+    let mut lib = base_lines("v1", 300);
+    for line in lib.iter_mut().skip(150) {
+        *line = format!("{line} // edited");
+    }
+    lib.extend((300..450).map(|i| format!("appended line {i}")));
+    std::fs::write(dir.join("src/lib.rs"), lib.join("\n")).expect("write");
+    std::fs::write(
+        dir.join("src/feature.rs"),
+        (0..600).map(|i| format!("feature fn {i}() {{}}")).collect::<Vec<_>>().join("\n"),
+    )
+    .expect("write");
+    git(&["add", "."]);
+    git(&["commit", "-m", "small commit for diff bench", "-q"]);
+    let small = rev("HEAD");
+
+    // 大 commit：新增 50,000 行文件（50k 行 diff）。
+    let large_lines = 50_000usize;
+    std::fs::write(
+        dir.join("src/big_50k.txt"),
+        (0..large_lines)
+            .map(|i| format!("line {i:06}: {}", "x".repeat(30)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write big file");
+    git(&["add", "."]);
+    git(&["commit", "-m", "large commit (50k lines) for diff bench", "-q"]);
+    let large = rev("HEAD");
+
+    println!(
+        "DIFFBENCH fixture ready repo={} small={} large={} large_added={large_lines}",
+        dir.display(),
+        small.hex_prefix(7),
+        large.hex_prefix(7),
+    );
+    (dir, small, large, "src/big_50k.txt".to_string(), large_lines)
+}
+
+fn base_lines(tag: &str, count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("{tag} line {i}")).collect()
+}
+
 fn main() {
     let cli = parse_cli();
+    let fixture_started = Instant::now();
+    let diff_bench_fixture = if cli.diff_bench {
+        Some(build_diff_bench_fixture())
+    } else {
+        None
+    };
+    if diff_bench_fixture.is_some() {
+        println!(
+            "DIFFBENCH fixture built in {:.1}s",
+            fixture_started.elapsed().as_secs_f64()
+        );
+    }
     let bench_repo = cli.bench_repo.clone().unwrap_or_else(|| PathBuf::from(BENCH_DEFAULT_REPO));
-    let repos = if cli.bench {
+    let repos = if let Some((dir, ..)) = &diff_bench_fixture {
+        // diff bench：单仓库标签（夹具仓库）。
+        vec![dir.clone()]
+    } else if cli.bench {
         // bench：单仓库标签（首屏/滚动/跳转实测，§6.4 预算口径）。
         vec![bench_repo]
     } else {
@@ -80,7 +199,7 @@ fn main() {
         // 拿不到应用数据目录时退回临时目录，保持持久化可用、可观察。
         // bench 默认用一次性临时目录：不读用户已存布局（保证默认装配），
         // 也不污染真实布局文件。
-        None if cli.bench => std::env::temp_dir().join(format!(
+        None if cli.bench || cli.diff_bench => std::env::temp_dir().join(format!(
             "bosk-workbench-bench-{}",
             std::process::id()
         )),
@@ -106,16 +225,24 @@ fn main() {
     if !settings_store.resolve().general.remember_tabs {
         saved = None;
     }
-    if cli.bench {
+    if cli.bench || cli.diff_bench {
         saved = None; // bench 永远默认装配
     }
     println!(
-        "ui-workbench: repos={:?} state_dir={} bench={} bench_count={}",
+        "ui-workbench: repos={:?} state_dir={} bench={} diff_bench={} bench_count={}",
         repos,
         layout_store.dir().display(),
         cli.bench,
+        cli.diff_bench,
         cli.bench_count,
     );
+
+    let diff_bench_run = diff_bench_fixture.map(|(_, small, large, path, added)| DiffBenchRun {
+        small,
+        large,
+        large_path: path,
+        large_added: added,
+    });
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -127,6 +254,9 @@ fn main() {
             cx.set_global(SettingsGlobal { store: settings_store });
             if cli.bench {
                 cx.set_global(BenchRun { max_count: cli.bench_count });
+            }
+            if let Some(run) = diff_bench_run {
+                cx.set_global(run);
             }
 
             let options = WindowOptions {

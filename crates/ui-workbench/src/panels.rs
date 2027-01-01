@@ -17,13 +17,13 @@ use gpui_kit::component::dock::{
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, EntityId, EventEmitter, FocusHandle, Focusable,
+    App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, div, px,
-    rgb,
 };
 use serde_json::json;
 
 use crate::commit_graph::{CommitGraphSession, CommitGraphView, SessionEntry, SessionRegistry};
+use crate::diff_view::DiffPanelView;
 
 /// 面板名（持久化契约，冻结）。
 pub const SIDEBAR_PANEL: &str = "SidebarPanel";
@@ -135,6 +135,7 @@ impl CommitListPanel {
             SessionEntry {
                 session: Some(session),
                 error: None,
+                diff: None,
             },
         )
     }
@@ -157,13 +158,21 @@ impl CommitListPanel {
 
     fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
         let focus = cx.focus_handle();
-        match entry.session {
-            Some(session) => Self {
-                focus,
-                graph: Some(CommitGraphView::new(session, window, cx)),
-                placeholder: SharedString::from(""),
-            },
-            None => Self {
+        match (entry.session, entry.diff) {
+            (Some(session), diff) => {
+                // Diff 桥的选中广播（issue #19）：无桥（旧测试路径）时退化为
+                // 默认空 hub（发布静默丢弃）。
+                let hub = diff
+                    .as_ref()
+                    .map(|bridge| bridge.hub().clone())
+                    .unwrap_or_default();
+                Self {
+                    focus,
+                    graph: Some(CommitGraphView::new(session, hub, window, cx)),
+                    placeholder: SharedString::from(""),
+                }
+            }
+            (None, _) => Self {
                 focus,
                 graph: None,
                 placeholder: SharedString::from(entry.error.unwrap_or_else(|| {
@@ -228,18 +237,75 @@ impl Render for CommitListPanel {
 }
 
 // ---------------------------------------------------------------------------
-// Diff（底 dock tab；#19 挂载点）
+// Diff（底 dock tab；#19：只读 Diff 视图，接 DiffBridge）
 // ---------------------------------------------------------------------------
 
+/// 底部 Diff 面板（issue #19）。面板名冻结为 `DiffPanel`（持久化契约）；
+/// 内容实现见 [`DiffPanelView`]（文件列表 + 只读 Diff + 取消旧任务 +
+/// 大 diff 降级），以独立 GPUI 实体持有（泵/订阅需要实体上下文）。
 pub struct DiffPanel {
     focus: FocusHandle,
+    view: Option<Entity<DiffPanelView>>,
+    /// 无会话/桥时的占位说明（注册表未命中 / 仓库打开失败的透出）。
+    placeholder: SharedString,
 }
 
 impl DiffPanel {
+    /// 不查注册表的构建（测试与无仓库上下文路径）：占位视图。
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
+            view: None,
+            placeholder: SharedString::from("Diff：未连接仓库会话（#19）"),
         }
+    }
+
+    /// 以显式条目构建（测试注入 / 特殊装配路径用）。
+    pub fn with_entry(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        entry: SessionEntry,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        match (entry.session, entry.diff) {
+            (Some(session), Some(bridge)) => Self {
+                focus,
+                view: Some(cx.new(|cx| DiffPanelView::new(session, bridge, window, cx))),
+                placeholder: SharedString::from(""),
+            },
+            _ => Self {
+                focus,
+                view: None,
+                placeholder: SharedString::from(
+                    entry
+                        .error
+                        .unwrap_or_else(|| "Diff：未连接仓库会话（#19）".to_string()),
+                ),
+            },
+        }
+    }
+
+    /// 面板构建的正式入口：按 DockArea EntityId 从注册表取该标签的会话与
+    /// Diff 桥（与 [`CommitListPanel::for_area`] 同一装配纪律）。
+    pub fn for_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry(window, cx, entry)
+    }
+
+    /// Diff 面板视图实体（会话已连接时；测试与 bench 泵共用）。
+    pub fn diff_view(&self) -> Option<&Entity<DiffPanelView>> {
+        self.view.as_ref()
+    }
+
+    /// Diff 面板视图实体（可变入口）。
+    pub fn diff_view_mut(&mut self) -> Option<&mut Entity<DiffPanelView>> {
+        self.view.as_mut()
     }
 }
 
@@ -251,7 +317,11 @@ impl BasePanel for DiffPanel {
 
 impl DockPanel for DiffPanel {
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        SharedString::from("Diff 占位")
+        if self.view.is_some() {
+            SharedString::from("Diff · 只读 Diff")
+        } else {
+            SharedString::from("Diff · 未连接仓库")
+        }
     }
 }
 
@@ -265,29 +335,20 @@ impl Focusable for DiffPanel {
 impl Render for DiffPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let lines = [
-            ("+", "@@ -1,3 +1,4 @@ src/lib.rs", rgb(0x2fbf71)),
-            ("+", "pub fn workbench() -> Workbench {", rgb(0x2fbf71)),
-            (" ", "    Workbench::default()", cx.theme().foreground.into()),
-            ("-", "    // todo", rgb(0xef6e5e)),
-            ("+", "    // workbench shell (issue #16)", rgb(0x2fbf71)),
-        ];
-        let mut col = v_flex().size_full().p_2().gap_0p5().text_size(px(12.0));
-        col = col.child(
-            div()
-                .text_color(muted)
-                .text_size(px(11.0))
-                .child("Diff 占位（#19 将挂载 gpui-kit Diff 视图）"),
-        );
-        for (sign, text, color) in lines {
-            col = col.child(
-                h_flex()
-                    .gap_2()
-                    .child(div().w(px(12.0)).flex_none().text_color(color).child(sign))
-                    .child(div().overflow_hidden().text_ellipsis().child(text)),
-            );
+        match self.view.as_ref() {
+            Some(view) => view.update(cx, |view, cx| view.render(cx)),
+            None => v_flex()
+                .size_full()
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(self.placeholder.clone()),
+                ),
         }
-        col
     }
 }
 
@@ -370,7 +431,7 @@ pub fn install_default_layout(
     // 已 attach；直接调用 install_default_layout 的测试路径注册表为空 → 占位）。
     let area_id = cx.entity().entity_id();
     let commits = panel_handle(cx.new(|cx| CommitListPanel::for_area(window, cx, Some(area_id))));
-    let diff = panel_handle(cx.new(DiffPanel::new));
+    let diff = panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, Some(area_id))));
     let status = panel_handle(cx.new(StatusPanel::new));
 
     area.set_center(
@@ -407,8 +468,10 @@ pub fn register_workbench_panels(cx: &mut App) {
         let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
         panel_handle(cx.new(|cx| CommitListPanel::for_area(window, cx, area_id)))
     });
-    register_panel(cx, DIFF_PANEL, |_ctx, _window, cx| {
-        panel_handle(cx.new(DiffPanel::new))
+    register_panel(cx, DIFF_PANEL, |_ctx, window, cx| {
+        // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。
+        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
+        panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, area_id)))
     });
     register_panel(cx, STATUS_PANEL, |_ctx, _window, cx| {
         panel_handle(cx.new(StatusPanel::new))
