@@ -1,0 +1,18 @@
+# Bosk 冲突解决器核心（docs/plan.md §7 Phase 2 / §10.6 手动部分，issue #29）：
+# 冲突状态检测 / index stage 1-2-3 三方内容读取 / 冲突区段分析 / 逐 hunk 解决组装 /
+# 显式落盘-暂存-继续-中止。纯逻辑 + git CLI（参数数组），无 UI 依赖。
+#
+# 依赖纪律：零新增第三方依赖；仅复用 workspace 内已有 diff-core（imara-diff 行级 diff），
+# 测试全部跑真实 git 临时仓库（不 mock）。
+[package]
+name = "conflict"
+description = "Bosk conflict resolver core (docs/plan.md §7 Phase 2 / §10.6 manual): conflict detection, three-way index content, hunk analysis, resolution assembly, explicit apply/stage/continue/abort"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+diff-core = { path = "../diff-core" }
+
+[dev-dependencies]
