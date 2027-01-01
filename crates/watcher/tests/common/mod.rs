@@ -73,6 +73,11 @@ pub fn init_plain_dir(tag: &str) -> TempRepo {
 
 /// 启动 watcher（失败直接 panic，测试语义）。
 pub fn start(repo: &Path, config: WatchConfig) -> (RepoWatcher, Receiver<ChangeBatch>) {
+    // macOS FSEvents 的 watch 起点按事件 ID 捕获，但刚写完的 fixture 事件
+    // （git init / mkdir）可能尚未分配/落盘事件 ID，启动流后会被回放进来，
+    // 污染首批断言。启动前静置让这些事件先落定。
+    #[cfg(target_os = "macos")]
+    std::thread::sleep(Duration::from_millis(300));
     RepoWatcher::with_config(repo, config).expect("start watcher")
 }
 
