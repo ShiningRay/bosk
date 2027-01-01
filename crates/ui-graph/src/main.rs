@@ -1,8 +1,9 @@
-//! ui-graph：Commit Graph 视图切片（docs/plan.md §7 Phase 0 Day 3–5 切片 1/3）。
+//! ui-graph：Commit Graph 视图切片（数据源已迁移到正式 GitEngine trait，
+//! docs/plan.md §6.1/§6.2、issue #10）。
 //!
 //! - 数据源：CLI 传入仓库路径（默认 1M 提交合成基准仓），启动即由
-//!   git-engine 后台线程流式读前 N（默认 10,000）条提交；12ms 轮询聚合，
-//!   每轮只 notify 一次（§6.3 异步纪律）。
+//!   `GitEngine::stream_commits` 后台线程流式读前 N（默认 10,000）条提交；
+//!   12ms 轮询聚合，每轮只 notify 一次（§6.3 异步纪律）。
 //! - 泳道：git-graph 窗口化状态机逐行产出布局；行内 `canvas` 只画可视行。
 //! - 交互：滚动、hash 前缀跳转（输入框回车）、分支/标签点击跳转。
 //! - `--bench`：窗口内脚本化实测加载/首屏/滚动帧间隔/跳转延迟，打印到
@@ -11,7 +12,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,8 @@ use gpui_kit::{
 };
 
 use git_engine::{
-    CommitRow, DrainEvent, DrainOutcome, RefKind, ReaderConfig, spawn_stream_reader,
+    CommitQuery, CommitRow, CommitStream, DrainEvent, DrainOutcome, GitEngine, Oid, RefKind, open,
+    CHUNK_SIZE, DEFAULT_MAX_COUNT,
 };
 use git_graph::{GraphBuilder, LaneRow};
 
@@ -37,7 +38,7 @@ const ROW_HEIGHT: f32 = 26.0;
 const LANE_SPACING: f32 = 16.0;
 const CANVAS_W: f32 = 150.0;
 
-const WINDOW_TITLE: &str = "Bosk Phase 0 · Commit Graph";
+const WINDOW_TITLE: &str = "Bosk Phase 1 · Commit Graph";
 
 fn h_flex() -> gpui_kit::Div {
     div().flex().flex_row()
@@ -71,7 +72,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut args = Args {
         repo: PathBuf::from(r"C:\Users\ShiningRay\bench-fixtures\repo-1m"),
-        max_count: git_engine::DEFAULT_MAX_COUNT,
+        max_count: DEFAULT_MAX_COUNT,
         bench: false,
         verify: false,
     };
@@ -107,7 +108,7 @@ struct RefEntry {
 struct SharedModel {
     rows: Vec<CommitRow>,
     lanes: Vec<LaneRow>,
-    hash_to_row: HashMap<String, usize>,
+    hash_to_row: HashMap<Oid, usize>,
     refs: Vec<RefEntry>,
     selected: Option<usize>,
     max_lanes: usize,
@@ -133,10 +134,12 @@ impl SharedModel {
         if q.is_empty() {
             return None;
         }
-        if let Some(row) = self.hash_to_row.get(q) {
+        if let Ok(oid) = Oid::from_hex(q)
+            && let Some(row) = self.hash_to_row.get(&oid)
+        {
             return Some(*row);
         }
-        (0..self.rows.len()).find(|&i| self.rows[i].oid.starts_with(q))
+        (0..self.rows.len()).find(|&i| self.rows[i].oid.starts_with_hex(q))
     }
 }
 
@@ -157,6 +160,7 @@ struct Metrics {
     scroll_frames: usize,
     scroll_distance_px: f64,
     reader_elapsed_ms: Option<u128>,
+    cutoff_applied: Option<bool>,
     jumps: Vec<(usize, f64)>,
     verify_summary: Option<String>,
 }
@@ -194,6 +198,9 @@ impl Metrics {
         }
         if let Some(e) = self.reader_elapsed_ms {
             println!("BENCH engine_reader_ms={e}");
+        }
+        if let Some(applied) = self.cutoff_applied {
+            println!("BENCH cutoff_applied={applied}");
         }
         let deltas = self.scroll_deltas();
         println!(
@@ -278,7 +285,7 @@ impl ListDelegate for CommitListDelegate {
 /// 单行提交：泳道 canvas + hash + 装饰 + subject + author + 时间。
 fn commit_row_item(row_ix: usize, row: &CommitRow, lane: &LaneRow, selected: bool) -> ListItem {
     let canvas_el = lane_canvas(lane);
-    let hash = SharedString::from(row.oid.chars().take(7).collect::<String>());
+    let hash = SharedString::from(row.oid.hex_prefix(7));
     let subject = SharedString::from(row.subject.clone());
     let author = SharedString::from(row.author.clone());
     let date = SharedString::from(format_commit_time(row.commit_time));
@@ -307,13 +314,14 @@ fn commit_row_item(row_ix: usize, row: &CommitRow, lane: &LaneRow, selected: boo
         );
     for r in &row.refs {
         let color = match r.kind {
-            RefKind::Branch => {
+            RefKind::LocalBranch => {
                 if r.is_head {
                     0x4c8bf5
                 } else {
                     0x2fbf71
                 }
             }
+            RefKind::RemoteBranch => 0x9a6ee8,
             RefKind::Tag => 0xe5b445,
         };
         line = line.child(
@@ -453,7 +461,9 @@ fn lane_canvas(lane: &LaneRow) -> impl IntoElement {
 struct GraphView {
     model: Arc<Mutex<SharedModel>>,
     builder: GraphBuilder<String>,
-    rx: Option<Receiver<git_engine::StreamEvent>>,
+    /// 正式 GitEngine trait 的句柄（Alpha-0 视图直接消费 trait 对象）。
+    engine: Option<std::sync::Arc<dyn GitEngine>>,
+    rx: Option<CommitStream>,
     list: Entity<ListState<CommitListDelegate>>,
     input: Entity<InputState>,
     metrics: SharedMetrics,
@@ -476,11 +486,33 @@ impl GraphView {
         cx: &mut Context<Self>,
     ) -> Self {
         let model = Arc::new(Mutex::new(SharedModel::new()));
-        let rx = spawn_stream_reader(ReaderConfig {
-            repo_path: args.repo.clone(),
-            max_count: args.max_count,
-            chunk_size: git_engine::CHUNK_SIZE,
+        // 打开引擎 + 启动流式读取；失败不 panic（状态栏/日志透出错误）。
+        let mut engine_error: Option<String> = None;
+        let engine: Option<Arc<dyn GitEngine>> = match open(&args.repo) {
+            Ok(engine) => Some(Arc::new(engine)),
+            Err(err) => {
+                println!("ENGINE ERROR {err}");
+                engine_error = Some(err.to_string());
+                None
+            }
+        };
+        let rx: Option<CommitStream> = engine.as_ref().and_then(|engine| {
+            match engine.stream_commits(CommitQuery {
+                max_count: args.max_count,
+                chunk_size: CHUNK_SIZE,
+                ..Default::default()
+            }) {
+                Ok(stream) => Some(stream),
+                Err(err) => {
+                    println!("ENGINE ERROR {err}");
+                    engine_error = Some(err.to_string());
+                    None
+                }
+            }
         });
+        if let Some(msg) = engine_error {
+            metrics.lock().unwrap().verify_summary = Some(format!("engine_error={msg}"));
+        }
         metrics.lock().unwrap().t_open = Some(Instant::now());
 
         let list = cx.new(|cx| {
@@ -526,7 +558,8 @@ impl GraphView {
         let view = Self {
             model,
             builder: GraphBuilder::default(),
-            rx: Some(rx),
+            engine,
+            rx,
             list,
             input,
             metrics,
@@ -574,10 +607,10 @@ impl GraphView {
                     let start_row = model.rows.len();
                     debug_assert_eq!(start_index, start_row, "批次必须连续无重叠");
                     for (i, row) in rows.iter().enumerate() {
-                        model.hash_to_row.insert(row.oid.clone(), start_row + i);
-                        model
-                            .lanes
-                            .push(builder.push(row.oid.clone(), &row.parents));
+                        model.hash_to_row.insert(row.oid, start_row + i);
+                        let parents: Vec<String> =
+                            row.parents.iter().map(|p| p.to_string()).collect();
+                        model.lanes.push(builder.push(row.oid.to_string(), &parents));
                         for r in &row.refs {
                             model.refs.push(RefEntry {
                                 name: r.name.clone(),
@@ -592,7 +625,15 @@ impl GraphView {
                     model.max_lanes = stats.max_lanes;
                     model.lane_reuse = stats.lane_reuse_count;
                 }
-                DrainEvent::Done { .. } => {}
+                DrainEvent::Done { total, elapsed_ms, cutoff_applied } => {
+                    let loaded = model.rows.len();
+                    if loaded != total {
+                        println!("WARN engine_total={total} loaded={loaded}");
+                    }
+                    let mut metrics = metrics.lock().unwrap();
+                    metrics.reader_elapsed_ms = Some(elapsed_ms);
+                    metrics.cutoff_applied = Some(cutoff_applied);
+                }
             });
             match outcome {
                 DrainOutcome::Pending => {}
@@ -614,25 +655,14 @@ impl GraphView {
             return false;
         }
 
-        // 完结收尾：收掉可能残留的 Done 事件，记录 load_ms 与概览。
+        // 完结收尾：收掉接收端，记录 load_ms 与概览（Done 事件已在泵内记账）。
         if let Some(rx) = self.rx.take() {
             let mut metrics = self.metrics.lock().unwrap();
-            while let Ok(event) = rx.try_recv() {
-                if let git_engine::StreamEvent::Done { total, elapsed_ms } = event {
-                    metrics.reader_elapsed_ms = Some(elapsed_ms);
-                    let loaded = self.model.lock().unwrap().rows.len();
-                    if loaded != total {
-                        println!("WARN engine_total={total} loaded={loaded}");
-                    }
-                }
-            }
+            drop(rx);
             if metrics.load_ms.is_none()
                 && let Some(t0) = metrics.t_open
             {
                 metrics.load_ms = Some(Instant::now().duration_since(t0).as_secs_f64() * 1000.0);
-            }
-            if let Some(msg) = &failed {
-                metrics.verify_summary = Some(format!("engine_error={msg}"));
             }
         }
         let (loaded, max_lanes, reuse) = {
@@ -641,8 +671,23 @@ impl GraphView {
         };
         if let Some(msg) = &failed {
             println!("ENGINE ERROR {msg}");
+            self.metrics.lock().unwrap().verify_summary = Some(format!("engine_error={msg}"));
         }
-        println!("LOADED rows={loaded} max_lanes={max_lanes} lane_reuse={reuse}");
+        // 引擎快照信息进日志（graph 状态对 generation cutoff 行为至关重要）。
+        let engine_note = self
+            .engine
+            .as_ref()
+            .map(|engine| {
+                let info = engine.repo_info();
+                match &info.commit_graph {
+                    git_engine::CommitGraphInfo::Present { commit_count, generations_available, .. } => {
+                        format!("graph=present(commits={commit_count},gen={generations_available})")
+                    }
+                    git_engine::CommitGraphInfo::Absent => "graph=absent".to_string(),
+                }
+            })
+            .unwrap_or_else(|| "engine=none".to_string());
+        println!("LOADED rows={loaded} max_lanes={max_lanes} lane_reuse={reuse} {engine_note}");
         if self.verify_requested {
             // 实跑对照：与系统 git CLI 的 count/集合/date-order/子先父后全量
             // 比对（rev-list --max-count 与引擎窗口同宽）。后台线程执行。
@@ -873,7 +918,8 @@ impl Render for GraphView {
                         format!("* {}", r.name)
                     } else {
                         match r.kind {
-                            RefKind::Branch => format!("b {}", r.name),
+                            RefKind::LocalBranch => format!("b {}", r.name),
+                            RefKind::RemoteBranch => format!("r {}", r.name),
                             RefKind::Tag => format!("t {}", r.name),
                         }
                     };

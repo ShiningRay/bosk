@@ -12,6 +12,8 @@ publish.workspace = true
 # rustc 1.101.0。精确锁定（docs/plan.md §6.3 依赖纪律）。
 # basic = blob-diff + revision + index 的最小读路径集合；sha1 必带
 #（gix-hash 0.29 无 sha1/sha256 feature 时 compile_error!）。
+# parallel：使 ThreadSafeRepository 成为 Send+Sync（GixEngine 可放进
+# Arc<dyn GitEngine> 跨线程共享）；同时启用 pack 并行解压。
 # default-features 关掉 max-performance/extras 等未用重依赖。
-gix = { version = "=0.91.0", default-features = false, features = ["basic", "sha1"] }
+gix = { version = "=0.91.0", default-features = false, features = ["basic", "sha1", "parallel"] }
 
