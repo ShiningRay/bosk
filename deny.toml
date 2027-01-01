@@ -12,12 +12,18 @@ allow = [
   "MIT",
   "BSD-3-Clause",
   "BSD-2-Clause",
+  "0BSD",
+  "BSL-1.0",
   "ISC",
   "Unicode-3.0",
-  "Unicode-DFS-2016",
   "Zlib",
   "CC0-1.0",
   "MPL-2.0",
+  "LicenseRef-MITNC-1.0",
 ]
 # 若将来确需新增白名单条目，须在 PR 说明里给出依赖与理由，禁止顺手放宽。
+# 已记录的放宽（Phase 0 首轮 cargo deny check licenses 实测发现，均宽松、非 copyleft）：
+# - 0BSD：enum-iterator-derive 1.5.0 ← enum-iterator 2.3.0 ← gpui-component 1.2.0
+# - BSL-1.0：xxhash-rust 0.8.21 ← notify 9.0.1 ← gpui-component 1.2.0
+# - LicenseRef-MITNC-1.0：仅第一方 crate（bosk-app），映射仓库根 LICENSE（MITNC-1.0）
 confidence-threshold = 0.93

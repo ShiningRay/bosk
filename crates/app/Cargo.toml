@@ -4,6 +4,7 @@ description = "Bosk Phase 0 scaffold: minimal GPUI window + text input smoke she
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 # gpui 默认 features 保留（Windows 上包含 windows-manifest，用于嵌入应用清单）。

@@ -14,6 +14,10 @@ members = ["crates/app"]
 version = "0.1.0"
 edition = "2024"
 publish = false
+# 第一方 crate 的许可证引用：仓库根 LICENSE 为 MITNC-1.0（MIT + NO CLAUDE，
+# 非 OSI、无 SPDX 标准标识，见 docs/plan.md 定名记录），SPDX 允许 LicenseRef-*
+# 自定义引用；cargo-deny 白名单同步放行该 id。
+license = "LicenseRef-MITNC-1.0"
 
 [workspace.dependencies]
 # 精确锁定，不随 SemVer 浮动。
