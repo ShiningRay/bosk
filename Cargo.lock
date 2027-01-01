@@ -2322,6 +2322,13 @@ name = "git-graph"
 version = "0.1.0"
 
 [[package]]
+name = "git-write"
+version = "0.1.0"
+dependencies = [
+ "git-engine",
+]
+
+[[package]]
 name = "github"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,296 @@
+//! `GitCliWriteEngine`：系统 `git` CLI 的 commit / amend 执行器。
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use git_engine::{
+    GitWriteEngine, Oid, WriteError, WriteErrorKind, WriteEvent, WriteOp, WriteOutcome,
+};
+
+use crate::error::CommitError;
+use crate::git::{self, TempMessageFile, TraceRecorder};
+
+/// 一次提交请求（普通提交或 amend）。
+///
+/// 仅包含本任务范围字段；自定义 author / GPG・SSH 签名留给后续 issue #69。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRequest {
+    /// 用户原稿（完整提交信息，多行原样保留）。
+    pub message: String,
+    /// `true` → `git commit --amend`（改消息和/或把暂存改动并入上一提交）。
+    pub amend: bool,
+    /// `true` → `--allow-empty`（无改动也创建提交）。
+    pub allow_empty: bool,
+}
+
+impl CommitRequest {
+    /// 普通提交请求。
+    pub fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into(), amend: false, allow_empty: false }
+    }
+
+    /// 设置是否 amend。
+    pub fn with_amend(mut self, amend: bool) -> Self {
+        self.amend = amend;
+        self
+    }
+
+    /// 设置是否允许空提交。
+    pub fn with_allow_empty(mut self, allow_empty: bool) -> Self {
+        self.allow_empty = allow_empty;
+        self
+    }
+}
+
+/// 提交成功结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitOutcome {
+    /// 新 HEAD 的完整 40 位小写 hex oid。
+    pub oid: String,
+    /// 从 git 实际写入的提交对象读回的最终消息（`git cat-file commit HEAD`
+    /// 的第一个空行之后部分，UTF-8 lossy 解码；保留对象中存储的结尾换行）。
+    /// 钩子（`prepare-commit-msg` / `commit-msg`）改写后的内容以这里为准。
+    pub final_message: String,
+}
+
+/// CLI 写路径执行器：每个实例绑定一个仓库目录。
+///
+/// 无内部可变状态，`Send + Sync`，可被多线程共享（是否串行由上层按 gitdir
+/// 调度，见 `docs/plan.md` §10.4）。
+#[derive(Debug, Clone)]
+pub struct GitCliWriteEngine {
+    repo: PathBuf,
+    temp_dir: Option<PathBuf>,
+}
+
+impl GitCliWriteEngine {
+    /// 绑定 `repo` 仓库目录（提交时以 `git -C <repo>` 指定）。
+    pub fn new(repo: impl Into<PathBuf>) -> Self {
+        Self { repo: repo.into(), temp_dir: None }
+    }
+
+    /// 指定临时消息文件 / trace2 记录文件所在目录（默认系统 temp 目录）。
+    ///
+    /// 目录不存在时，提交前自动创建；本 crate 创建的文件用后即删。
+    pub fn with_temp_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.temp_dir = Some(dir.into());
+        self
+    }
+
+    /// 绑定的仓库目录。
+    pub fn repo(&self) -> &Path {
+        &self.repo
+    }
+
+    /// 构造一条 commit / amend 命令的精确 argv。
+    ///
+    /// `message_file` 通过 `-F` 传入（绝不使用 `-m`）；`amend` 追加
+    /// `--amend`，`allow_empty` 追加 `--allow-empty`；argv 永不含
+    /// `--no-verify`。`-c core.editor=true` 与子进程环境 `GIT_EDITOR=true`
+    /// 双重防止编辑器阻塞。
+    pub fn commit_argv(
+        &self,
+        message_file: &Path,
+        amend: bool,
+        allow_empty: bool,
+    ) -> Vec<String> {
+        commit_argv_for(&self.repo, message_file, amend, allow_empty)
+    }
+
+    /// 提交 / amend。成功返回新 oid 与 git 实际写入的最终消息；失败保留
+    /// `request.message` 原稿（见 [`CommitError`]）并清理临时消息文件。
+    pub fn commit(&self, request: CommitRequest) -> Result<CommitOutcome, CommitError> {
+        let CommitRequest { message, amend, allow_empty } = request;
+        let temp = match TempMessageFile::write(&self.temp_dir_path(), &message) {
+            Ok(temp) => temp,
+            Err(error) => {
+                return Err(CommitError::Failed {
+                    error: Box::new(error),
+                    draft: message,
+                });
+            }
+        };
+        let argv = commit_argv_for(&self.repo, temp.path(), amend, allow_empty);
+        match self.execute_commit_argv(&argv) {
+            Ok((outcome, _stdout)) => Ok(outcome),
+            Err(error) if error.kind == WriteErrorKind::HookRejected => {
+                Err(CommitError::Rejected {
+                    hook_output: error.hook_rejected.unwrap_or_default(),
+                    draft: message,
+                })
+            }
+            Err(error) => Err(CommitError::Failed {
+                error: Box::new(error),
+                draft: message,
+            }),
+        }
+    }
+
+    fn temp_dir_path(&self) -> PathBuf {
+        self.temp_dir.clone().unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// 执行 commit argv（`argv[0] == "git"`），读回新 HEAD 与最终消息。
+    /// 返回 `(outcome, git commit stdout)`。
+    fn execute_commit_argv(
+        &self,
+        argv: &[String],
+    ) -> Result<(CommitOutcome, String), WriteError> {
+        let temp_dir = self.temp_dir_path();
+        let trace = TraceRecorder::new(&temp_dir);
+        let (stdout, stderr, exit_code, success) = git::run_git_with_trace(argv, trace.path())
+            .map_err(|error| WriteError {
+                kind: WriteErrorKind::Spawn,
+                context: "commit",
+                message: format!("failed to spawn git commit: {error}"),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            })?;
+        let trace_text = trace.read();
+        drop(trace);
+
+        if !success {
+            let failed_hooks = git::parse_failed_hooks(&trace_text);
+            let combined = git::combine_output(&stdout, &stderr);
+            if !failed_hooks.is_empty() || git::looks_like_hook_failure(&combined) {
+                let names: Vec<&str> =
+                    failed_hooks.iter().map(|(name, _)| name.as_str()).collect();
+                let message = if names.is_empty() {
+                    "git hook rejected commit".to_owned()
+                } else {
+                    format!("git hook rejected commit: {}", names.join(", "))
+                };
+                return Err(WriteError {
+                    kind: WriteErrorKind::HookRejected,
+                    context: "commit",
+                    message,
+                    lock_conflict: false,
+                    hook_rejected: Some(combined),
+                    exit_code,
+                    stderr,
+                });
+            }
+            return Err(git::classify_commit_failure(exit_code, &stdout, &stderr));
+        }
+
+        let oid = git::read_head_oid(&self.repo).map_err(|error| WriteError {
+            kind: WriteErrorKind::Other,
+            context: "commit read-back",
+            message: format!(
+                "commit succeeded but reading new HEAD failed (commit may have completed): {error}"
+            ),
+            lock_conflict: false,
+            hook_rejected: None,
+            exit_code: None,
+            stderr: String::new(),
+        })?;
+        let final_message =
+            git::read_head_message(&self.repo).map_err(|error| WriteError {
+                kind: WriteErrorKind::Other,
+                context: "commit read-back",
+                message: format!(
+                    "commit succeeded but reading final message failed (commit may have completed): {error}"
+                ),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            })?;
+        Ok((CommitOutcome { oid, final_message }, stdout))
+    }
+}
+
+fn commit_argv_for(
+    repo: &Path,
+    message_file: &Path,
+    amend: bool,
+    allow_empty: bool,
+) -> Vec<String> {
+    let mut argv = vec![
+        "git".to_owned(),
+        "-C".to_owned(),
+        path_arg(repo),
+        "-c".to_owned(),
+        "core.editor=true".to_owned(),
+        "commit".to_owned(),
+    ];
+    if amend {
+        argv.push("--amend".to_owned());
+    }
+    if allow_empty {
+        argv.push("--allow-empty".to_owned());
+    }
+    argv.push("-F".to_owned());
+    argv.push(path_arg(message_file));
+    argv
+}
+
+fn path_arg(path: &Path) -> String {
+    path.as_os_str().to_string_lossy().into_owned()
+}
+
+fn op_name(op: &WriteOp) -> &'static str {
+    match op {
+        WriteOp::Stage { .. } => "Stage",
+        WriteOp::Unstage { .. } => "Unstage",
+        WriteOp::Commit { .. } => "Commit",
+        WriteOp::CheckoutBranch { .. } => "CheckoutBranch",
+        WriteOp::CreateBranch { .. } => "CreateBranch",
+        WriteOp::DeleteBranch { .. } => "DeleteBranch",
+        WriteOp::Stash { .. } => "Stash",
+        WriteOp::StashPop { .. } => "StashPop",
+        WriteOp::Tag { .. } => "Tag",
+    }
+}
+
+impl GitWriteEngine for GitCliWriteEngine {
+    fn run(
+        &self,
+        op: WriteOp,
+        on_event: &mut dyn FnMut(WriteEvent),
+    ) -> Result<WriteOutcome, WriteError> {
+        match op {
+            WriteOp::Commit { message_file, allow_empty } => {
+                let argv = commit_argv_for(&self.repo, &message_file, false, allow_empty);
+                on_event(WriteEvent::Command { argv: argv.clone() });
+                let started = Instant::now();
+                let (outcome, stdout) = self.execute_commit_argv(&argv)?;
+                let elapsed_ms = started.elapsed().as_millis();
+                on_event(WriteEvent::CommandDone { argv, elapsed_ms });
+                let oid = Oid::from_hex(&outcome.oid).map_err(|error| WriteError {
+                    kind: WriteErrorKind::Other,
+                    context: "commit read-back",
+                    message: format!("invalid HEAD oid returned by git: {error}"),
+                    lock_conflict: false,
+                    hook_rejected: None,
+                    exit_code: None,
+                    stderr: String::new(),
+                })?;
+                Ok(WriteOutcome { new_head: Some(oid), stdout })
+            }
+            other => Err(WriteError {
+                kind: WriteErrorKind::Other,
+                context: "run",
+                message: format!(
+                    "write op {} is not implemented in git-write yet (only Commit is supported)",
+                    op_name(&other)
+                ),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            }),
+        }
+    }
+
+    fn plan(&self, op: &WriteOp) -> Vec<Vec<String>> {
+        match op {
+            WriteOp::Commit { message_file, allow_empty } => {
+                vec![commit_argv_for(&self.repo, message_file, false, *allow_empty)]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
