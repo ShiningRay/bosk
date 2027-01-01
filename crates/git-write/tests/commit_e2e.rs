@@ -705,7 +705,7 @@ fn argv_never_contains_no_verify_or_dash_m_for_all_flag_combinations() {
 }
 
 #[test]
-fn other_write_ops_are_explicitly_not_implemented() {
+fn remaining_write_ops_are_explicitly_not_implemented() {
     let repo = TestRepo::new();
     let engine = engine_for(&repo);
     let ops = vec![
@@ -714,17 +714,6 @@ fn other_write_ops_are_explicitly_not_implemented() {
         },
         WriteOp::Unstage {
             paths: vec![PathBuf::from("a.txt")],
-        },
-        WriteOp::CheckoutBranch {
-            name: "main".into(),
-        },
-        WriteOp::CreateBranch {
-            name: "feat".into(),
-            start: None,
-        },
-        WriteOp::DeleteBranch {
-            name: "feat".into(),
-            force: false,
         },
         WriteOp::Stash {
             include_untracked: false,

@@ -14,6 +14,8 @@ pub struct TestRepo {
     tmp: PathBuf,
 }
 
+// 每个集成测试二进制都会单独编译本夹具，各自只使用其中一部分辅助方法。
+#[allow(dead_code)]
 impl TestRepo {
     pub fn new() -> Self {
         let id = NEXT_REPO.fetch_add(1, Ordering::Relaxed);

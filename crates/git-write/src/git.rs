@@ -162,27 +162,50 @@ pub(crate) fn run_git_with_trace(
     ))
 }
 
-fn run_git_read_only(repo: &Path, args: &[&str]) -> io::Result<String> {
+/// 只读 git 命令的完整结果（保留 exit code 与 stderr，供分支预检区分
+/// spawn 失败与 git 拒绝）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitCapture {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) success: bool,
+}
+
+/// 执行 `git -C <repo> <args...>`（argv 数组），用于只读预检。
+pub(crate) fn run_git_in(repo: &Path, args: &[&str]) -> io::Result<GitCapture> {
     let mut command = Command::new("git");
     command
         .arg("-C")
         .arg(repo)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let output = command.output()?;
-    if !output.status.success() {
+    Ok(GitCapture {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: output.status.code(),
+        success: output.status.success(),
+    })
+}
+
+fn run_git_read_only(repo: &Path, args: &[&str]) -> io::Result<String> {
+    let output = run_git_in(repo, args)?;
+    if !output.success {
         return Err(io::Error::other(format!(
             "git {} failed (exit {:?}): {}",
             args.join(" "),
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            output.exit_code,
+            output.stderr.trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 /// 读取新 HEAD 的完整 oid（`git rev-parse --verify HEAD`）。
@@ -327,11 +350,11 @@ pub(crate) fn classify_commit_failure(
     }
 }
 
-fn first_nonempty_line(text: &str) -> Option<&str> {
+pub(crate) fn first_nonempty_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
-fn is_lock_conflict(lower: &str) -> bool {
+pub(crate) fn is_lock_conflict(lower: &str) -> bool {
     lower.contains("index.lock")
         || lower.contains("head.lock")
         || (lower.contains("unable to create") && lower.contains(".lock"))

@@ -1,4 +1,4 @@
-//! `GitCliWriteEngine`：系统 `git` CLI 的 commit / amend 执行器。
+//! `GitCliWriteEngine`：系统 `git` CLI 的 commit / amend 与分支写路径执行器。
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -7,6 +7,7 @@ use git_engine::{
     GitWriteEngine, Oid, WriteError, WriteErrorKind, WriteEvent, WriteOp, WriteOutcome,
 };
 
+use crate::branch::BranchOpOptions;
 use crate::error::CommitError;
 use crate::git::{self, TempMessageFile, TraceRecorder};
 
@@ -278,6 +279,30 @@ impl GitWriteEngine for GitCliWriteEngine {
                     stdout,
                 })
             }
+            WriteOp::CheckoutBranch { name } => {
+                let argv = self.checkout_branch_argv(&name);
+                let outcome = self.execute_checkout_branch(
+                    &argv,
+                    &name,
+                    BranchOpOptions::default(),
+                    on_event,
+                )?;
+                Ok(WriteOutcome {
+                    new_head: Some(outcome.head),
+                    stdout: outcome.stdout,
+                })
+            }
+            WriteOp::CreateBranch { name, start } => {
+                let start_arg = start.map(|oid| oid.to_string());
+                let argv = self.create_branch_argv(&name, start_arg.as_deref());
+                self.execute_create_branch(&argv, &name, start_arg.as_deref(), on_event)
+                    .map_err(WriteError::from)
+            }
+            WriteOp::DeleteBranch { name, force } => {
+                let argv = self.delete_branch_argv(&name, force);
+                self.execute_delete_branch(&argv, &name, on_event)
+                    .map_err(WriteError::from)
+            }
             other => Err(WriteError {
                 kind: WriteErrorKind::Other,
                 context: "run",
@@ -305,6 +330,14 @@ impl GitWriteEngine for GitCliWriteEngine {
                     false,
                     *allow_empty,
                 )]
+            }
+            WriteOp::CheckoutBranch { name } => vec![self.checkout_branch_argv(name)],
+            WriteOp::CreateBranch { name, start } => {
+                let start_arg = start.map(|oid| oid.to_string());
+                vec![self.create_branch_argv(name, start_arg.as_deref())]
+            }
+            WriteOp::DeleteBranch { name, force } => {
+                vec![self.delete_branch_argv(name, *force)]
             }
             _ => Vec::new(),
         }
