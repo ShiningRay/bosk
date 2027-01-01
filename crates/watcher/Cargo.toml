@@ -1,0 +1,26 @@
+# 文件监听层（docs/plan.md §6.1「Watcher 层」、§6.2「文件监听」行；
+# 对应 issue #13）：notify 监听 `.git` 状态文件与工作区，800ms 防抖合并，
+# 路径级增量失效。
+#
+# 独立成 crate（而非 git-engine 模块）的理由：
+# - 依赖隔离：notify（Windows 上拉 mio/windows-sys）与 gix 互不拖累；
+#   diff-core/ui-diff 等不需要监听的 crate 不为 git-engine 传递引入 notify；
+# - #15 RepoSession / #20 可直接轻依赖本 crate，不必带上整个读引擎；
+# - 根 Cargo.toml members = ["crates/*"] glob 自动纳入，无需改根清单。
+[package]
+name = "watcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# crates.io 最新稳定版 9.0.1（2026-12-19 发布，rust_version 1.91 <= 本机
+# rustc 1.101.0），CC0-1.0 已在 deny.toml 许可白名单内，且已作为
+# gpui-component 的传递依赖存在于 Cargo.lock（本依赖不引入新下载）。
+# 精确锁定（docs/plan.md §6.3 依赖纪律）。
+#
+# 不用 notify-debouncer-*：issue #13 要求把 refs / index / worktree 三类
+# 来源合并进单个 ChangeBatch（跨路径折叠 + 分类 + 有界路径集），通用
+# debouncer 只做 per-path 折叠，防抖窗口逻辑由本 crate 自带实现。
+notify = "=9.0.1"
