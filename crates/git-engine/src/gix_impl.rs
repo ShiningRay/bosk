@@ -9,8 +9,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc};
 use std::thread;
 use std::time::Instant;
 
@@ -21,6 +23,7 @@ use gix::objs::tree::EntryKind as GixEntryKind;
 use gix::refs::TargetRef;
 use gix::revision::walk::{CommitTimeOrder, Sorting};
 
+use crate::cat_file::{CatFileMeta, CatFileObject, CatFilePool, CatFileType};
 use crate::engine::GitEngine;
 use crate::error::{EngineError, EngineErrorKind, EngineResult, cancelled_send};
 use crate::model::{
@@ -34,12 +37,26 @@ use crate::stream::{CommitStream, StreamEvent};
 const OBJECT_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// gix 读引擎（[`crate::open`] 构造；[`GitEngine`] 唯一实现）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GixEngine {
     repo: gix::ThreadSafeRepository,
     /// 发现仓库时传入的路径（供 CLI 校验/日志定位）。
     origin_path: PathBuf,
     info: RepoInfo,
+    /// 长驻 `git cat-file` 子进程池（issue #11）：blob 读取走池（原生 git
+    /// pack 解压 + 免每文件 fork），基础设施故障回退 gix 直读。懒创建，
+    /// 克隆间共享同一实例；一旦创建失败（理论上仅配置非法）永久退回 gix。
+    cat_file: Arc<OnceLock<CatFilePool>>,
+}
+
+impl std::fmt::Debug for GixEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GixEngine")
+            .field("origin_path", &self.origin_path)
+            .field("info", &self.info)
+            .field("cat_file_pool_live", &self.cat_file().live_process_count())
+            .finish()
+    }
 }
 
 impl GixEngine {
@@ -76,11 +93,22 @@ impl GixEngine {
             shallow,
             commit_graph,
         };
-        Ok(Self { repo: tsr, origin_path, info })
+        Ok(Self { repo: tsr, origin_path, info, cat_file: Arc::new(OnceLock::new()) })
     }
 
     fn tl(&self) -> gix::Repository {
         gix::Repository::from(&self.repo)
+    }
+
+    /// 懒创建并共享 cat-file 池（克隆共用同一实例）。
+    fn cat_file(&self) -> &CatFilePool {
+        self.cat_file.get_or_init(|| CatFilePool::open(&self.origin_path))
+    }
+
+    /// 诊断（测试/运维用）：cat-file 池当前存活的子进程 pid 列表。
+    #[doc(hidden)]
+    pub fn cat_file_process_ids(&self) -> Vec<u32> {
+        self.cat_file().process_ids()
     }
 
     fn resolve_tree_id(repo: &gix::Repository, id: ObjectId) -> EngineResult<ObjectId> {
@@ -138,24 +166,43 @@ impl GixEngine {
         // 大小上限保护：超限不解压对象本体（gix 只能整体解码），只透出
         // total_size，把「文件过大」的判断交给 UI/diff-core。
         if total > opts.max_bytes as u64 {
-            return Ok(BlobData {
-                oid,
-                total_size: total,
-                data: Vec::new(),
-                truncated: true,
-                binary: true,
-                text: None,
-            });
+            return Ok(blob_from_parts(oid, total, Vec::new(), true));
         }
         let object = repo
             .find_object(id)
             .map_err(|err| EngineError::wrap(EngineErrorKind::ObjectRead, "decode blob", err))?;
         // blob 已被 BlobOptions.max_bytes 约束（默认 ≤16MiB），clone 开销可控。
-        let data = object.data.clone();
-        let probe = &data[..data.len().min(BINARY_PROBE_BYTES)];
-        let binary = probe.contains(&0u8);
-        let text = (!binary).then(|| String::from_utf8_lossy(&data).into_owned());
-        Ok(BlobData { oid, total_size: total, data, truncated: false, binary, text })
+        Ok(blob_from_parts(oid, total, object.data.clone(), false))
+    }
+
+    /// cat-file 池读 blob：先 `--batch-check` 拿大小（超限不解压内容，与
+    /// gix 路径同语义），未超限再 `--batch` 读全量。
+    fn read_blob_via_pool(
+        pool: &CatFilePool,
+        oid: Oid,
+        opts: BlobOptions,
+    ) -> EngineResult<BlobData> {
+        let request = oid.to_string();
+        let meta: CatFileMeta = pool.check(&request)?;
+        if meta.kind != CatFileType::Blob {
+            return Err(EngineError::new(
+                EngineErrorKind::InvalidInput,
+                "read blob (cat-file)",
+                format!("oid {oid} is a {}, not a blob", meta.kind),
+            ));
+        }
+        if meta.size > opts.max_bytes as u64 {
+            return Ok(blob_from_parts(meta.oid, meta.size, Vec::new(), true));
+        }
+        let obj: CatFileObject = pool.read(&request)?;
+        if obj.meta.size != meta.size {
+            return Err(EngineError::new(
+                EngineErrorKind::ProcessFailed,
+                "read blob (cat-file)",
+                format!("size changed between check and read: {} vs {}", meta.size, obj.meta.size),
+            ));
+        }
+        Ok(blob_from_parts(meta.oid, meta.size, obj.data, false))
     }
 
     fn list_tree_inner(repo: &gix::Repository, id: ObjectId) -> EngineResult<Vec<TreeEntry>> {
@@ -187,6 +234,15 @@ fn map_entry_kind(kind: GixEntryKind) -> EntryKind {
         GixEntryKind::Link => EntryKind::Link,
         GixEntryKind::Commit => EntryKind::Commit,
     }
+}
+
+/// 组装 [`BlobData`]（gix 与 cat-file 池两条读路径共用的收尾：二进制嗅探
+/// 与文本解码；截断时按 git 启发式恒标 binary）。
+pub(crate) fn blob_from_parts(oid: Oid, total_size: u64, data: Vec<u8>, truncated: bool) -> BlobData {
+    let binary = truncated
+        || data[..data.len().min(BINARY_PROBE_BYTES)].contains(&0u8);
+    let text = (!binary).then(|| String::from_utf8_lossy(&data).into_owned());
+    BlobData { oid, total_size, data, truncated, binary, text }
 }
 
 fn signature_from(sig: &gix::actor::SignatureRef<'_>) -> Signature {
@@ -451,6 +507,17 @@ impl GitEngine for GixEngine {
     }
 
     fn read_blob(&self, oid: Oid, opts: BlobOptions) -> EngineResult<BlobData> {
+        // 池路径优先（issue #11）；语义错误（missing/非 blob）原样透出，
+        // 基础设施故障（git 不在 PATH、超时、进程死亡）回退 gix 直读。
+        match Self::read_blob_via_pool(self.cat_file(), oid, opts) {
+            Ok(blob) => return Ok(blob),
+            Err(err)
+                if matches!(err.kind, EngineErrorKind::ObjectMissing | EngineErrorKind::InvalidInput) =>
+            {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
         let repo = self.tl();
         Self::read_blob_inner(&repo, oid.to_gix(), opts)
     }
@@ -463,6 +530,28 @@ impl GitEngine for GixEngine {
     ) -> EngineResult<Option<BlobData>> {
         let repo = self.tl();
         let comps = validate_tree_path(path)?;
+        // 池路径优先（issue #11）：`<oid>:<path>` 一次请求直达 blob，免去
+        // gix 逐层树遍历。路径含 CR/LF 会破坏行协议，此类路径直接走 gix。
+        if !path.contains(['\n', '\r']) {
+            let request = format!("{tree_or_commit}:{path}");
+            let pool = self.cat_file();
+            match pool.check(&request) {
+                Ok(meta) if meta.kind != CatFileType::Blob => return Ok(None),
+                Ok(meta) if meta.size > opts.max_bytes as u64 => {
+                    return Ok(Some(blob_from_parts(meta.oid, meta.size, Vec::new(), true)));
+                }
+                Ok(meta) => {
+                    if let Ok(obj) = pool.read(&request) {
+                        return Ok(Some(blob_from_parts(meta.oid, meta.size, obj.data, false)));
+                    }
+                    // read 阶段基础设施故障 → 落到下方 gix 回退。
+                }
+                // 路径无 blob（目录树解析失败 / gitlink / 不存在）→ None，
+                // 与 gix 路径的 None 语义一致。
+                Err(err) if err.kind == EngineErrorKind::ObjectMissing => return Ok(None),
+                Err(_) => {}
+            }
+        }
         let tree_id = Self::resolve_tree_id(&repo, tree_or_commit.to_gix())?;
         let tree = repo
             .find_tree(tree_id)

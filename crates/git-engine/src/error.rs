@@ -29,6 +29,10 @@ pub enum EngineErrorKind {
     Unsupported,
     /// 参数非法（Oid 解析等）。
     InvalidInput,
+    /// cat-file 池等待句柄或子进程无进展超时（issue #11）。
+    Timeout,
+    /// cat-file 子进程 spawn 失败、意外退出或协议失步（issue #11）。
+    ProcessFailed,
     /// 读取被取消：接收端断开或显式 [`CommitStream::cancel`](crate::CommitStream::cancel)。
     Cancelled,
 }

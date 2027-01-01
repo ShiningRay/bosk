@@ -341,3 +341,28 @@ fn max_count_truncates_stream() {
     let engine_hashes: Vec<String> = rows.iter().map(|r| r.oid.to_string()).collect();
     assert_eq!(engine_hashes, git_head10, "截断窗口内顺序与 git 一致");
 }
+
+/// 空提交（不改文件的机器人/CI 提交）也是行：数量、顺序、元数据与 git
+/// rev-list 逐位一致，topo 性质（子先父后）保持（commit_empty 的真实用例）。
+#[test]
+fn empty_commits_stream_and_match_git() {
+    let f = Fixture::new("empty");
+    f.commit(1, "real 1");
+    for n in 1..=5 {
+        f.commit_empty(10 + n, &format!("empty {n}"));
+    }
+    f.commit(2, "real 2");
+
+    let engine = open(&f.path).expect("open");
+    let rows = read_all(&engine, CommitQuery::default());
+    assert_eq!(rows.len(), 7, "空提交也占一行");
+    assert_eq!(rows[0].subject, "real 2");
+    assert_eq!(rows[1].subject, "empty 5");
+    assert_eq!(rows[6].subject, "real 1");
+
+    let git_hashes = rev_list(&f.path, &[]);
+    let engine_hashes: Vec<String> = rows.iter().map(|r| r.oid.to_string()).collect();
+    assert_eq!(engine_hashes, git_hashes, "含空提交的线性仓序应与 git 一致");
+    assert_children_before_parents(&rows);
+    assert!(rows.last().map(|r| r.parents.is_empty()).unwrap_or(false), "根提交无父");
+}
