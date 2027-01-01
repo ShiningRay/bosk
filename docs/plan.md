@@ -403,6 +403,7 @@ git-client/
 | ⑪ | 设置 / 偏好设置体系（对标主流 Git GUI 竞品设置，2027-01-01 追加） | §10.13 | **v1.0**（配置存储分层 + Preferences 面板 + 竞品设置项落地） |
 | ⑫ | GitHub 内置集成增强（PR 等，2027-01-01 追加） | §10.14 | **v1.0**（认证 + PR 面板/checks/checkout → 评论审核/合并 → 通知与收件箱） |
 | ⑬ | 提交/标签签名（GPG / SSH）与 GitHub Verified 状态（2027-01-01 追加） | §10.15 | **v1.0**（GPG 为主、SSH 同级可选；本地验证 + GitHub 公钥上传/Verified 徽标） |
+| ⑭ | 多身份与仓库级配置（Profiles / 每仓库 SSH key）（2027-01-01 追加） | §10.16 | **v1.0**（身份档案 + 目录/remote 规则绑定 + 每仓 SSH key） |
 
 **术语（全文统一）**：
 - **Workspace**：一个被扫描的根目录（可加载多个）。
@@ -642,6 +643,32 @@ git-client/
 #### 调研来源（2027-01-01）
 
 - [关于印发提交签名验证（GitHub Docs）](https://docs.github.com/zh/authentication/managing-commit-signature-verification/about-commit-signature-verification)；[REST API users (GPG keys / SSH signing keys)](https://docs.github.com/en/rest/users)；[Creating a GPG key](https://docs.github.com/en/rest/users/gpg-keys#create-a-gpg-key-for-the-authenticated-user)；[Creating an SSH signing key](https://docs.github.com/en/enterprise-server@3.23/rest/users/ssh-signing-keys)；[GitKraken Commit Signing](https://support.gitkraken.com/git-workflows-and-extensions/commit-signing-with-gpg/)；[Tower Commit & Tag Signing](https://www.git-tower.com/help/guides/integration/commit-tag-signing/mac)。
+
+### 10.16 多身份与仓库级配置（Profiles / 每仓库 SSH key）（需求⑭，2027-01-01 追加，v1.0）
+
+> 调研来源：Git `git-config` Conditional Includes（`gitdir`/`gitdir/i`/`worktree`/`hasconfig:remote.*.url`）、每仓库 `core.sshCommand` 与 `GIT_SSH_COMMAND`、`~/.ssh/config` Host 别名 + `IdentitiesOnly`、GitKraken Profiles、Fork 仓库级设置、Tower/Tower Profiles、SmartGit named accounts（来源见本节末）。
+
+#### 事实与痛点（已核实）
+
+- **Git 原生手段**：仓库级 `git config --local user.name/user.email`；全局 `includeIf` 条件包含（`gitdir:`/`gitdir/i:`、`worktree:`、`hasconfig:remote.*.url:`（Git 2.36+）、`onbranch:`）；`core.sshCommand` 按仓指定 ssh；`GIT_SSH_COMMAND` 环境变量；`~/.ssh/config` Host 别名 + remote URL 别名（`git@github-work:org/repo.git`）；`credential.useHttpPath` 区分 HTTPS 路径。
+- **关键细节**：`IdentitiesOnly yes`（或 `-o IdentitiesOnly=yes`）必需——否则 ssh-agent 先试的钥匙可能登录为另一个账号；GPG/SSH 签名密钥与提交邮箱不匹配会导致 Verified 失败（接 §10.15）。
+- **竞品**：GitKraken Profiles（身份/集成/标签按 profile 切换，每 profile 1 个 host 账号）；Fork 有仓库级 Settings for This Repository（身份覆盖），但未提供每仓 SSH key 选择（官方建议用 `~/.ssh/config`）；Tower 有 User Profiles + SSH key 关联；SmartGit 有 named accounts。
+
+#### Bosk 方案（定案）
+
+- **IdentityProfile 模型**：`name`（显示名）、`user.name` / `user.email`、`signing`（GPG/SSH 签名配置，接 #69）、`ssh_key`（私钥路径或 agent 标识，可空 = 跟随系统 ssh config/agent）、`host_account`（GitHub/GitLab 账号，接 #65）、`credential_account`（HTTPS 凭据）。
+- **绑定与优先级（高 → 低）**：① **仓库显式绑定**（仓库设置 → Identity，存 `.git/bosk-settings.json`）；② **目录规则**（glob，如 `~/work/**` → work）；③ **remote URL 规则**（匹配 `hasconfig:remote.*.url:` 语义，如 `git@github.com:work-org/**`）；④ 默认 profile。UI 展示「生效身份 + 来源」。
+- **应用方式**：
+  - app 内部 git 子进程：通过 `-c user.name=... -c user.email=... -c core.sshCommand=...` 或 `GIT_SSH_COMMAND` 等环境变量注入——只影响本 app，不动用户配置。
+  - 可选「同步到 git config」（显式开关）：把绑定写成 git 原生 `includeIf` 块（生成 `~/.config/bosk/identities/<profile>.gitconfig` 并在 `~/.gitconfig` 加 `[includeIf "gitdir:..."] path = ...`）或 repo-local `git config --local`；写前展示将修改的键值，可撤销；**绝不静默修改用户全局配置**。
+- **每仓库 SSH key**：profile 指定 key 时生成 `core.sshCommand = ssh -i <key> -o IdentitiesOnly=yes`（或 `GIT_SSH_COMMAND`）；未指定则尊重 `~/.ssh/config` 与 agent；检测 key 权限（600/700）、缺失 key、host key 校验；`ssh -G <host>` 展示实际生效配置；HTTPS 凭据按 profile 选账号（`credential.useHttpPath` / 凭据助手 §6.2）。
+- **UI**：Preferences → Identities（profile 管理，接 #63）；仓库设置 → Identity（生效身份 / 绑定覆盖 / 来源）；窗口标签/状态栏显示当前 identity；新克隆或打开仓库时按目录与 remote 规则自动套用并提示。
+- **安全**：不存私钥/passphrase（只存 key 路径，私钥/口令留 ssh-agent）；settings JSON 不含 key 内容；改 global gitconfig 必须用户显式确认。
+- **验收**：双 profile（work / personal）；`~/work/**` 下新仓提交身份与 push 使用的 SSH key 为 work，personal 仓不受影响；显式仓库绑定可覆盖目录规则；remote URL 规则对任意路径克隆的仓生效；`git config --show-origin` 与 app 显示一致；未开启同步时不改变终端行为。
+
+#### 调研来源（2027-01-01）
+
+- [git-config Conditional Includes](https://git-scm.com/docs/git-config#_conditional_includes)；[Core.sshCommand / IdentitiesOnly 实践](https://github.com/The-DevOps-Daily/devops-daily/blob/9104dd1abdd130ee23ff56328a0a32e20a325809/content/posts/specify-private-ssh-key-for-git-commands.md)；[GitKraken Desktop Preferences（Profiles）](https://support.gitkraken.com/gitkraken-desktop/preferences/)；[Fork Tracker #250 Let people select SSH key](https://github.com/fork-dev/Tracker/issues/250)；[Tower Commit & Tag Signing](https://www.git-tower.com/help/guides/integration/commit-tag-signing/mac)；[Accounts and integrations across Git clients](https://www.git-skills.dev/git-clients/general/integrations/)。
 
 ## 附录：核实来源索引（2027-01-01 实际读取）
 
