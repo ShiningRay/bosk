@@ -16,6 +16,7 @@
 ## 状态
 
 🚧 规划与设计阶段。技术栈：Rust + GPUI / GPUI Kit。
+📄 规划与设计文档（中文）：[docs/plan.md](docs/plan.md)
 
 ## License
 
