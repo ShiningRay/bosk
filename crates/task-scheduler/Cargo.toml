@@ -1,0 +1,14 @@
+[package]
+name = "task-scheduler"
+description = "Bosk Phase 1 task scheduler: worker pool + cancellable handles + priority queue + panic isolation + throttled UI notifier (docs/plan.md §6.1, issue #14)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# 零第三方依赖（docs/plan.md §6.1：优先 std 线程池 + channel，零新依赖；
+# 未引入 tokio/smol，因此也无需任何 `=` 精确锁定的运行时依赖）。
+[dependencies]
+
+[dev-dependencies]
+# （无：测试全部使用 std + 真实线程/真实子进程，不引入 mock。）
