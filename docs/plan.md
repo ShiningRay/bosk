@@ -398,6 +398,7 @@ git-client/
 | ⑥ | 配置 AI 快速冲突合并 | §10.6 | **v1.1**（依赖冲突面板与 provider 安全设计） |
 | ⑦ | AI 自动填写 Commit 信息（2027-01-01 追加） | §10.7 | **v1.1**（复用 §10.6 的 provider / keychain / 同意 / 脱敏设施，工期 +1 周） |
 | ⑧ | 从系统拖拽文件夹到应用上打开（2027-01-01 追加） | §10.10 | **v1.0**（仓库目录直接开标签；非仓库目录交 §10.2 扫描） |
+| ⑨ | 定时更新仓库 + 推送时远端有更新自动 rebase/merge（2027-01-01 追加） | §10.11 | **v1.0**（复用 §10.5 状态机与 §10.4 Operation；定时默认 fetch-only，推送自动同步默认 rebase） |
 
 **术语（全文统一）**：
 - **Workspace**：一个被扫描的根目录（可加载多个）。
@@ -496,6 +497,25 @@ git-client/
 - **GPUI 实现要点（已核实）**：GPUI 0.3 / gpui-kit 1.2 通过 `on_drop` + `ExternalPaths` 派发系统文件拖放（`gpui::FileDropEvent::{Entered, Pending, Submit, Exited}`，`ExternalPaths::paths()` 返回绝对路径）；`drag_over::<ExternalPaths>` 做悬停高亮（gpui-kit issue #3715 官方确认无需额外 Kit API）。Wayland 经 `FILE_LIST_MIME_TYPE` 支持（§8 R2 平台风险）。
 - **边界与安全**：拖入路径只作为数据，不自动执行任何内容；扫描/统计在后台线程（§6.1 任务调度）不阻塞 UI；超大目录受 §10.2 剪枝与深度约束。
 - **验收**：macOS Finder 与 Windows Explorer 真机拖入仓库文件夹 → 打开为标签；拖入含仓库的父目录 → 经扫描列出；悬停高亮与错误提示可见；不存在路径/非 Unicode 路径给出清晰错误不崩溃。
+
+### 10.11 定时更新仓库与推送自动同步（需求⑨，2027-01-01 追加，v1.0）
+
+#### A. 定时更新（Scheduled Update）
+
+- **配置**：全局默认（间隔 + 动作 + 策略）与仓库级覆盖（启用/禁用、自定义间隔/策略）；间隔预设 5/15/30/60 分钟 + 自定义值；配置持久化到应用数据目录 JSON（§10.8 设置存储）。调度落点：`crates/batch-engine` 调度器 + `viewmodels` 状态/配置。
+- **调度**：后台调度器（§6.1 任务调度，应用运行期间常驻）；到点时多仓库**错峰（stagger）**避免 fetch 风暴；机器休眠/唤醒后按上次更新时间补算或顺延；共享 gitdir 锁（§10.9 红线 4）与全局并发信号量。
+- **动作（默认最安全）**：`fetch`（默认，只更新远端引用，不改工作区）；可选「fetch 后按策略同步」= 复用 §10.5 Quick Sync 守护状态机（dirty → stash → pull --rebase → push → stash pop；冲突分支不 pop，交冲突面板）。
+- **跳过与退避**：进行中的 rebase/merge/cherry-pick、无 remote/upstream、dirty（按策略跳过并标注或自动 stash）；网络失败退避重试（如 30s → 2min → 5min，不刷屏）；离线状态。
+- **结果与反馈**：每仓库状态行显示「上次更新：时间 / 结果（updated N commits、up to date、skipped 原因、failed 原因）」；可选系统通知汇总（N 个仓库有新提交）。
+- **安全**：定时任务仅 fetch / 快进 / Quick Sync 序列；绝不 force、绝不删除；凭据交互走 §6.2 凭据助手（每主机一次弹窗、`GIT_TERMINAL_PROMPT=0`）；绝不 `--no-verify`。
+
+#### B. 推送时远端有更新 → 自动 rebase / merge
+
+- **触发**：push 被拒（non-fast-forward / 远端领先），或可选「推送前先 fetch 对比」；策略可配置：`自动 rebase`（默认）/ `自动 merge` / `询问` / `不自动（仅报错）`，可按仓库覆盖。
+- **流程**：fetch → 远端领先 → 按策略 rebase 或 merge → 成功 → 重试 push（最多 2 次，对齐 §10.5）；冲突 → 停止并转冲突面板（§10.6 / 冲突解决器），绝不自动 add/continue/force；用户解决冲突后由用户触发继续与重试 push（v1 手动）。
+- **安全红线（§10.9 补充）**：自动 rebase/merge 永不 force-push（`--force-with-lease` 需显式仓库开关）；不跳过 hooks；若 rebase 会重写已存在于远端的历史（本地含已被推送的提交）则改为提示不自动执行。
+- **与 Quick Sync / 批量引擎的关系**：push 自动分解复用 §10.4 Operation 与 §10.5 守护状态机；结果分类同 §10.5（synced / fast-forwarded / rebased / conflict / skipped-dirty / auth-failed）。
+- **验收**：本地 bare 远端集成测试——push 被拒后自动 rebase 成功推送（远端线性历史）、merge 策略产生 merge commit、冲突时停止不推送、策略「不自动」保留原失败提示；定时器测试（可注入时钟）：间隔调度、stagger、dirty 跳过、失败退避；配置读写 roundtrip。
 
 ## 附录：核实来源索引（2027-01-01 实际读取）
 
