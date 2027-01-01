@@ -716,8 +716,9 @@ enum ReaderMsg {
 /// 的包装进程：直接 kill 只灭包装层，真 git 持有管道继续存活——kill/超时/
 /// shutdown 全部失效。绕开包装层后 `Child::id()` 即真 worker pid，kill 与
 /// Job 都作用在工作进程上。任一步失败返回 `None`（回退用配置的入口）。
+/// status 路径（`crate::status`）同样复用本函数，保持子进程树行为一致。
 #[cfg(windows)]
-fn resolve_direct_git(git_binary: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_direct_git(git_binary: &str) -> Option<PathBuf> {
     let out = Command::new(git_binary).arg("--exec-path").output().ok()?;
     if !out.status.success() {
         return None;

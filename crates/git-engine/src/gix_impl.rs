@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc};
 use std::thread;
@@ -31,6 +31,7 @@ use crate::model::{
     CommitRow, EntryKind, HeadInfo, Oid, RefDecoration, RefInfo, RefKind, RepoInfo, Signature,
     TreeEntry,
 };
+use crate::status::{StatusEntry, StatusImpl};
 use crate::stream::{CommitStream, StreamEvent};
 
 /// walk 期间的对象缓存（ByCommitTime 排序下提交会重复访问，gix 文档建议）。
@@ -47,6 +48,9 @@ pub struct GixEngine {
     /// pack 解压 + 免每文件 fork），基础设施故障回退 gix 直读。懒创建，
     /// 克隆间共享同一实例；一旦创建失败（理论上仅配置非法）永久退回 gix。
     cat_file: Arc<OnceLock<CatFilePool>>,
+    /// 最近一次 status 扫描使用的后端（issue #12 配置切换的可观测证据，
+    /// 测试/诊断用）。None = 尚未调用；Arc 内共享使 Clone 语义保持一致。
+    last_status_backend: Arc<AtomicU8>,
 }
 
 impl std::fmt::Debug for GixEngine {
@@ -93,11 +97,28 @@ impl GixEngine {
             shallow,
             commit_graph,
         };
-        Ok(Self { repo: tsr, origin_path, info, cat_file: Arc::new(OnceLock::new()) })
+        Ok(Self {
+            repo: tsr,
+            origin_path,
+            info,
+            cat_file: Arc::new(OnceLock::new()),
+            last_status_backend: Arc::new(AtomicU8::new(0)),
+        })
     }
 
     fn tl(&self) -> gix::Repository {
         gix::Repository::from(&self.repo)
+    }
+
+    /// 诊断（测试/运维用）：最近一次 [`GitEngine::status_with`] 实际使用的
+    /// 后端——配置切换是否生效的可观测证据；尚未调用过 status 时为 `None`。
+    #[doc(hidden)]
+    pub fn status_backend_last_used(&self) -> Option<StatusImpl> {
+        match self.last_status_backend.load(Ordering::Relaxed) {
+            1 => Some(StatusImpl::Gix),
+            2 => Some(StatusImpl::GitCli),
+            _ => None,
+        }
     }
 
     /// 懒创建并共享 cat-file 池（克隆共用同一实例）。
@@ -582,6 +603,22 @@ impl GitEngine for GixEngine {
             .unwrap_or(None)
             .filter(|graph| graph.generation_numbers_available())
             .and_then(|graph| graph.iter_commits().map(|commit| commit.generation()).max()))
+    }
+
+    fn status_with(&self, backend: StatusImpl) -> EngineResult<Vec<StatusEntry>> {
+        self.last_status_backend.store(
+            match backend {
+                StatusImpl::Gix => 1,
+                StatusImpl::GitCli => 2,
+            },
+            Ordering::Relaxed,
+        );
+        match backend {
+            // 进程内 gix status 平台：HEAD 树 vs index 与 index vs worktree。
+            StatusImpl::Gix => crate::status::status_via_gix(&self.repo),
+            // 系统 git CLI porcelain v2（复用 cat-file 的真 git 直连解析）。
+            StatusImpl::GitCli => crate::status::status_via_cli(&self.origin_path),
+        }
     }
 }
 
