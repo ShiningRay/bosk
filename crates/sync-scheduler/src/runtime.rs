@@ -21,10 +21,12 @@ use std::time::Duration;
 use task_scheduler::{CancelToken, Priority, Scheduler};
 
 use crate::clock::{Clock, SystemClock, TimestampMs};
-use crate::config::{FetchScheduleConfig, ScheduleStore};
+use crate::config::{FetchScheduleConfig, ScheduleAction, ScheduleStore};
 use crate::core::{DispatchTask, ScheduleCore, SchedulerOptions};
-use crate::driver::{AlwaysOnline, Connectivity, FetchDriver, GitFetchDriver};
-use crate::status::{FailureReason, FetchOutcome, FetchStatus};
+use crate::driver::{
+    AlwaysOnline, BatchQuickSyncDriver, Connectivity, FetchDriver, GitFetchDriver, QuickSyncDriver,
+};
+use crate::status::{FailureReason, FetchStatus, UpdateOutcome, UpdateStatus};
 
 /// 状态变化回调（在计时线程或调用 `set_config`/`set_repos` 的线程上触发；
 /// 实现应快速、非阻塞，例如转发 UI 刷新）。
@@ -32,7 +34,7 @@ pub type StatusCallback = Arc<dyn Fn(&FetchStatus) + Send + Sync>;
 
 struct Completion {
     attempt_id: u64,
-    outcome: FetchOutcome,
+    outcome: UpdateOutcome,
     finished_at_ms: TimestampMs,
 }
 
@@ -49,6 +51,7 @@ pub struct SyncSchedulerBuilder {
     options: SchedulerOptions,
     clock: Arc<dyn Clock>,
     driver: Arc<dyn FetchDriver>,
+    sync_driver: Arc<dyn QuickSyncDriver>,
     connectivity: Arc<dyn Connectivity>,
     store: Option<ScheduleStore>,
     on_status: Option<StatusCallback>,
@@ -69,6 +72,7 @@ impl SyncSchedulerBuilder {
             options: SchedulerOptions::default(),
             clock: Arc::new(SystemClock),
             driver: Arc::new(GitFetchDriver::new()),
+            sync_driver: Arc::new(BatchQuickSyncDriver::new()),
             connectivity: Arc::new(AlwaysOnline),
             store: None,
             on_status: None,
@@ -102,6 +106,12 @@ impl SyncSchedulerBuilder {
     /// 注入 fetch 驱动（测试用脚本化驱动；默认 [`GitFetchDriver`]）。
     pub fn driver(mut self, driver: Arc<dyn FetchDriver>) -> Self {
         self.driver = driver;
+        self
+    }
+
+    /// 注入 Quick Sync 驱动（测试用脚本化驱动；默认复用 batch-engine）。
+    pub fn sync_driver(mut self, sync_driver: Arc<dyn QuickSyncDriver>) -> Self {
+        self.sync_driver = sync_driver;
         self
     }
 
@@ -142,6 +152,7 @@ impl SyncSchedulerBuilder {
             let core = core.clone();
             let clock = self.clock.clone();
             let driver = self.driver.clone();
+            let sync_driver = self.sync_driver.clone();
             let connectivity = self.connectivity.clone();
             let workers = workers.clone();
             let store = self.store.clone();
@@ -157,6 +168,7 @@ impl SyncSchedulerBuilder {
                             core,
                             clock,
                             driver,
+                            sync_driver,
                             connectivity,
                             workers,
                             tx: tx_for_timer,
@@ -227,6 +239,18 @@ impl SyncScheduler {
     pub fn status(&self, repo: &Path) -> Option<FetchStatus> {
         let core = self.lock_core();
         core.status_for(repo)
+    }
+
+    /// 全部仓库定时更新状态快照（按仓库 key 排序）。
+    pub fn update_statuses(&self) -> Vec<UpdateStatus> {
+        let core = self.lock_core();
+        core.update_statuses()
+    }
+
+    /// 单仓库定时更新状态快照。
+    pub fn update_status(&self, repo: &Path) -> Option<UpdateStatus> {
+        let core = self.lock_core();
+        core.update_status_for(repo)
     }
 
     /// 替换配置；若配置了 [`ScheduleStore`]，同步写回 `fetch-schedule.json`。
@@ -305,6 +329,11 @@ impl SyncScheduler {
         self.store.as_ref().map(ScheduleStore::status_path)
     }
 
+    /// 定时更新状态文件路径（若配置了存储）。
+    pub fn update_status_path(&self) -> Option<PathBuf> {
+        self.store.as_ref().map(ScheduleStore::update_status_path)
+    }
+
     fn lock_core(&self) -> std::sync::MutexGuard<'_, ScheduleCore> {
         self.core
             .lock()
@@ -322,6 +351,7 @@ struct TimerContext {
     core: Arc<Mutex<ScheduleCore>>,
     clock: Arc<dyn Clock>,
     driver: Arc<dyn FetchDriver>,
+    sync_driver: Arc<dyn QuickSyncDriver>,
     connectivity: Arc<dyn Connectivity>,
     workers: Arc<Scheduler>,
     tx: Sender<Control>,
@@ -384,7 +414,7 @@ fn timer_loop(context: TimerContext, rx: Receiver<Control>) {
             );
         }
         for task in dispatches {
-            spawn_fetch(&context, task);
+            spawn_task(&context, task);
         }
 
         let wait_ms = match next_wake {
@@ -404,22 +434,27 @@ fn timer_loop(context: TimerContext, rx: Receiver<Control>) {
     }
 }
 
-fn spawn_fetch(context: &TimerContext, task: DispatchTask) {
+fn spawn_task(context: &TimerContext, task: DispatchTask) {
     let driver = context.driver.clone();
+    let sync_driver = context.sync_driver.clone();
     let clock = context.clock.clone();
     let cancel = context.cancel.clone();
     let tx = context.tx.clone();
     let attempt_id = task.attempt_id;
     let request = task.request;
+    let action = task.action;
     let handle = context
         .workers
         .spawn(Priority::Background, move |_pool_token| {
             let outcome = if cancel.is_cancelled() {
-                FetchOutcome::Failed(FailureReason::cancelled())
+                UpdateOutcome::Failed(FailureReason::cancelled())
             } else {
-                match catch_unwind(AssertUnwindSafe(|| driver.fetch(&request, &cancel))) {
+                match catch_unwind(AssertUnwindSafe(|| match action {
+                    ScheduleAction::FetchOnly => driver.update(&request, &cancel),
+                    ScheduleAction::QuickSync => sync_driver.quick_sync(&request, &cancel),
+                })) {
                     Ok(outcome) => outcome,
-                    Err(_) => FetchOutcome::Failed(FailureReason::other("fetch driver panicked")),
+                    Err(_) => UpdateOutcome::Failed(FailureReason::other("update driver panicked")),
                 }
             };
             let finished_at_ms = clock.now_ms();
@@ -435,11 +470,12 @@ fn spawn_fetch(context: &TimerContext, task: DispatchTask) {
 fn apply_completion(context: &TimerContext, completion: Completion) {
     let status = {
         let mut core = lock_core(&context.core);
-        core.complete(
+        let update = core.complete_update(
             completion.attempt_id,
             completion.outcome,
             completion.finished_at_ms,
-        )
+        );
+        update.and_then(|update| core.status_for(&update.repo))
     };
     let Some(status) = status else {
         return;
@@ -472,6 +508,11 @@ fn persist_status(
         core.statuses()
     };
     let _ = store.save_status(&statuses, Some(saved_at_ms));
+    let updates = {
+        let core = lock_core(core);
+        core.update_statuses()
+    };
+    let _ = store.save_update_status(&updates, Some(saved_at_ms));
 }
 
 fn lock_core(core: &Arc<Mutex<ScheduleCore>>) -> std::sync::MutexGuard<'_, ScheduleCore> {

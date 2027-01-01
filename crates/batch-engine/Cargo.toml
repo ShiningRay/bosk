@@ -16,6 +16,8 @@ publish.workspace = true
 git-engine = { path = "../git-engine" }
 task-scheduler = { path = "../task-scheduler" }
 workspace-scan = { path = "../workspace-scan" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.158"
 
 [dev-dependencies]
 # （无：测试全部使用 std + 真实 git CLI / 本地 bare 远端 / 回环 HTTP 服务。）

@@ -35,6 +35,7 @@ fn config(interval: Interval, auto_prune: bool) -> FetchScheduleConfig {
         interval,
         auto_prune,
         remotes: Vec::new(),
+        action: sync_scheduler::ScheduleAction::FetchOnly,
     })
 }
 

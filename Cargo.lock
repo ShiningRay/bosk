@@ -738,6 +738,8 @@ name = "batch-engine"
 version = "0.1.0"
 dependencies = [
  "git-engine",
+ "serde",
+ "serde_json",
  "task-scheduler",
  "workspace-scan",
 ]
@@ -8060,6 +8062,7 @@ dependencies = [
 name = "sync-scheduler"
 version = "0.1.0"
 dependencies = [
+ "batch-engine",
  "git-engine",
  "serde",
  "serde_json",

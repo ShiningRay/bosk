@@ -1,24 +1,34 @@
-//! 定时 fetch 配置模型与持久化（docs/plan.md §10.12「配置」）。
+//! 定时 fetch / 定时更新配置模型与持久化（docs/plan.md §10.12「配置」与
+//! §10.11 A「定时更新」）。
 //!
 //! 文件形态：`<state-dir>/fetch-schedule.json`（默认平台应用数据目录下的
 //! `bosk/`，与 ui-workbench 的 `default_state_dir` 保持一致）：
 //! ```json
 //! {
-//!   "version": 1,
+//!   "version": 2,
 //!   "global": {
 //!     "enabled": true,
 //!     "interval": 900,
 //!     "auto_prune": false,
-//!     "remotes": []
+//!     "remotes": [],
+//!     "action": "fetch_only"
 //!   },
 //!   "repos": {
-//!     "C:/work/repo": { "enabled": true, "interval": 300, "auto_prune": true }
+//!     "C:/work/repo": {
+//!       "enabled": true,
+//!       "interval": 300,
+//!       "auto_prune": true,
+//!       "action": "quick_sync"
+//!     }
 //!   }
 //! }
 //! ```
 //! `interval` 单位为秒：5/15/30/60 分钟预设即 300/900/1800/3600，其余值
 //! 视为自定义秒数。缺失、JSON 损坏或版本不匹配均回退默认配置并报告
 //! [`ConfigLoadIssue`]，不 panic。
+//!
+//! 向后兼容 #61（schema 版本 1）：旧文件缺少 `action` 字段时按默认
+//! `FetchOnly` 补齐，加载后版本号归一到当前 [`CONFIG_VERSION`]。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -30,10 +40,15 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::clock::TimestampMs;
-use crate::status::{FetchStatus, PersistedStatusFile, STATUS_VERSION};
+use crate::status::{
+    FetchStatus, PersistedStatusFile, PersistedUpdateStatusFile, STATUS_VERSION,
+    UPDATE_STATUS_FILE_NAME, UPDATE_STATUS_VERSION, UpdateStatus,
+};
 
 /// 配置 schema 版本；不匹配则视为不可用并回退默认。
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
+/// 仍可加载并自动升级的旧 schema 版本（#61 的版本 1）。
+pub const LEGACY_CONFIG_VERSIONS: [u32; 1] = [1];
 /// 配置文件名称（位于 `<state-dir>/`）。
 pub const SCHEDULE_FILE_NAME: &str = "fetch-schedule.json";
 /// 可选状态文件名称（位于 `<state-dir>/`）。
@@ -42,6 +57,34 @@ pub const STATUS_FILE_NAME: &str = "fetch-status.json";
 pub const PRESET_INTERVALS_MINUTES: [u64; 4] = [5, 15, 30, 60];
 /// 默认全局间隔（分钟）。
 pub const DEFAULT_INTERVAL_MINUTES: u64 = 15;
+
+/// 定时更新到点执行的动作（docs/plan.md §10.11 A「动作」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleAction {
+    /// 默认（最安全）：只 `git fetch --all --prune`，只更新远端引用，不改工作区。
+    #[default]
+    FetchOnly,
+    /// 到点后复用 batch-engine 的 Quick Sync 守护状态机（dirty → 命名 stash →
+    /// pull --rebase → 仅领先才 push → stash pop；冲突不 pop，标 Conflict）。
+    QuickSync,
+}
+
+impl ScheduleAction {
+    /// 稳定短标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FetchOnly => "fetch-only",
+            Self::QuickSync => "quick-sync",
+        }
+    }
+}
+
+impl fmt::Display for ScheduleAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
 
 /// 非法间隔（0 秒）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +212,9 @@ pub struct GlobalSchedule {
     pub auto_prune: bool,
     /// 可选 remote 白名单；空 = `--all`（抓取全部 remote）。
     pub remotes: Vec<String>,
+    /// 到点动作（默认 `FetchOnly`：只 fetch，不改工作区）。
+    #[serde(default)]
+    pub action: ScheduleAction,
 }
 
 impl Default for GlobalSchedule {
@@ -178,6 +224,7 @@ impl Default for GlobalSchedule {
             interval: Interval::DEFAULT,
             auto_prune: false,
             remotes: Vec::new(),
+            action: ScheduleAction::FetchOnly,
         }
     }
 }
@@ -197,6 +244,9 @@ pub struct RepoOverride {
     /// 覆盖全局 remote 白名单（`Some(vec![])` 等价于全部 remote）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remotes: Option<Vec<String>>,
+    /// 覆盖全局动作（`FetchOnly` / `QuickSync`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ScheduleAction>,
 }
 
 impl RepoOverride {
@@ -206,6 +256,7 @@ impl RepoOverride {
             && self.interval.is_none()
             && self.auto_prune.is_none()
             && self.remotes.is_none()
+            && self.action.is_none()
     }
 }
 
@@ -243,6 +294,8 @@ pub struct ResolvedPolicy {
     pub auto_prune: bool,
     /// 最终 remote 白名单（空 = `--all`）。
     pub remotes: Vec<String>,
+    /// 最终动作。
+    pub action: ScheduleAction,
 }
 
 impl FetchScheduleConfig {
@@ -310,6 +363,9 @@ impl FetchScheduleConfig {
             remotes: repo_override
                 .and_then(|o| o.remotes.clone())
                 .unwrap_or_else(|| self.global.remotes.clone()),
+            action: repo_override
+                .and_then(|o| o.action)
+                .unwrap_or(self.global.action),
         }
     }
 }
@@ -445,6 +501,11 @@ impl ScheduleStore {
         self.state_dir.join(STATUS_FILE_NAME)
     }
 
+    /// 定时更新状态文件完整路径（`<state-dir>/update-status.json`）。
+    pub fn update_status_path(&self) -> PathBuf {
+        self.state_dir.join(UPDATE_STATUS_FILE_NAME)
+    }
+
     /// 加载配置：缺失 / 损坏 / 版本不匹配 / I/O 失败均回退默认并给出
     /// [`ConfigLoadIssue`]，不 panic。
     pub fn load(&self) -> LoadedConfig {
@@ -464,10 +525,16 @@ impl ScheduleStore {
             }
         };
         match serde_json::from_str::<FetchScheduleConfig>(&text) {
-            Ok(config) if config.version == CONFIG_VERSION => LoadedConfig {
-                config,
-                issue: None,
-            },
+            Ok(mut config)
+                if config.version == CONFIG_VERSION
+                    || LEGACY_CONFIG_VERSIONS.contains(&config.version) =>
+            {
+                config.version = CONFIG_VERSION;
+                LoadedConfig {
+                    config,
+                    issue: None,
+                }
+            }
             Ok(config) => LoadedConfig {
                 config: FetchScheduleConfig::default(),
                 issue: Some(ConfigLoadIssue::UnsupportedVersion(config.version)),
@@ -512,6 +579,35 @@ impl ScheduleStore {
     /// 读取状态快照；文件不存在返回 `Ok(None)`，损坏返回 `InvalidData`。
     pub fn load_status(&self) -> io::Result<Option<PersistedStatusFile>> {
         let text = match fs::read_to_string(self.status_path()) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    /// 写入可选的定时更新状态快照（`update-status.json`）。
+    pub fn save_update_status(
+        &self,
+        statuses: &[UpdateStatus],
+        saved_at_ms: Option<TimestampMs>,
+    ) -> io::Result<()> {
+        fs::create_dir_all(&self.state_dir)?;
+        let file = PersistedUpdateStatusFile {
+            version: UPDATE_STATUS_VERSION,
+            saved_at_ms,
+            repos: statuses.to_vec(),
+        };
+        let text = serde_json::to_string_pretty(&file)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        atomic_write(&self.update_status_path(), text.as_bytes())
+    }
+
+    /// 读取定时更新状态快照；文件不存在返回 `Ok(None)`，损坏返回 `InvalidData`。
+    pub fn load_update_status(&self) -> io::Result<Option<PersistedUpdateStatusFile>> {
+        let text = match fs::read_to_string(self.update_status_path()) {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),

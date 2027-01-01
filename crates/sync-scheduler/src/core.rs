@@ -27,9 +27,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::clock::TimestampMs;
-use crate::config::{FetchScheduleConfig, Interval, repo_key};
+use crate::config::{FetchScheduleConfig, Interval, ScheduleAction, repo_key};
 use crate::driver::FetchRequest;
-use crate::status::{FetchOutcome, FetchStatus, SkipReason};
+use crate::status::{FetchOutcome, FetchStatus, SkipReason, UpdateOutcome, UpdateStatus};
 
 /// 网络失败退避序列（毫秒）：30s → 2min → 5min，封顶 5min。
 pub const BACKOFF_MS: [TimestampMs; 3] = [30_000, 120_000, 300_000];
@@ -200,6 +200,8 @@ pub struct DispatchTask {
     pub scheduled_due_ms: TimestampMs,
     /// 实际派发时间（tick 的 `now_ms`）。
     pub dispatched_at_ms: TimestampMs,
+    /// 本次到点动作（`FetchOnly` 走 fetch 驱动；`QuickSync` 走 Quick Sync 状态机）。
+    pub action: ScheduleAction,
 }
 
 /// 一次 [`ScheduleCore::tick`] 的产出。
@@ -209,6 +211,8 @@ pub struct TickResult {
     pub dispatches: Vec<DispatchTask>,
     /// 本 tick 内直接更新的状态（离线跳过、时钟跳跃重排等），供回调/持久化。
     pub status_updates: Vec<FetchStatus>,
+    /// 与 `status_updates` 对应的定时更新状态快照。
+    pub update_status_updates: Vec<UpdateStatus>,
 }
 
 #[derive(Debug)]
@@ -220,6 +224,7 @@ struct RepoState {
     next_due_ms: Option<TimestampMs>,
     in_flight: Option<u64>,
     status: FetchStatus,
+    update_status: UpdateStatus,
 }
 
 /// 确定性调度核（见模块文档）。
@@ -275,12 +280,25 @@ impl ScheduleCore {
                 state.layout = resolve_repo_layout(&path);
                 state.status.repo = state.layout.repo.clone();
                 state.status.gitdir = state.layout.gitdir.clone();
+                state.update_status.repo = state.layout.repo.clone();
+                state.update_status.gitdir = state.layout.gitdir.clone();
                 next_repos.push(state);
             } else {
                 let layout = resolve_repo_layout(&path);
+                let action = self.config.resolve_key(&key).action;
                 let status = FetchStatus {
                     repo: layout.repo.clone(),
                     gitdir: layout.gitdir.clone(),
+                    last_attempt_at: None,
+                    last_success_at: None,
+                    outcome: None,
+                    next_due: None,
+                    consecutive_failures: 0,
+                };
+                let update_status = UpdateStatus {
+                    repo: layout.repo.clone(),
+                    gitdir: layout.gitdir.clone(),
+                    action,
                     last_attempt_at: None,
                     last_success_at: None,
                     outcome: None,
@@ -295,6 +313,7 @@ impl ScheduleCore {
                     next_due_ms: None,
                     in_flight: None,
                     status,
+                    update_status,
                 });
             }
         }
@@ -331,6 +350,23 @@ impl ScheduleCore {
             .iter()
             .find(|state| keys_match(&state.key, &key))
             .map(|state| state.status.clone())
+    }
+
+    /// 所有仓库定时更新状态快照（按仓库 key 排序）。
+    pub fn update_statuses(&self) -> Vec<UpdateStatus> {
+        self.repos
+            .iter()
+            .map(|repo| repo.update_status.clone())
+            .collect()
+    }
+
+    /// 单个仓库定时更新状态快照。
+    pub fn update_status_for(&self, repo: &Path) -> Option<UpdateStatus> {
+        let key = repo_key(repo);
+        self.repos
+            .iter()
+            .find(|state| keys_match(&state.key, &key))
+            .map(|state| state.update_status.clone())
     }
 
     /// 下一次需要唤醒的时间（无 in-flight 时取所有已启用仓库的最小 due；
@@ -389,9 +425,10 @@ impl ScheduleCore {
                 continue;
             }
             if !online {
-                let status =
-                    self.apply_outcome(index, FetchOutcome::Skipped(SkipReason::Offline), now_ms);
-                result.status_updates.push(status);
+                let update =
+                    self.apply_outcome(index, UpdateOutcome::Skipped(SkipReason::Offline), now_ms);
+                result.status_updates.push(update.to_fetch_status());
+                result.update_status_updates.push(update);
                 continue;
             }
             if in_flight >= self.options.max_concurrency {
@@ -419,6 +456,7 @@ impl ScheduleCore {
                 request,
                 scheduled_due_ms: due_ms,
                 dispatched_at_ms: now_ms,
+                action: policy.action,
             });
         }
         result
@@ -432,6 +470,22 @@ impl ScheduleCore {
         outcome: FetchOutcome,
         now_ms: TimestampMs,
     ) -> Option<FetchStatus> {
+        self.complete_update(
+            attempt_id,
+            UpdateOutcome::from_fetch_outcome(outcome),
+            now_ms,
+        )
+        .map(|update| update.to_fetch_status())
+    }
+
+    /// 回灌一次到点更新（fetch / QuickSync 统一结果）。返回更新后的
+    /// [`UpdateStatus`]；未知/已移除的 attempt 返回 `None`。
+    pub fn complete_update(
+        &mut self,
+        attempt_id: u64,
+        outcome: UpdateOutcome,
+        now_ms: TimestampMs,
+    ) -> Option<UpdateStatus> {
         let index = self
             .repos
             .iter()
@@ -443,52 +497,79 @@ impl ScheduleCore {
     fn apply_outcome(
         &mut self,
         index: usize,
-        outcome: FetchOutcome,
+        outcome: UpdateOutcome,
         now_ms: TimestampMs,
-    ) -> FetchStatus {
+    ) -> UpdateStatus {
         let key = self.repos[index].key.clone();
         let anchor_ms = self.repos[index].anchor_ms;
         let offset_ms = self.repos[index].offset_ms;
         let policy = self.config.resolve_key(&key);
         let interval_ms = policy.interval.as_millis().max(1);
         let outcome = outcome.redacted();
-        let mut status = self.repos[index].status.clone();
-        status.last_attempt_at = Some(now_ms);
-        status.outcome = Some(outcome.clone());
+        let mut update = self.repos[index].update_status.clone();
+        update.action = policy.action;
+        update.last_attempt_at = Some(now_ms);
         let next_due = match &outcome {
-            FetchOutcome::Updated | FetchOutcome::UpToDate => {
-                status.last_success_at = Some(now_ms);
-                status.consecutive_failures = 0;
+            UpdateOutcome::Updated(_)
+            | UpdateOutcome::UpToDate
+            | UpdateOutcome::Synced
+            | UpdateOutcome::Rebased => {
+                update.last_success_at = Some(now_ms);
+                update.consecutive_failures = 0;
                 if policy.enabled {
                     Some(next_grid_after(anchor_ms, offset_ms, interval_ms, now_ms))
                 } else {
                     None
                 }
             }
-            FetchOutcome::Skipped(SkipReason::NoRemote) => {
-                // 无 remote 不是网络失败：不进入退避，按正常网格再探测。
-                status.consecutive_failures = 0;
+            UpdateOutcome::Skipped(
+                SkipReason::NoRemote
+                | SkipReason::NoUpstream
+                | SkipReason::InProgress
+                | SkipReason::Dirty
+                | SkipReason::Precheck,
+            ) => {
+                // 无 remote / 无 upstream / 进行中操作不是网络失败：不进入退避，
+                // 按正常网格再探测。
+                update.consecutive_failures = 0;
                 if policy.enabled {
                     Some(next_grid_after(anchor_ms, offset_ms, interval_ms, now_ms))
                 } else {
                     None
                 }
             }
-            FetchOutcome::Skipped(SkipReason::Disabled) => None,
-            FetchOutcome::Skipped(SkipReason::Offline) | FetchOutcome::Failed(_) => {
-                status.consecutive_failures = status.consecutive_failures.saturating_add(1);
-                let backoff = backoff_ms_for_failures(status.consecutive_failures);
+            UpdateOutcome::Skipped(SkipReason::Disabled) => None,
+            UpdateOutcome::Skipped(SkipReason::Offline) | UpdateOutcome::Failed(_) => {
+                update.consecutive_failures = update.consecutive_failures.saturating_add(1);
+                let backoff = backoff_ms_for_failures(update.consecutive_failures);
                 if policy.enabled {
                     Some(now_ms.saturating_add(backoff))
                 } else {
                     None
                 }
             }
+            UpdateOutcome::Conflict => {
+                // 冲突不是网络失败：不进入退避，按正常网格再探测；状态保留 Conflict
+                // 供 UI/冲突面板消费。
+                if policy.enabled {
+                    Some(next_grid_after(anchor_ms, offset_ms, interval_ms, now_ms))
+                } else {
+                    None
+                }
+            }
         };
-        status.next_due = next_due;
+        update.outcome = Some(outcome);
+        update.next_due = next_due;
         self.repos[index].next_due_ms = next_due;
-        self.repos[index].status = status.clone();
-        status
+        self.repos[index].update_status = update.clone();
+        let mut status = self.repos[index].status.clone();
+        status.last_attempt_at = update.last_attempt_at;
+        status.last_success_at = update.last_success_at;
+        status.outcome = update.outcome.as_ref().map(UpdateOutcome::to_fetch_outcome);
+        status.next_due = next_due;
+        status.consecutive_failures = update.consecutive_failures;
+        self.repos[index].status = status;
+        update
     }
 
     fn handle_clock_jump(&mut self, now_ms: TimestampMs, updates: &mut Vec<FetchStatus>) {
@@ -496,6 +577,7 @@ impl ScheduleCore {
         for repo in &mut self.repos {
             let policy = self.config.resolve_key(&repo.key);
             repo.anchor_ms = now_ms;
+            repo.update_status.action = policy.action;
             if policy.enabled {
                 if matches!(
                     repo.status.outcome,
@@ -503,13 +585,22 @@ impl ScheduleCore {
                 ) {
                     repo.status.outcome = None;
                 }
+                if matches!(
+                    repo.update_status.outcome,
+                    Some(UpdateOutcome::Skipped(SkipReason::Disabled))
+                ) {
+                    repo.update_status.outcome = None;
+                }
                 let due = now_ms.saturating_add(repo.offset_ms);
                 repo.next_due_ms = Some(due);
                 repo.status.next_due = Some(due);
+                repo.update_status.next_due = Some(due);
             } else {
                 repo.next_due_ms = None;
                 repo.status.next_due = None;
                 repo.status.outcome = Some(FetchOutcome::Skipped(SkipReason::Disabled));
+                repo.update_status.next_due = None;
+                repo.update_status.outcome = Some(UpdateOutcome::Skipped(SkipReason::Disabled));
             }
             updates.push(repo.status.clone());
         }
@@ -520,6 +611,7 @@ impl ScheduleCore {
         for repo in &mut self.repos {
             let policy = self.config.resolve_key(&repo.key);
             repo.anchor_ms = now_ms;
+            repo.update_status.action = policy.action;
             if policy.enabled {
                 if matches!(
                     repo.status.outcome,
@@ -527,13 +619,22 @@ impl ScheduleCore {
                 ) {
                     repo.status.outcome = None;
                 }
+                if matches!(
+                    repo.update_status.outcome,
+                    Some(UpdateOutcome::Skipped(SkipReason::Disabled))
+                ) {
+                    repo.update_status.outcome = None;
+                }
                 let due = now_ms.saturating_add(repo.offset_ms);
                 repo.next_due_ms = Some(due);
                 repo.status.next_due = Some(due);
+                repo.update_status.next_due = Some(due);
             } else {
                 repo.next_due_ms = None;
                 repo.status.next_due = None;
                 repo.status.outcome = Some(FetchOutcome::Skipped(SkipReason::Disabled));
+                repo.update_status.next_due = None;
+                repo.update_status.outcome = Some(UpdateOutcome::Skipped(SkipReason::Disabled));
             }
         }
     }

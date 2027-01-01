@@ -11,8 +11,8 @@ use std::time::Duration;
 use common::{TempRoot, git, init_repo_with_commit};
 use sync_scheduler::{
     DispatchTask, FailureReason, FetchOutcome, FetchScheduleConfig, FetchStatus, GlobalSchedule,
-    Interval, RepoOverride, ScheduleCore, SchedulerOptions, SkipReason, TickResult,
-    backoff_ms_for_failures, resolve_repo_layout,
+    Interval, RepoOverride, ScheduleAction, ScheduleCore, SchedulerOptions, SkipReason, TickResult,
+    UpdateOutcome, backoff_ms_for_failures, resolve_repo_layout,
 };
 
 const T0: i64 = 1_700_000_000_000;
@@ -23,6 +23,7 @@ fn config_with_interval(interval: Interval) -> FetchScheduleConfig {
         interval,
         auto_prune: false,
         remotes: Vec::new(),
+        action: sync_scheduler::ScheduleAction::FetchOnly,
     })
 }
 
@@ -585,4 +586,219 @@ fn disabled_repos_are_skipped_and_config_changes_reschedule() {
     }
     assert!(rig.tick(true).dispatches.is_empty());
     assert_eq!(rig.core.next_wake_ms(rig.now), None);
+}
+
+fn quick_sync_config(interval: Interval) -> FetchScheduleConfig {
+    FetchScheduleConfig::new(GlobalSchedule {
+        enabled: true,
+        interval,
+        auto_prune: false,
+        remotes: Vec::new(),
+        action: ScheduleAction::QuickSync,
+    })
+}
+
+#[test]
+fn quick_sync_action_dispatch_outcomes_stagger_and_clock_jump() {
+    let root = TempRoot::new("core-quick-sync");
+    let repos: Vec<PathBuf> = (0..4).map(|i| root.join(format!("repo-{i}"))).collect();
+    let mut config = quick_sync_config(Interval::MIN_5);
+    config.set_repo_override(
+        &repos[1],
+        RepoOverride {
+            action: Some(ScheduleAction::FetchOnly),
+            ..RepoOverride::default()
+        },
+    );
+    let core = ScheduleCore::new(config, options(Duration::from_secs(30), 4), &repos, T0);
+    let mut rig = Rig::new(core, T0);
+
+    // stagger 30s / 4 repos = 0s, 7.5s, 15s, 22.5s（与 fetch-only 完全一致）。
+    let initial: Vec<i64> = repos
+        .iter()
+        .map(|repo| rig.status(repo).next_due.expect("due") - T0)
+        .collect();
+    assert_eq!(initial, vec![0, 7_500, 15_000, 22_500]);
+    assert_eq!(
+        rig.core
+            .update_status_for(&repos[0])
+            .expect("update")
+            .action,
+        ScheduleAction::QuickSync
+    );
+    assert_eq!(
+        rig.core
+            .update_status_for(&repos[1])
+            .expect("update")
+            .action,
+        ScheduleAction::FetchOnly
+    );
+
+    // 0s: repo0 以 QuickSync 动作派发；冲突结果记录为 Conflict 并按正常网格再调度。
+    let tick0 = rig.tick(true);
+    assert_eq!(tick0.dispatches.len(), 1);
+    let task0 = &tick0.dispatches[0];
+    assert_eq!(task0.repo, repos[0]);
+    assert_eq!(task0.action, ScheduleAction::QuickSync);
+    let status0 = rig
+        .core
+        .complete_update(task0.attempt_id, UpdateOutcome::Conflict, T0)
+        .expect("attempt in flight");
+    assert_eq!(status0.action, ScheduleAction::QuickSync);
+    assert_eq!(status0.outcome, Some(UpdateOutcome::Conflict));
+    assert_eq!(status0.last_attempt_at, Some(T0));
+    assert_eq!(status0.last_success_at, None);
+    assert_eq!(status0.consecutive_failures, 0);
+    assert_eq!(status0.next_due, Some(T0 + 300_000));
+    assert_eq!(
+        rig.status(&repos[0]).outcome,
+        Some(FetchOutcome::Failed(FailureReason::other("conflict")))
+    );
+
+    // 7.5s: repo1 走 FetchOnly（仓库级覆盖），Updated(3) 计数保留。
+    let tick1 = rig.advance(7_500, true);
+    assert_eq!(tick1.len(), 1);
+    assert_eq!(tick1[0].repo, repos[1]);
+    assert_eq!(tick1[0].action, ScheduleAction::FetchOnly);
+    let now1 = rig.now;
+    let updated = rig
+        .core
+        .complete_update(tick1[0].attempt_id, UpdateOutcome::Updated(3), now1)
+        .expect("attempt in flight");
+    assert_eq!(updated.outcome, Some(UpdateOutcome::Updated(3)));
+    assert_eq!(updated.last_success_at, Some(now1));
+    assert_eq!(updated.consecutive_failures, 0);
+    assert_eq!(updated.next_due, Some(now1 + 300_000));
+    assert_eq!(
+        rig.status(&repos[1]).outcome,
+        Some(FetchOutcome::Updated),
+        "FetchStatus compatibility view maps Updated(n) to Updated"
+    );
+
+    // 15s: repo2 QuickSync Rebased 成功，重置退避并按网格推进。
+    let tick2 = rig.advance(7_500, true);
+    assert_eq!(tick2.len(), 1);
+    assert_eq!(tick2[0].repo, repos[2]);
+    assert_eq!(tick2[0].action, ScheduleAction::QuickSync);
+    let now2 = rig.now;
+    let rebased = rig
+        .core
+        .complete_update(tick2[0].attempt_id, UpdateOutcome::Rebased, now2)
+        .expect("attempt in flight");
+    assert_eq!(rebased.outcome, Some(UpdateOutcome::Rebased));
+    assert_eq!(rebased.last_success_at, Some(now2));
+    assert_eq!(rebased.next_due, Some(now2 + 300_000));
+
+    // 22.5s: repo3 QuickSync 遇到进行中 rebase → Skipped(InProgress)，不退避。
+    let tick3 = rig.advance(7_500, true);
+    assert_eq!(tick3.len(), 1);
+    assert_eq!(tick3[0].repo, repos[3]);
+    let now3 = rig.now;
+    let skipped = rig
+        .core
+        .complete_update(
+            tick3[0].attempt_id,
+            UpdateOutcome::Skipped(SkipReason::InProgress),
+            now3,
+        )
+        .expect("attempt in flight");
+    assert_eq!(
+        skipped.outcome,
+        Some(UpdateOutcome::Skipped(SkipReason::InProgress))
+    );
+    assert_eq!(skipped.last_success_at, None);
+    assert_eq!(skipped.consecutive_failures, 0);
+    assert_eq!(skipped.next_due, Some(now3 + 300_000));
+
+    // 时钟跳跃 3 小时：QuickSync 动作同样只补跑一次错峰（不风暴）。
+    let pre_jump = rig.now;
+    let sleep_ms = 3 * 60 * 60 * 1000;
+    let jump = rig.jump_tick(sleep_ms, true);
+    let wake_now = pre_jump + sleep_ms;
+    assert_eq!(jump.dispatches.len(), 1);
+    assert_eq!(jump.dispatches[0].repo, repos[0]);
+    assert_eq!(jump.dispatches[0].action, ScheduleAction::QuickSync);
+    let wake_due: Vec<i64> = repos
+        .iter()
+        .map(|repo| {
+            rig.core
+                .update_status_for(repo)
+                .expect("update status")
+                .next_due
+                .expect("due")
+                - wake_now
+        })
+        .collect();
+    assert_eq!(wake_due, vec![0, 7_500, 15_000, 22_500]);
+}
+
+#[test]
+fn quick_sync_failures_back_off_30s_2min_5min_and_reset_on_success() {
+    let root = TempRoot::new("core-quick-sync-backoff");
+    let repo = root.join("repo");
+    let repos = vec![repo.clone()];
+    let core = ScheduleCore::new(
+        quick_sync_config(Interval::MIN_5),
+        options(Duration::ZERO, 4),
+        &repos,
+        T0,
+    );
+    let mut rig = Rig::new(core, T0);
+    let fail = || {
+        UpdateOutcome::Failed(FailureReason::network(
+            "fatal: unable to access 'https://user:secret@example.com/r.git': Failed to connect",
+        ))
+    };
+
+    let first = rig.tick(true).dispatches;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].action, ScheduleAction::QuickSync);
+    let status = rig
+        .core
+        .complete_update(first[0].attempt_id, fail(), T0)
+        .expect("attempt in flight");
+    assert_eq!(status.consecutive_failures, 1);
+    assert_eq!(status.next_due, Some(T0 + 30_000));
+    let message = format!("{:?}", status.outcome);
+    assert!(!message.contains("secret"), "{message}");
+    assert!(!message.contains("user:"), "{message}");
+    assert!(message.contains("***@example.com"), "{message}");
+
+    // 30s → 2min。
+    assert!(rig.advance(29_000, true).is_empty());
+    let second = rig.advance(1_000, true);
+    assert_eq!(second.len(), 1);
+    let status = rig
+        .core
+        .complete_update(second[0].attempt_id, fail(), rig.now)
+        .expect("attempt in flight");
+    assert_eq!(status.consecutive_failures, 2);
+    assert_eq!(status.next_due, Some(T0 + 30_000 + 120_000));
+
+    // 2min → 5min（封顶）。
+    assert!(rig.advance(119_000, true).is_empty());
+    let third = rig.advance(1_000, true);
+    assert_eq!(third.len(), 1);
+    let status = rig
+        .core
+        .complete_update(third[0].attempt_id, fail(), rig.now)
+        .expect("attempt in flight");
+    assert_eq!(status.consecutive_failures, 3);
+    assert_eq!(status.next_due, Some(T0 + 30_000 + 120_000 + 300_000));
+
+    // 成功（Synced）重置失败计数并回到正常间隔网格。
+    assert!(rig.advance(299_000, true).is_empty());
+    let fourth = rig.advance(1_000, true);
+    assert_eq!(fourth.len(), 1);
+    let success_at = rig.now;
+    let status = rig
+        .core
+        .complete_update(fourth[0].attempt_id, UpdateOutcome::Synced, success_at)
+        .expect("attempt in flight");
+    assert_eq!(status.consecutive_failures, 0);
+    assert_eq!(status.last_success_at, Some(success_at));
+    assert_eq!(status.outcome, Some(UpdateOutcome::Synced));
+    // 成功重置退避并回到原 anchor 的正常间隔网格（T0 + 2 * 5min）。
+    assert_eq!(status.next_due, Some(T0 + 600_000));
+    assert_eq!(success_at, T0 + 450_000);
 }

@@ -9,7 +9,7 @@ use common::TempRoot;
 use sync_scheduler::{
     CONFIG_VERSION, ConfigLoadIssue, FailureKind, FailureReason, FetchOutcome, FetchScheduleConfig,
     FetchStatus, GlobalSchedule, Interval, RepoOverride, SCHEDULE_FILE_NAME, STATUS_FILE_NAME,
-    ScheduleStore, SkipReason,
+    ScheduleAction, ScheduleStore, SkipReason,
 };
 
 #[test]
@@ -49,6 +49,7 @@ fn config_roundtrip_through_store() {
         interval: Interval::MIN_30,
         auto_prune: true,
         remotes: vec!["origin".into(), "upstream".into()],
+        action: ScheduleAction::FetchOnly,
     });
     let repo_a = root.join("repos").join("alpha");
     let repo_b = root.join("repos").join("beta");
@@ -59,6 +60,7 @@ fn config_roundtrip_through_store() {
             interval: Some(Interval::from_seconds(120).expect("interval")),
             auto_prune: None,
             remotes: None,
+            action: None,
         },
     );
     config.set_repo_override(
@@ -68,13 +70,18 @@ fn config_roundtrip_through_store() {
             interval: Some(Interval::MIN_5),
             auto_prune: Some(false),
             remotes: Some(vec!["origin".into()]),
+            action: Some(ScheduleAction::QuickSync),
         },
     );
 
     store.save(&config).expect("save config");
     let raw = fs::read_to_string(store.config_path()).expect("read config json");
-    assert!(raw.contains("\"version\": 1"), "{raw}");
+    assert!(
+        raw.contains(&format!("\"version\": {CONFIG_VERSION}")),
+        "{raw}"
+    );
     assert!(raw.contains("\"interval\": 1800"), "{raw}");
+    assert!(raw.contains("\"action\": \"quick_sync\""), "{raw}");
 
     let loaded = store.load();
     assert!(!loaded.recovered(), "unexpected issue: {:?}", loaded.issue);
@@ -88,6 +95,14 @@ fn config_roundtrip_through_store() {
     assert_eq!(
         loaded.config.resolve(&repo_b).remotes,
         vec!["origin".to_string()]
+    );
+    assert_eq!(
+        loaded.config.resolve(&repo_b).action,
+        ScheduleAction::QuickSync
+    );
+    assert_eq!(
+        loaded.config.resolve(&repo_a).action,
+        ScheduleAction::FetchOnly
     );
 }
 
@@ -104,6 +119,86 @@ fn missing_config_falls_back_to_defaults() {
     assert_eq!(loaded.config.global.interval, Interval::MIN_15);
     assert!(!loaded.config.global.auto_prune);
     assert!(loaded.config.global.remotes.is_empty());
+    assert_eq!(loaded.config.global.action, ScheduleAction::FetchOnly);
+}
+
+#[test]
+fn legacy_version_1_config_loads_with_fetch_only_default_and_upgrades_on_save() {
+    let root = TempRoot::new("config-legacy-v1");
+    let store = ScheduleStore::new(root.join("state"));
+    fs::create_dir_all(store.state_dir()).expect("create state dir");
+    let repo = root.join("repo");
+    let key = sync_scheduler::config::repo_key(&repo);
+    let json = format!(
+        r#"{{"version":1,"global":{{"enabled":true,"interval":300,"auto_prune":true,"remotes":["origin"]}},"repos":{{"{key}":{{"enabled":false,"interval":120}}}}}}"#
+    );
+    fs::write(store.config_path(), json).expect("write v1 config");
+
+    let loaded = store.load();
+    assert!(!loaded.recovered(), "unexpected issue: {:?}", loaded.issue);
+    assert!(loaded.issue.is_none());
+    assert_eq!(loaded.config.version, CONFIG_VERSION);
+    assert_eq!(loaded.config.global.action, ScheduleAction::FetchOnly);
+    assert_eq!(loaded.config.global.interval, Interval::MIN_5);
+    assert!(loaded.config.global.auto_prune);
+    let resolved = loaded.config.resolve(&repo);
+    assert!(!resolved.enabled);
+    assert_eq!(resolved.interval.seconds(), 120);
+    assert_eq!(resolved.action, ScheduleAction::FetchOnly);
+
+    // 保存后写入当前 schema 版本 2 与 action 字段，重新加载完全一致。
+    store.save(&loaded.config).expect("save upgraded config");
+    let raw = fs::read_to_string(store.config_path()).expect("read saved config");
+    assert!(raw.contains("\"version\": 2"), "{raw}");
+    assert!(raw.contains("\"action\": \"fetch_only\""), "{raw}");
+    let reloaded = store.load();
+    assert!(reloaded.issue.is_none());
+    assert_eq!(reloaded.config, loaded.config);
+}
+
+#[test]
+fn schedule_action_roundtrip_and_repo_override_merge() {
+    let root = TempRoot::new("config-action");
+    let store = ScheduleStore::new(root.join("state"));
+    let mut config = FetchScheduleConfig::new(GlobalSchedule {
+        enabled: true,
+        interval: Interval::MIN_15,
+        auto_prune: false,
+        remotes: Vec::new(),
+        action: ScheduleAction::QuickSync,
+    });
+    let fetch_repo = root.join("fetch-only");
+    let inherit_repo = root.join("inherit");
+    config.set_repo_override(
+        &fetch_repo,
+        RepoOverride {
+            action: Some(ScheduleAction::FetchOnly),
+            ..RepoOverride::default()
+        },
+    );
+    store.save(&config).expect("save action config");
+    let raw = fs::read_to_string(store.config_path()).expect("read config");
+    assert!(raw.contains("\"action\": \"quick_sync\""), "{raw}");
+    assert!(raw.contains("\"action\": \"fetch_only\""), "{raw}");
+    let loaded = store.load();
+    assert!(loaded.issue.is_none());
+    assert_eq!(loaded.config, config);
+    assert_eq!(
+        loaded.config.resolve(&fetch_repo).action,
+        ScheduleAction::FetchOnly
+    );
+    assert_eq!(
+        loaded.config.resolve(&inherit_repo).action,
+        ScheduleAction::QuickSync
+    );
+
+    // 空覆盖（仅 action Some）不被当作空；清空后删除。
+    assert!(
+        loaded
+            .config
+            .repos
+            .contains_key(&sync_scheduler::config::repo_key(&fetch_repo))
+    );
 }
 
 #[test]

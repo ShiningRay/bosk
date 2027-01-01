@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use task_scheduler::CancelToken;
 
-use crate::layout::RepoLayout;
+use crate::layout::{RepoLayout, resolve_repo_layout};
 use crate::local::{LocalOutcome, LocalRunOptions, run_git_local};
 use crate::operation::{GitCommand, Operation, STATUS_ARGS};
 
@@ -466,6 +466,26 @@ pub(crate) fn classify_repo(
             "failed to run git status in {}: {message}",
             repo.display()
         )),
+    }
+}
+
+/// 对单个仓库执行预检（crate 外可用的只读入口，供 sync-scheduler 的定时
+/// 更新复用同一套跳过条件：dirty / detached HEAD / 进行中操作 / 无 upstream
+/// / submodule 脏）。
+pub fn precheck_repo(
+    repo: &Path,
+    git_binary: &str,
+    extra_config: &[(String, String)],
+    timeout: Option<Duration>,
+    cancel: &CancelToken,
+) -> Result<Precheck, PrecheckError> {
+    let layout = resolve_repo_layout(repo);
+    match classify_repo(repo, &layout, git_binary, extra_config, timeout, cancel) {
+        PrecheckOutcome::Ready(precheck) => Ok(precheck),
+        PrecheckOutcome::Failed(message) => Err(PrecheckError { message }),
+        PrecheckOutcome::Cancelled => Err(PrecheckError {
+            message: "precheck cancelled".into(),
+        }),
     }
 }
 
