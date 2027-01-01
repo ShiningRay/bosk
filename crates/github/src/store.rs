@@ -48,29 +48,38 @@ impl KeyringTokenStore {
 
 impl TokenStore for KeyringTokenStore {
     fn save(&self, service: &str, account: &str, token: &SecretToken) -> Result<(), StoreError> {
-        let entry = keyring::Entry::new(service, account)
-            .map_err(|err| StoreError { backend: err.to_string() })?;
+        let entry = keyring::Entry::new(service, account).map_err(|err| StoreError {
+            backend: err.to_string(),
+        })?;
         entry
             .set_password(token.expose())
-            .map_err(|err| StoreError { backend: err.to_string() })
+            .map_err(|err| StoreError {
+                backend: err.to_string(),
+            })
     }
 
     fn load(&self, service: &str, account: &str) -> Result<Option<SecretToken>, StoreError> {
-        let entry = keyring::Entry::new(service, account)
-            .map_err(|err| StoreError { backend: err.to_string() })?;
+        let entry = keyring::Entry::new(service, account).map_err(|err| StoreError {
+            backend: err.to_string(),
+        })?;
         match entry.get_password() {
             Ok(secret) => Ok(Some(SecretToken::new(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(StoreError { backend: err.to_string() }),
+            Err(err) => Err(StoreError {
+                backend: err.to_string(),
+            }),
         }
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<(), StoreError> {
-        let entry = keyring::Entry::new(service, account)
-            .map_err(|err| StoreError { backend: err.to_string() })?;
+        let entry = keyring::Entry::new(service, account).map_err(|err| StoreError {
+            backend: err.to_string(),
+        })?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(StoreError { backend: err.to_string() }),
+            Err(err) => Err(StoreError {
+                backend: err.to_string(),
+            }),
         }
     }
 }
@@ -99,7 +108,10 @@ impl TokenStore for MemoryTokenStore {
         self.0
             .lock()
             .expect("memory token store mutex poisoned")
-            .insert((service.to_string(), account.to_string()), token.expose().to_string());
+            .insert(
+                (service.to_string(), account.to_string()),
+                token.expose().to_string(),
+            );
         Ok(())
     }
 

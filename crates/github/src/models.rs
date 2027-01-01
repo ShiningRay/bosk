@@ -381,7 +381,10 @@ mod tests {
         .unwrap();
         let status = CheckStatus::from_check_runs(runs);
         assert_eq!(status.state, CheckState::Failure);
-        assert_eq!((status.total, status.passed, status.failing, status.pending), (3, 1, 1, 1));
+        assert_eq!(
+            (status.total, status.passed, status.failing, status.pending),
+            (3, 1, 1, 1)
+        );
         assert!(status.is_failure());
 
         let only_pending: Vec<CheckRun> =
@@ -405,8 +408,14 @@ mod tests {
     #[test]
     fn check_state_parses_unknown_and_snake_case() {
         assert_eq!(CheckState::parse("timed_out"), CheckState::TimedOut);
-        assert_eq!(CheckState::parse("ACTION_REQUIRED"), CheckState::ActionRequired);
-        assert_eq!(CheckState::parse("startup_failure"), CheckState::StartupFailure);
+        assert_eq!(
+            CheckState::parse("ACTION_REQUIRED"),
+            CheckState::ActionRequired
+        );
+        assert_eq!(
+            CheckState::parse("startup_failure"),
+            CheckState::StartupFailure
+        );
         assert_eq!(CheckState::parse("something_new"), CheckState::Unknown);
         assert_eq!(
             serde_json::from_str::<CheckState>("\"success\"").unwrap(),

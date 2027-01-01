@@ -210,7 +210,10 @@ impl CommitListModel {
     /// 按绝对索引取行（克隆；已被窗口淘汰或尚未加载的索引返回 `None`）。
     pub fn row(&self, index: usize) -> Option<CommitRow> {
         let state = self.lock();
-        state.rows.get(index.checked_sub(state.window_start)?).cloned()
+        state
+            .rows
+            .get(index.checked_sub(state.window_start)?)
+            .cloned()
     }
 
     /// 应用一批提交（append/merge 后台事件，issue #15）。
@@ -348,8 +351,8 @@ fn apply_locked(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     use super::*;
@@ -510,5 +513,4 @@ mod tests {
         assert_eq!(snap.window_start(), BATCHES * BATCH_ROWS - 512);
         assert_eq!(snap.revision(), (BATCHES + 1) as u64);
     }
-
 }

@@ -38,13 +38,21 @@ fn window_merges_many_events_into_one_batch() {
     // Windows 会额外给「目录自身」发事件（创建子文件时父目录 mtime 更新），
     // 断言按集合包含：三个目标文件必须齐、目录项只可能是 src。
     for required in ["README.md", "src/a.rs", "src/b.rs"] {
-        assert!(paths.iter().any(|p| p == required), "missing {required} in {paths:?}");
+        assert!(
+            paths.iter().any(|p| p == required),
+            "missing {required} in {paths:?}"
+        );
     }
     assert!(
-        paths.iter().all(|p| p == "src" || p.starts_with("src/") || p == "README.md"),
+        paths
+            .iter()
+            .all(|p| p == "src" || p.starts_with("src/") || p == "README.md"),
         "unexpected extra paths: {paths:?}"
     );
-    assert!(batch.raw_event_count() >= 4, "raw events counted before dedup");
+    assert!(
+        batch.raw_event_count() >= 4,
+        "raw events counted before dedup"
+    );
     assert!(!batch.is_truncated());
 
     // 窗口关闭后没有新写入 → 不应再有任何批次。
@@ -58,14 +66,20 @@ fn refs_index_worktree_are_independent_signals() {
     let (_watcher, rx) = start(repo.path(), config());
 
     // ① refs：写分支 ref。
-    repo.write(".git/refs/heads/feature", "0123456789abcdef0123456789abcdef01234567\n");
+    repo.write(
+        ".git/refs/heads/feature",
+        "0123456789abcdef0123456789abcdef01234567\n",
+    );
     let batch = expect_batch(&rx, BATCH_WAIT);
     assert!(batch.refs_changed(), "ref write must flag refs");
     assert!(!batch.index_changed() && !batch.worktree_changed());
     expect_silence(&rx, SILENCE_WAIT);
 
     // ② refs：写 packed-refs。
-    repo.write(".git/packed-refs", "# pack-refs with: peeled fully-peeled sorted \n");
+    repo.write(
+        ".git/packed-refs",
+        "# pack-refs with: peeled fully-peeled sorted \n",
+    );
     let batch = expect_batch(&rx, BATCH_WAIT);
     assert!(batch.refs_changed());
     assert!(!batch.index_changed() && !batch.worktree_changed());
@@ -82,7 +96,10 @@ fn refs_index_worktree_are_independent_signals() {
     repo.write("src/main.rs", "fn main() {}\n");
     let batch = expect_batch(&rx, BATCH_WAIT);
     assert!(batch.worktree_changed());
-    assert_eq!(batch.worktree_paths().iter().collect::<Vec<_>>(), ["src/main.rs"]);
+    assert_eq!(
+        batch.worktree_paths().iter().collect::<Vec<_>>(),
+        ["src/main.rs"]
+    );
     assert!(!batch.refs_changed() && !batch.index_changed());
     expect_silence(&rx, SILENCE_WAIT);
 }
@@ -136,7 +153,10 @@ fn consecutive_flush_spacing_is_at_least_the_window() {
         last_flush = Some(flushed);
         batches += 1;
     }
-    assert!((2..=8).contains(&batches), "1.2s @ 500ms window -> 2..=3 batches, got {batches}");
+    assert!(
+        (2..=8).contains(&batches),
+        "1.2s @ 500ms window -> 2..=3 batches, got {batches}"
+    );
 }
 
 #[test]

@@ -109,8 +109,12 @@ pub fn default_state_dir() -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Library").join("Application Support").join("bosk"))
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("bosk")
+        })
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -125,8 +129,8 @@ pub fn default_state_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{Axis, px};
     use gpui_kit::component::dock::{DockPlacement, DockState, PanelInfo, PanelState};
+    use gpui_kit::{Axis, px};
 
     /// 与运行时默认布局同构的最小状态（center=CommitList、left=Sidebar、
     /// bottom=Diff/Status 双签），供序列化往返与结构断言使用。
@@ -154,10 +158,7 @@ mod tests {
         let bottom = DockState::new(
             PanelState {
                 panel_name: "TabPanel".to_string(),
-                children: vec![
-                    PanelState::new("DiffPanel"),
-                    PanelState::new("StatusPanel"),
-                ],
+                children: vec![PanelState::new("DiffPanel"), PanelState::new("StatusPanel")],
                 info: PanelInfo::tabs(0),
             },
             DockPlacement::Bottom,

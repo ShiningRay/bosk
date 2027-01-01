@@ -30,8 +30,14 @@ pub const WINDOW_TITLE: &str = "Bosk Phase 1 Workbench";
 gpui_kit::actions!(
     workbench,
     [
-        ActivateRepoTab1, ActivateRepoTab2, ActivateRepoTab3, ActivateRepoTab4,
-        ActivateRepoTab5, ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8,
+        ActivateRepoTab1,
+        ActivateRepoTab2,
+        ActivateRepoTab3,
+        ActivateRepoTab4,
+        ActivateRepoTab5,
+        ActivateRepoTab6,
+        ActivateRepoTab7,
+        ActivateRepoTab8,
         ActivateRepoTab9,
         OpenPreferences,
     ]
@@ -127,12 +133,9 @@ impl WorkbenchView {
     ) -> Self {
         let saved = saved.filter(|s| s.usable());
         let saved_for = |p: &Path| {
-            saved.as_ref().and_then(|s| {
-                s.tabs
-                    .iter()
-                    .find(|t| Path::new(&t.path) == p)
-                    .cloned()
-            })
+            saved
+                .as_ref()
+                .and_then(|s| s.tabs.iter().find(|t| Path::new(&t.path) == p).cloned())
         };
 
         let entries: Vec<(PathBuf, Option<TabState>)> = if !repo_paths.is_empty() {
@@ -152,10 +155,7 @@ impl WorkbenchView {
                 .map(|t| (PathBuf::from(&t.path), Some(t.clone())))
                 .collect()
         } else {
-            default_repos()
-                .into_iter()
-                .map(|p| (p, None))
-                .collect()
+            default_repos().into_iter().map(|p| (p, None)).collect()
         };
 
         let mut view = Self {
@@ -171,7 +171,9 @@ impl WorkbenchView {
                 .push(view.build_tab(ix, path, tab_state, window, cx));
         }
         if let Some(state) = saved.as_ref() {
-            view.active = state.clamped_active().min(view.tabs.len().saturating_sub(1));
+            view.active = state
+                .clamped_active()
+                .min(view.tabs.len().saturating_sub(1));
         }
         // 活动仓库同步进设置层（仓库级覆盖的读取目标）。
         view.sync_settings_repo_path(cx);
@@ -215,9 +217,11 @@ impl WorkbenchView {
         };
         // 每仓库标签一个 Diff 集成桥（issue #19）：hub + 两条 diff 流水线
         // 模型 + LRU 缓存，随注册表条目注入 Commit/Diff 两块面板。
-        let diff = session
-            .as_ref()
-            .map(|session| std::sync::Arc::new(crate::diff_view::DiffBridge::new(std::sync::Arc::clone(session))));
+        let diff = session.as_ref().map(|session| {
+            std::sync::Arc::new(crate::diff_view::DiffBridge::new(std::sync::Arc::clone(
+                session,
+            )))
+        });
         let entry = SessionEntry {
             session: session.clone(),
             error: open_error.clone(),
@@ -225,12 +229,8 @@ impl WorkbenchView {
         };
 
         let id = format!("workbench-tab-{ix}");
-        let (area, _skin) = DockSkin::dock_area(
-            id,
-            Some(crate::state::STATE_VERSION as usize),
-            window,
-            cx,
-        );
+        let (area, _skin) =
+            DockSkin::dock_area(id, Some(crate::state::STATE_VERSION as usize), window, cx);
         // bench 模式：会话加载窗口按 --count 覆盖（issue #18 实测口径）。
         if let Some(session) = &session
             && cx.has_global::<crate::commit_graph::BenchRun>()
@@ -275,7 +275,9 @@ impl WorkbenchView {
 
     /// 活动标签的 Commit Graph 会话（测试与集成检查用）。
     pub fn active_session(&self) -> Option<&std::sync::Arc<CommitGraphSession>> {
-        self.tabs.get(self.active).and_then(|tab| tab.session.as_ref())
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.session.as_ref())
     }
 
     /// 第 `ix` 个标签的 Commit Graph 会话（测试用；None = 打开失败或越界）。
@@ -374,7 +376,10 @@ impl WorkbenchView {
             return;
         }
         let repo_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
-        let result = cx.global_mut::<SettingsGlobal>().store.set_repo_path(repo_path);
+        let result = cx
+            .global_mut::<SettingsGlobal>()
+            .store
+            .set_repo_path(repo_path);
         if let Err(err) = result {
             eprintln!("ui-workbench: load repo settings failed: {err}");
         }
@@ -431,21 +436,17 @@ impl WorkbenchView {
             let label = tab.label();
             bar = bar.child(
                 div()
-                    .id(ElementId::Name(SharedString::from(format!("repo-tab-{ix}"))))
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "repo-tab-{ix}"
+                    ))))
                     .px_3()
                     .py_1()
                     .rounded_sm()
                     .text_size(px(12.0))
-                    .when(active, |el| {
-                        el.bg(rgb(0x2b3648)).text_color(rgb(0xdde6f0))
-                    })
-                    .when(!active, |el| {
-                        el.text_color(theme.muted_foreground)
-                    })
+                    .when(active, |el| el.bg(rgb(0x2b3648)).text_color(rgb(0xdde6f0)))
+                    .when(!active, |el| el.text_color(theme.muted_foreground))
                     .hover(|el| el.bg(rgb(0x1f2937)))
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.activate_tab(ix, cx)
-                    }))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| this.activate_tab(ix, cx)))
                     .child(SharedString::from(label)),
             );
         }
@@ -459,12 +460,10 @@ impl WorkbenchView {
                     .rounded_sm()
                     .text_size(px(11.0))
                     .text_color(theme.muted_foreground)
-                    .hover(|el| {
-                        el.bg(rgb(0x1f2937)).text_color(rgb(0xdde6f0))
-                    })
-                    .on_click(cx.listener(move |_this, _ev, window, cx| {
-                        open_preferences(window, cx)
-                    }))
+                    .hover(|el| el.bg(rgb(0x1f2937)).text_color(rgb(0xdde6f0)))
+                    .on_click(
+                        cx.listener(move |_this, _ev, window, cx| open_preferences(window, cx)),
+                    )
                     .child("Preferences (Ctrl+,)"),
             )
             .child(

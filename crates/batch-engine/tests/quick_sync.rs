@@ -8,8 +8,8 @@ use batch_engine::{
     SyncOptions, SyncState, abort_sync, continue_sync, sync_repo, sync_state, sync_state_path,
 };
 use common::{
-    AUTH_PASS, AUTH_USER, AuthHttpServer, TempRoot, TestRemote, git, git_ok,
-    init_repo_with_commit, local_commit, read_file, write_file,
+    AUTH_PASS, AUTH_USER, AuthHttpServer, TempRoot, TestRemote, git, git_ok, init_repo_with_commit,
+    local_commit, read_file, write_file,
 };
 
 fn command_argv(outcome: &batch_engine::SyncOutcome) -> Vec<Vec<String>> {
@@ -89,7 +89,14 @@ fn dirty_success_path_stashes_named_rebases_pushes_and_restores_worktree() {
     );
     assert_eq!(
         argv[1],
-        ["git", "pull", "--progress", "--no-edit", "--rebase", "origin"]
+        [
+            "git",
+            "pull",
+            "--progress",
+            "--no-edit",
+            "--rebase",
+            "origin"
+        ]
     );
     assert_eq!(argv[2], ["git", "push", "--progress", "origin", "HEAD"]);
     assert_eq!(argv[3], ["git", "stash", "pop"]);
@@ -100,9 +107,15 @@ fn dirty_success_path_stashes_named_rebases_pushes_and_restores_worktree() {
     assert_eq!(read_file(&repo, "notes.txt"), "untracked note\n");
     assert_eq!(read_file(&repo, "local.txt"), "local commit\n");
     assert_eq!(read_file(&repo, "upstream.txt"), "upstream work\n");
-    assert!(stash_entries(&repo).trim().is_empty(), "stash should be popped");
+    assert!(
+        stash_entries(&repo).trim().is_empty(),
+        "stash should be popped"
+    );
     assert_eq!(sync_state(&repo), SyncState::Idle);
-    assert!(!sync_state_path(&repo).exists(), "state file cleared on success");
+    assert!(
+        !sync_state_path(&repo).exists(),
+        "state file cleared on success"
+    );
 
     // 远端线性历史：local 提交被重放到 upstream 之上并被推送。
     let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
@@ -111,7 +124,11 @@ fn dirty_success_path_stashes_named_rebases_pushes_and_restores_worktree() {
     let parts: Vec<&str> = parents.split_whitespace().collect();
     assert_eq!(parts.len(), 2, "rebased commit must be linear: {parents}");
     assert_eq!(parts[1], upstream_oid);
-    assert_eq!(env.bare_oid("main"), head, "local ahead commit pushed to bare");
+    assert_eq!(
+        env.bare_oid("main"),
+        head,
+        "local ahead commit pushed to bare"
+    );
 }
 
 struct ConflictSetup {
@@ -161,9 +178,15 @@ fn rebase_conflict_stops_without_popping_stash_and_persists_state() {
     );
     assert!(!outcome.is_success());
     assert!(!outcome.pushed);
-    assert_eq!(outcome.push_attempts, 0, "must not push after rebase conflict");
+    assert_eq!(
+        outcome.push_attempts, 0,
+        "must not push after rebase conflict"
+    );
     assert!(outcome.stash_retained, "stash must be kept");
-    assert_eq!(outcome.rebase_in_progress, Some(batch_engine::InProgress::RebaseMerge));
+    assert_eq!(
+        outcome.rebase_in_progress,
+        Some(batch_engine::InProgress::RebaseMerge)
+    );
     let stash = outcome.stash.as_ref().expect("stash recorded");
     assert!(stash.is_autobak());
     assert_eq!(
@@ -176,7 +199,10 @@ fn rebase_conflict_stops_without_popping_stash_and_persists_state() {
 
     // rebase 停在冲突：gitdir 状态文件 + .git/rebase-merge 均存在。
     let state_path = sync_state_path(&setup.repo);
-    assert!(state_path.is_file(), "sync state must be persisted for crash recovery");
+    assert!(
+        state_path.is_file(),
+        "sync state must be persisted for crash recovery"
+    );
     let state_text = std::fs::read_to_string(&state_path).unwrap();
     assert!(state_text.contains("state=conflict"), "{state_text}");
     assert!(state_text.contains(&stash.oid), "{state_text}");
@@ -194,7 +220,10 @@ fn rebase_conflict_stops_without_popping_stash_and_persists_state() {
     );
     let status = git(&setup.repo, &["status", "--porcelain"]);
     assert!(status.contains("UU shared.txt"), "{status}");
-    assert!(!setup.repo.join("notes.txt").exists(), "untracked file must stay stashed");
+    assert!(
+        !setup.repo.join("notes.txt").exists(),
+        "untracked file must stay stashed"
+    );
     assert_eq!(
         read_file(&setup.repo, "tracked.txt"),
         "base tracked\n",
@@ -207,7 +236,14 @@ fn rebase_conflict_stops_without_popping_stash_and_persists_state() {
         argv,
         vec![
             vec!["git", "stash", "push", "-u", "-m", "autobak:1700000000999"],
-            vec!["git", "pull", "--progress", "--no-edit", "--rebase", "origin"],
+            vec![
+                "git",
+                "pull",
+                "--progress",
+                "--no-edit",
+                "--rebase",
+                "origin"
+            ],
         ],
         "{argv:?}"
     );
@@ -274,9 +310,17 @@ fn continue_sync_resumes_push_then_pops_stash_after_conflict_resolution() {
 
     // 未解决冲突时 continue_sync：rebase 仍停在中途，stash 继续不 pop。
     let still = continue_sync(&setup.repo, &setup.options);
-    assert_eq!(still.classification, SyncClassification::Conflict, "{}", still.summary());
+    assert_eq!(
+        still.classification,
+        SyncClassification::Conflict,
+        "{}",
+        still.summary()
+    );
     assert!(still.stash_retained);
-    assert_eq!(still.rebase_in_progress, Some(batch_engine::InProgress::RebaseMerge));
+    assert_eq!(
+        still.rebase_in_progress,
+        Some(batch_engine::InProgress::RebaseMerge)
+    );
     assert!(setup.repo.join(".git").join("rebase-merge").is_dir());
     assert_eq!(stash_entries(&setup.repo).lines().count(), 1);
     assert!(!setup.repo.join("notes.txt").exists());
@@ -291,7 +335,10 @@ fn continue_sync_resumes_push_then_pops_stash_after_conflict_resolution() {
         "{}",
         continued.summary()
     );
-    assert!(continued.pushed, "rebased local commit should be pushed after continue");
+    assert!(
+        continued.pushed,
+        "rebased local commit should be pushed after continue"
+    );
     assert_eq!(continued.push_attempts, 1);
     assert_eq!(continued.state, SyncState::Idle);
     assert!(!continued.stash_retained);
@@ -299,9 +346,24 @@ fn continue_sync_resumes_push_then_pops_stash_after_conflict_resolution() {
     assert_no_force(&continued);
 
     let argv = command_argv(&continued);
-    assert!(argv.contains(&vec!["git".into(), "rebase".into(), "--continue".into()]), "{argv:?}");
-    assert!(argv.contains(&vec!["git".into(), "push".into(), "--progress".into(), "origin".into(), "HEAD".into()]), "{argv:?}");
-    assert!(argv.contains(&vec!["git".into(), "stash".into(), "pop".into()]), "{argv:?}");
+    assert!(
+        argv.contains(&vec!["git".into(), "rebase".into(), "--continue".into()]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.contains(&vec![
+            "git".into(),
+            "push".into(),
+            "--progress".into(),
+            "origin".into(),
+            "HEAD".into()
+        ]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.contains(&vec!["git".into(), "stash".into(), "pop".into()]),
+        "{argv:?}"
+    );
 
     assert!(!setup.repo.join(".git").join("rebase-merge").exists());
     assert_eq!(read_file(&setup.repo, "shared.txt"), "resolved version\n");
@@ -314,7 +376,11 @@ fn continue_sync_resumes_push_then_pops_stash_after_conflict_resolution() {
     let parts: Vec<&str> = parents.split_whitespace().collect();
     assert_eq!(parts.len(), 2, "{parents}");
     assert_eq!(parts[1], setup.upstream_oid);
-    assert_eq!(setup.env.bare_oid("main"), head, "continue pushes rebased commit");
+    assert_eq!(
+        setup.env.bare_oid("main"),
+        head,
+        "continue pushes rebased commit"
+    );
     assert!(!sync_state_path(&setup.repo).exists());
 }
 
@@ -341,7 +407,9 @@ fn stash_pop_conflict_keeps_stash_and_marks_worktree_conflict() {
     assert_eq!(stash.message, "autobak:1700000000777");
     assert_eq!(
         outcome.state,
-        SyncState::PopConflict { stash: stash.clone() }
+        SyncState::PopConflict {
+            stash: stash.clone()
+        }
     );
     assert_eq!(sync_state(&repo), outcome.state);
     assert!(sync_state_path(&repo).is_file());
@@ -370,7 +438,14 @@ fn stash_pop_conflict_keeps_stash_and_marks_worktree_conflict() {
         argv,
         vec![
             vec!["git", "stash", "push", "-u", "-m", "autobak:1700000000777"],
-            vec!["git", "pull", "--progress", "--no-edit", "--rebase", "origin"],
+            vec![
+                "git",
+                "pull",
+                "--progress",
+                "--no-edit",
+                "--rebase",
+                "origin"
+            ],
             vec!["git", "stash", "pop"],
         ],
         "{argv:?}"
@@ -431,12 +506,24 @@ fn classifications_cover_synced_fast_forwarded_rebased_and_no_push_without_ahead
     let env_synced = TestRemote::new("qs-synced");
     let repo_synced = env_synced.clone_repo("work");
     let synced = sync_repo(&repo_synced, &SyncOptions::new());
-    assert_eq!(synced.classification, SyncClassification::Synced, "{}", synced.summary());
+    assert_eq!(
+        synced.classification,
+        SyncClassification::Synced,
+        "{}",
+        synced.summary()
+    );
     assert!(!synced.pushed);
     assert_eq!(synced.push_attempts, 0);
     assert_eq!(
         command_argv(&synced),
-        vec![vec!["git", "pull", "--progress", "--no-edit", "--rebase", "origin"]]
+        vec![vec![
+            "git",
+            "pull",
+            "--progress",
+            "--no-edit",
+            "--rebase",
+            "origin"
+        ]]
     );
     assert_no_force(&synced);
 
@@ -446,14 +533,26 @@ fn classifications_cover_synced_fast_forwarded_rebased_and_no_push_without_ahead
     let upstream = env_ff.upstream_commit("upstream.txt", "upstream\n", "upstream update");
     let before_push_state = env_ff.bare_oid("main");
     let ff = sync_repo(&repo_ff, &SyncOptions::new());
-    assert_eq!(ff.classification, SyncClassification::FastForwarded, "{}", ff.summary());
+    assert_eq!(
+        ff.classification,
+        SyncClassification::FastForwarded,
+        "{}",
+        ff.summary()
+    );
     assert!(!ff.pushed, "not ahead after fast-forward: no push");
     assert_eq!(ff.push_attempts, 0);
     assert_eq!(git(&repo_ff, &["rev-parse", "HEAD"]).trim(), upstream);
     assert_eq!(env_ff.bare_oid("main"), before_push_state);
     assert_eq!(
         command_argv(&ff),
-        vec![vec!["git", "pull", "--progress", "--no-edit", "--rebase", "origin"]]
+        vec![vec![
+            "git",
+            "pull",
+            "--progress",
+            "--no-edit",
+            "--rebase",
+            "origin"
+        ]]
     );
     assert_no_force(&ff);
 
@@ -462,13 +561,25 @@ fn classifications_cover_synced_fast_forwarded_rebased_and_no_push_without_ahead
     let repo_ahead = env_ahead.clone_repo("work");
     let local_ahead_oid = local_commit(&repo_ahead, "ahead.txt", "ahead\n", "local ahead");
     let ahead = sync_repo(&repo_ahead, &SyncOptions::new());
-    assert_eq!(ahead.classification, SyncClassification::Synced, "{}", ahead.summary());
+    assert_eq!(
+        ahead.classification,
+        SyncClassification::Synced,
+        "{}",
+        ahead.summary()
+    );
     assert!(ahead.pushed);
     assert_eq!(ahead.push_attempts, 1);
     assert_eq!(
         command_argv(&ahead),
         vec![
-            vec!["git", "pull", "--progress", "--no-edit", "--rebase", "origin"],
+            vec![
+                "git",
+                "pull",
+                "--progress",
+                "--no-edit",
+                "--rebase",
+                "origin"
+            ],
             vec!["git", "push", "--progress", "origin", "HEAD"],
         ]
     );
@@ -481,10 +592,17 @@ fn classifications_cover_synced_fast_forwarded_rebased_and_no_push_without_ahead
     local_commit(&repo_rebased, "local.txt", "local\n", "local commit");
     let rebased_upstream = env_rebased.upstream_commit("up.txt", "up\n", "upstream commit");
     let rebased = sync_repo(&repo_rebased, &SyncOptions::new());
-    assert_eq!(rebased.classification, SyncClassification::Rebased, "{}", rebased.summary());
+    assert_eq!(
+        rebased.classification,
+        SyncClassification::Rebased,
+        "{}",
+        rebased.summary()
+    );
     assert!(rebased.pushed);
     assert_eq!(rebased.push_attempts, 1);
-    let head = git(&repo_rebased, &["rev-parse", "HEAD"]).trim().to_string();
+    let head = git(&repo_rebased, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
     assert_eq!(env_rebased.bare_oid("main"), head);
     let parents = git(&repo_rebased, &["rev-list", "--parents", "-1", "HEAD"]);
     let parts: Vec<&str> = parents.split_whitespace().collect();
@@ -565,9 +683,22 @@ fn push_rejected_stops_after_at_most_two_retries_and_never_forces() {
         "initial push + 2 retries"
     );
     assert_eq!(batch_engine::DEFAULT_MAX_PUSH_RETRIES, 2);
-    assert!(outcome.notes.iter().any(|note| note.contains("stopping for manual resolution")), "{:?}", outcome.notes);
-    assert!(!outcome.stash_retained, "stash restored even when push retries exhaust");
-    assert_eq!(read_file(&repo, "dirty.txt"), "dirty during rejected push\n");
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|note| note.contains("stopping for manual resolution")),
+        "{:?}",
+        outcome.notes
+    );
+    assert!(
+        !outcome.stash_retained,
+        "stash restored even when push retries exhaust"
+    );
+    assert_eq!(
+        read_file(&repo, "dirty.txt"),
+        "dirty during rejected push\n"
+    );
     assert!(stash_entries(&repo).trim().is_empty());
     assert_eq!(outcome.state, SyncState::Idle);
     assert_no_force(&outcome);
@@ -619,8 +750,14 @@ fn push_rejected_then_retry_succeeds_after_fetch_rebase_without_force() {
         outcome.summary()
     );
     assert!(outcome.pushed);
-    assert_eq!(outcome.push_attempts, 2, "initial rejected + 1 retry succeeded");
-    assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 2);
+    assert_eq!(
+        outcome.push_attempts, 2,
+        "initial rejected + 1 retry succeeded"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().lines().count(),
+        2
+    );
     assert_eq!(outcome.state, SyncState::Idle);
     assert_no_force(&outcome);
 
@@ -629,7 +766,11 @@ fn push_rejected_then_retry_succeeds_after_fetch_rebase_without_force() {
         .iter()
         .filter_map(|args| args.get(1).map(String::as_str))
         .collect();
-    assert_eq!(sequence, vec!["pull", "push", "fetch", "rebase", "push"], "{argv:?}");
+    assert_eq!(
+        sequence,
+        vec!["pull", "push", "fetch", "rebase", "push"],
+        "{argv:?}"
+    );
     let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
     assert_eq!(env.bare_oid("main"), head);
     assert_eq!(read_file(&repo, "local.txt"), "local commit\n");
@@ -665,8 +806,14 @@ fn auth_failure_is_classified_restores_stash_and_never_leaks_secret() {
     assert!(!outcome.pushed);
     assert!(!outcome.stash_retained, "stash restored after auth failure");
     assert_eq!(outcome.state, SyncState::Idle);
-    assert!(!outcome.log.contains(AUTH_PASS), "log must not leak password");
-    assert!(!outcome.summary().contains(AUTH_PASS), "summary must not leak password");
+    assert!(
+        !outcome.log.contains(AUTH_PASS),
+        "log must not leak password"
+    );
+    assert!(
+        !outcome.summary().contains(AUTH_PASS),
+        "summary must not leak password"
+    );
     let haystack = format!("{} {}", outcome.summary(), outcome.log);
     assert!(
         haystack.contains("auth")
@@ -679,7 +826,10 @@ fn auth_failure_is_classified_restores_stash_and_never_leaks_secret() {
     assert_eq!(read_file(&repo, "notes.txt"), "untracked before auth\n");
     assert!(stash_entries(&repo).trim().is_empty());
     assert_no_force(&outcome);
-    assert!(!server.requests().is_empty(), "real HTTP request reached auth server");
+    assert!(
+        !server.requests().is_empty(),
+        "real HTTP request reached auth server"
+    );
 }
 
 #[test]
@@ -695,7 +845,12 @@ fn batch_sync_operation_reuses_precheck_scheduling_and_reports_classification() 
     // 另一个工作区：远端领先 → FastForwarded。
 
     let repo_conflict = env.clone_repo("conflict");
-    local_commit(&repo_conflict, "conflict.txt", "local conflict\n", "local conflict");
+    local_commit(
+        &repo_conflict,
+        "conflict.txt",
+        "local conflict\n",
+        "local conflict",
+    );
     write_file(&repo_conflict, "dirty.txt", "conflict dirty\n");
 
     let engine = BatchEngine::new().unwrap();
@@ -708,14 +863,16 @@ fn batch_sync_operation_reuses_precheck_scheduling_and_reports_classification() 
     ]);
     let dry = engine.dry_run(&request);
     assert_eq!(dry.rows.len(), 3);
-    assert!(matches!(dry.rows[0].decision, batch_engine::PrecheckDecision::RunWithAutoStash { .. }));
+    assert!(matches!(
+        dry.rows[0].decision,
+        batch_engine::PrecheckDecision::RunWithAutoStash { .. }
+    ));
     assert_eq!(dry.rows[0].commands.len(), 4);
     assert_eq!(dry.rows[1].decision, batch_engine::PrecheckDecision::Run);
     assert_eq!(dry.rows[1].commands.len(), 4);
     for row in &dry.rows {
         assert!(
-            !row
-                .commands
+            !row.commands
                 .iter()
                 .flat_map(|command| command.argv.iter())
                 .any(|arg| arg.starts_with("--force")),
@@ -725,7 +882,9 @@ fn batch_sync_operation_reuses_precheck_scheduling_and_reports_classification() 
     }
 
     // repo_conflict 先制造与上游冲突的提交，再执行批量 Sync。
-    let conflict_local = git(&repo_conflict, &["rev-parse", "HEAD"]).trim().to_string();
+    let conflict_local = git(&repo_conflict, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
     let conflict_upstream =
         env.upstream_commit("conflict.txt", "upstream conflict\n", "upstream conflict");
     let _ = conflict_local;
@@ -733,7 +892,11 @@ fn batch_sync_operation_reuses_precheck_scheduling_and_reports_classification() 
     let report = engine.run(&request);
     assert_eq!(report.outcomes.len(), 3);
     let dirty_outcome = &report.outcomes[0];
-    assert_eq!(dirty_outcome.status, BatchStatus::Success, "{dirty_outcome:?}");
+    assert_eq!(
+        dirty_outcome.status,
+        BatchStatus::Success,
+        "{dirty_outcome:?}"
+    );
     let dirty_sync = dirty_outcome.sync.as_ref().expect("sync details attached");
     assert_eq!(dirty_sync.classification, SyncClassification::Rebased);
     assert!(dirty_sync.pushed);
@@ -743,7 +906,11 @@ fn batch_sync_operation_reuses_precheck_scheduling_and_reports_classification() 
     assert_no_force(dirty_sync);
 
     let clean_outcome = &report.outcomes[1];
-    assert_eq!(clean_outcome.status, BatchStatus::Success, "{clean_outcome:?}");
+    assert_eq!(
+        clean_outcome.status,
+        BatchStatus::Success,
+        "{clean_outcome:?}"
+    );
     let clean_sync = clean_outcome.sync.as_ref().unwrap();
     assert_eq!(clean_sync.classification, SyncClassification::FastForwarded);
     assert!(
@@ -757,12 +924,23 @@ fn batch_sync_operation_reuses_precheck_scheduling_and_reports_classification() 
     // repo_conflict 的远端 conflict.txt 已被 upstream 修改：rebase 冲突后不 pop stash。
     // 注意 repo_conflict 与 repo_dirty 共享同一 remote；其本地冲突提交基于旧 base。
     let conflict_outcome = &report.outcomes[2];
-    assert!(matches!(conflict_outcome.status, BatchStatus::Failed { .. }), "{conflict_outcome:?}");
+    assert!(
+        matches!(conflict_outcome.status, BatchStatus::Failed { .. }),
+        "{conflict_outcome:?}"
+    );
     let conflict_sync = conflict_outcome.sync.as_ref().unwrap();
-    assert_eq!(conflict_sync.classification, SyncClassification::Conflict, "{}", conflict_sync.summary());
+    assert_eq!(
+        conflict_sync.classification,
+        SyncClassification::Conflict,
+        "{}",
+        conflict_sync.summary()
+    );
     assert!(conflict_sync.stash_retained);
     assert!(repo_conflict.join(".git").join("rebase-merge").is_dir());
-    assert!(!repo_conflict.join("dirty.txt").exists(), "stash not popped on conflict");
+    assert!(
+        !repo_conflict.join("dirty.txt").exists(),
+        "stash not popped on conflict"
+    );
     assert_eq!(stash_entries(&repo_conflict).lines().count(), 1);
     assert_no_force(conflict_sync);
 
@@ -775,7 +953,10 @@ fn batch_sync_operation_reuses_precheck_scheduling_and_reports_classification() 
     let skip_engine = BatchEngine::new().unwrap();
     let dirty_default = skip_engine.run(&BatchRequest::new(Operation::Sync, vec![&repo_conflict]));
     // repo_conflict 已是 rebase 进行中：默认预检跳过 in_progress。
-    assert!(matches!(dirty_default.outcomes[0].status, BatchStatus::Skipped { .. }));
+    assert!(matches!(
+        dirty_default.outcomes[0].status,
+        BatchStatus::Skipped { .. }
+    ));
 
     let root = TempRoot::new("qs-batch-dirty-skip");
     let repo = init_repo_with_commit(&root, "repo");
@@ -786,9 +967,17 @@ fn batch_sync_operation_reuses_precheck_scheduling_and_reports_classification() 
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
     write_file(&repo, "README.md", "dirty default\n");
     let dirty_report = skip_engine.run(&BatchRequest::new(Operation::Sync, vec![&repo]));
-    assert!(matches!(dirty_report.outcomes[0].status, BatchStatus::Skipped { .. }), "{:?}", dirty_report.outcomes[0]);
+    assert!(
+        matches!(dirty_report.outcomes[0].status, BatchStatus::Skipped { .. }),
+        "{:?}",
+        dirty_report.outcomes[0]
+    );
     assert_eq!(
-        dirty_report.outcomes[0].sync.as_ref().unwrap().classification,
+        dirty_report.outcomes[0]
+            .sync
+            .as_ref()
+            .unwrap()
+            .classification,
         SyncClassification::SkippedDirty
     );
     assert!(dirty_report.to_csv().contains(",Sync,skipped-dirty,"));

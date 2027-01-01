@@ -3,7 +3,7 @@ mod common;
 use common::TestRepo;
 use conflict::{
     AutoMergeSide, ConflictHunk, HunkChoice, MergeSegment, OperationKind, ThreeWayFile,
-    analyze_three_way, apply_resolution, abort_operation, continue_operation,
+    abort_operation, analyze_three_way, apply_resolution, continue_operation,
     detect_conflict_state, list_conflicts, read_three_way_file, resolve_all_theirs, resolve_file,
     side_labels, stage_resolved,
 };

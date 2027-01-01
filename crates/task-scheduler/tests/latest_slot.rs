@@ -13,7 +13,10 @@ fn begin_cancels_previous_epoch_token() {
     assert!(slot.is_current(first.id));
 
     let second = slot.begin();
-    assert!(first.token.is_cancelled(), "begin 应取消上一个 epoch 的令牌");
+    assert!(
+        first.token.is_cancelled(),
+        "begin 应取消上一个 epoch 的令牌"
+    );
     assert!(!second.token.is_cancelled());
     assert!(!slot.is_current(first.id));
     assert!(slot.is_current(second.id));
@@ -86,6 +89,9 @@ fn latest_handle_cancel_and_status_delegate() {
     started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     handle.cancel();
     assert_eq!(handle.join(), Outcome::Cancelled);
-    assert_eq!(handle.task().status(), task_scheduler::TaskStatus::Cancelled);
+    assert_eq!(
+        handle.task().status(),
+        task_scheduler::TaskStatus::Cancelled
+    );
     assert!(handle.task().cancel_token().is_cancelled());
 }

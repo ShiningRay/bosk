@@ -11,8 +11,13 @@ use workspace_scan::{
 };
 
 fn config() -> ScanConfig {
+    // 刻意与 default_concurrency() 不同：4 核机器（如 ubuntu-latest runner）
+    // 的默认并发就是 4，否则会与 ScanConfig::default() 相等，导致下方
+    //「配置不匹配使缓存失效」断言在 4 核机器上失败。
+    let default_concurrency = workspace_scan::default_concurrency();
+    let concurrency = if default_concurrency == 4 { 3 } else { 4 };
     ScanConfig {
-        concurrency: 4,
+        concurrency,
         ..ScanConfig::default()
     }
 }
@@ -43,12 +48,16 @@ fn cache_roundtrip_saves_version_timestamp_and_reports() {
         include_bare: true,
         ..cfg.clone()
     };
-    assert!(ScanCache::load_if_valid(&path, &ws.root, &other_cfg)
-        .unwrap()
-        .is_none());
-    assert!(ScanCache::load_if_valid(&path, &ws.root, &cfg)
-        .unwrap()
-        .is_some());
+    assert!(
+        ScanCache::load_if_valid(&path, &ws.root, &other_cfg)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        ScanCache::load_if_valid(&path, &ws.root, &cfg)
+            .unwrap()
+            .is_some()
+    );
 
     // 版本不兼容。
     let mut json: serde_json::Value =
@@ -170,9 +179,11 @@ fn debouncer_defaults_to_two_seconds_and_coalesces_events() {
     debouncer.record_event(Path::new("x/a"), t0);
     assert!(debouncer.is_pending());
     assert_eq!(debouncer.pending_path_count(), 1);
-    assert!(debouncer
-        .poll_due(t0 + Duration::from_millis(1999))
-        .is_none());
+    assert!(
+        debouncer
+            .poll_due(t0 + Duration::from_millis(1999))
+            .is_none()
+    );
     let due = debouncer
         .poll_due(t0 + Duration::from_secs(2))
         .expect("due at 2s");

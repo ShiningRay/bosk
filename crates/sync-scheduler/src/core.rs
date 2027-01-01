@@ -339,10 +339,7 @@ impl ScheduleCore {
         if self.repos.iter().any(|repo| repo.in_flight.is_some()) {
             return None;
         }
-        self.repos
-            .iter()
-            .filter_map(|repo| repo.next_due_ms)
-            .min()
+        self.repos.iter().filter_map(|repo| repo.next_due_ms).min()
     }
 
     /// 推进调度核到 `now_ms`：识别时钟跳跃、派发到期的 fetch（受每 gitdir
@@ -367,11 +364,7 @@ impl ScheduleCore {
                 _ => None,
             })
             .collect();
-        due.sort_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| left.1.cmp(&right.1))
-        });
+        due.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
 
         let mut in_flight = self
             .repos
@@ -396,11 +389,8 @@ impl ScheduleCore {
                 continue;
             }
             if !online {
-                let status = self.apply_outcome(
-                    index,
-                    FetchOutcome::Skipped(SkipReason::Offline),
-                    now_ms,
-                );
+                let status =
+                    self.apply_outcome(index, FetchOutcome::Skipped(SkipReason::Offline), now_ms);
                 result.status_updates.push(status);
                 continue;
             }
@@ -450,7 +440,12 @@ impl ScheduleCore {
         Some(self.apply_outcome(index, outcome, now_ms))
     }
 
-    fn apply_outcome(&mut self, index: usize, outcome: FetchOutcome, now_ms: TimestampMs) -> FetchStatus {
+    fn apply_outcome(
+        &mut self,
+        index: usize,
+        outcome: FetchOutcome,
+        now_ms: TimestampMs,
+    ) -> FetchStatus {
         let key = self.repos[index].key.clone();
         let anchor_ms = self.repos[index].anchor_ms;
         let offset_ms = self.repos[index].offset_ms;
@@ -502,7 +497,10 @@ impl ScheduleCore {
             let policy = self.config.resolve_key(&repo.key);
             repo.anchor_ms = now_ms;
             if policy.enabled {
-                if matches!(repo.status.outcome, Some(FetchOutcome::Skipped(SkipReason::Disabled))) {
+                if matches!(
+                    repo.status.outcome,
+                    Some(FetchOutcome::Skipped(SkipReason::Disabled))
+                ) {
                     repo.status.outcome = None;
                 }
                 let due = now_ms.saturating_add(repo.offset_ms);
@@ -523,7 +521,10 @@ impl ScheduleCore {
             let policy = self.config.resolve_key(&repo.key);
             repo.anchor_ms = now_ms;
             if policy.enabled {
-                if matches!(repo.status.outcome, Some(FetchOutcome::Skipped(SkipReason::Disabled))) {
+                if matches!(
+                    repo.status.outcome,
+                    Some(FetchOutcome::Skipped(SkipReason::Disabled))
+                ) {
                     repo.status.outcome = None;
                 }
                 let due = now_ms.saturating_add(repo.offset_ms);
@@ -580,16 +581,12 @@ fn next_grid_after(
     base.saturating_add(steps.saturating_mul(interval_ms.max(1)))
 }
 
+#[cfg(windows)]
 fn keys_match(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        left.eq_ignore_ascii_case(right)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    left.eq_ignore_ascii_case(right)
+}
+
+#[cfg(not(windows))]
+fn keys_match(left: &str, right: &str) -> bool {
+    left == right
 }

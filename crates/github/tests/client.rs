@@ -179,7 +179,9 @@ fn rest_pull_requests_checks_and_graphql_parsing() {
     );
 
     // PR 列表。
-    let pulls = client.list_pull_requests("octo", "repo", PrState::Open).unwrap();
+    let pulls = client
+        .list_pull_requests("octo", "repo", PrState::Open)
+        .unwrap();
     assert_eq!(pulls.len(), 2);
     assert_eq!(pulls[0].number, 1);
     assert_eq!(pulls[0].title, "Open PR");
@@ -209,7 +211,10 @@ fn rest_pull_requests_checks_and_graphql_parsing() {
     // checks（check-runs）。
     let checks = client.get_check_runs("octo", "repo", "deadbeef").unwrap();
     assert_eq!(checks.state, CheckState::Failure);
-    assert_eq!((checks.total, checks.passed, checks.failing, checks.pending), (3, 1, 1, 1));
+    assert_eq!(
+        (checks.total, checks.passed, checks.failing, checks.pending),
+        (3, 1, 1, 1)
+    );
     assert_eq!(checks.check_runs[0].name, "build");
     assert_eq!(checks.check_runs[0].state(), CheckState::Success);
     assert_eq!(checks.check_runs[1].state(), CheckState::Pending);
@@ -217,9 +222,14 @@ fn rest_pull_requests_checks_and_graphql_parsing() {
     assert!(checks.is_failure());
 
     // checks（combined status）。
-    let combined = client.get_combined_status("octo", "repo", "deadbeef").unwrap();
+    let combined = client
+        .get_combined_status("octo", "repo", "deadbeef")
+        .unwrap();
     assert_eq!(combined.state, CheckState::Pending);
-    assert_eq!((combined.total, combined.passed, combined.pending), (2, 1, 1));
+    assert_eq!(
+        (combined.total, combined.passed, combined.pending),
+        (2, 1, 1)
+    );
     assert_eq!(combined.check_runs[0].name, "ci/build");
     assert_eq!(combined.check_runs[1].name, "ci/test");
 
@@ -249,7 +259,11 @@ fn rest_pull_requests_checks_and_graphql_parsing() {
     // 请求记录：认证头、API 版本、路径查询、GraphQL body、无 token URL。
     let requests = server.requests();
     for request in &requests {
-        assert!(!request.target.contains("good-token"), "token leaked into URL: {}", request.target);
+        assert!(
+            !request.target.contains("good-token"),
+            "token leaked into URL: {}",
+            request.target
+        );
     }
     let user_req = requests
         .iter()
@@ -265,13 +279,19 @@ fn rest_pull_requests_checks_and_graphql_parsing() {
         .iter()
         .find(|request| request.path() == "/repos/octo/repo/pulls")
         .expect("pulls request recorded");
-    assert_eq!(pulls_req.target, "/repos/octo/repo/pulls?state=open&per_page=100");
+    assert_eq!(
+        pulls_req.target,
+        "/repos/octo/repo/pulls?state=open&per_page=100"
+    );
     let graphql_req = requests
         .iter()
         .find(|request| request.path() == "/graphql")
         .expect("graphql request recorded");
     assert_eq!(graphql_req.method, "POST");
-    assert_eq!(graphql_req.header("authorization"), Some("Bearer good-token"));
+    assert_eq!(
+        graphql_req.header("authorization"),
+        Some("Bearer good-token")
+    );
     let graphql_body: Value = serde_json::from_slice(&graphql_req.body).unwrap();
     assert_eq!(graphql_body["query"], query);
     assert_eq!(graphql_body["variables"], variables);
@@ -289,24 +309,22 @@ fn rest_pull_requests_checks_and_graphql_parsing() {
 
 #[test]
 fn etag_cache_sends_if_none_match_and_reuses_body_on_304() {
-    let server = MockServer::start(|req, _ix| {
-        match (req.method.as_str(), req.path()) {
-            ("GET", "/repos/octo/repo/pulls/7") => {
-                if req.header("if-none-match") == Some("\"etag-v1\"") {
-                    MockResponse::empty(304).with_header("ETag", "\"etag-v1\"")
-                } else {
-                    MockResponse::json(
+    let server = MockServer::start(|req, _ix| match (req.method.as_str(), req.path()) {
+        ("GET", "/repos/octo/repo/pulls/7") => {
+            if req.header("if-none-match") == Some("\"etag-v1\"") {
+                MockResponse::empty(304).with_header("ETag", "\"etag-v1\"")
+            } else {
+                MockResponse::json(
                         200,
                         r#"{"number":7,"title":"Cached PR","state":"open","html_url":"https://github.com/octo/repo/pull/7"}"#,
                     )
                     .with_header("ETag", "\"etag-v1\"")
                     .with_header("x-ratelimit-limit", "5000")
                     .with_header("x-ratelimit-remaining", "4998")
-                }
             }
-            ("POST", "/invalidate") => MockResponse::json(200, r#"{"ok":true}"#),
-            (method, path) => panic!("unexpected request {method} {path}"),
         }
+        ("POST", "/invalidate") => MockResponse::json(200, r#"{"ok":true}"#),
+        (method, path) => panic!("unexpected request {method} {path}"),
     });
     let client = GitHubClient::with_token(server.host(), SecretToken::new("good-token")).unwrap();
 
@@ -357,9 +375,7 @@ fn rate_limit_auth_and_http_error_classification() {
             .with_header("x-ratelimit-used", "1")
             .with_header("x-ratelimit-reset", "2000000000")
             .with_header("x-ratelimit-resource", "core"),
-        ("GET", "/bad-credentials") => {
-            MockResponse::json(401, r#"{"message":"Bad credentials"}"#)
-        }
+        ("GET", "/bad-credentials") => MockResponse::json(401, r#"{"message":"Bad credentials"}"#),
         ("GET", "/rate-403") => {
             MockResponse::json(403, r#"{"message":"API rate limit exceeded for user"}"#)
                 .with_header("x-ratelimit-limit", "5000")
@@ -368,13 +384,15 @@ fn rate_limit_auth_and_http_error_classification() {
                 .with_header("x-ratelimit-reset", "2000000000")
                 .with_header("x-ratelimit-resource", "core")
         }
-        ("GET", "/secondary-403") => {
-            MockResponse::json(403, r#"{"message":"You have exceeded a secondary rate limit"}"#)
-                .with_header("retry-after", "60")
-        }
-        ("GET", "/forbidden-403") => {
-            MockResponse::json(403, r#"{"message":"Resource not accessible by integration"}"#)
-        }
+        ("GET", "/secondary-403") => MockResponse::json(
+            403,
+            r#"{"message":"You have exceeded a secondary rate limit"}"#,
+        )
+        .with_header("retry-after", "60"),
+        ("GET", "/forbidden-403") => MockResponse::json(
+            403,
+            r#"{"message":"Resource not accessible by integration"}"#,
+        ),
         ("GET", "/too-many-429") => {
             MockResponse::json(429, r#"{"message":"slow down"}"#).with_header("retry-after", "30")
         }
@@ -382,7 +400,8 @@ fn rate_limit_auth_and_http_error_classification() {
         ("GET", "/bad-json") => MockResponse::json(200, "not json at all"),
         (method, path) => panic!("unexpected request {method} {path}"),
     });
-    let client = GitHubClient::with_token(server.host(), SecretToken::new("token-for-errors")).unwrap();
+    let client =
+        GitHubClient::with_token(server.host(), SecretToken::new("token-for-errors")).unwrap();
 
     // 200 + x-ratelimit-* 头解析。
     let _ = client.get_json::<Value>("/user").unwrap();
@@ -395,7 +414,10 @@ fn rate_limit_auth_and_http_error_classification() {
     assert!(rate.backoff(1_999_999_990).is_none());
 
     // 401 → AuthExpired。
-    assert_eq!(client.get_json::<Value>("/bad-credentials"), Err(GitHubError::AuthExpired));
+    assert_eq!(
+        client.get_json::<Value>("/bad-credentials"),
+        Err(GitHubError::AuthExpired)
+    );
 
     // 403 主速率限制（remaining=0 + reset）→ RateLimited{reset_at}。
     let err = client.get_json::<Value>("/rate-403").unwrap_err();
@@ -405,7 +427,10 @@ fn rate_limit_auth_and_http_error_classification() {
             reset_at: Some(2_000_000_000)
         }
     );
-    assert_eq!(rate_limit_backoff(&err, 1_999_999_900), Some(Duration::from_secs(100)));
+    assert_eq!(
+        rate_limit_backoff(&err, 1_999_999_900),
+        Some(Duration::from_secs(100))
+    );
     let rate = client.rate_limit();
     assert_eq!(rate.remaining, Some(0));
     assert_eq!(rate.backoff(1_999_999_900), Some(Duration::from_secs(100)));
@@ -415,9 +440,22 @@ fn rate_limit_auth_and_http_error_classification() {
     let err = client.get_json::<Value>("/secondary-403").unwrap_err();
     let after = unix_now();
     match err {
-        GitHubError::RateLimited { reset_at: Some(reset) } => {
-            assert!(reset >= before + 60 && reset <= after + 60, "reset={reset} before={before} after={after}");
-            assert_eq!(rate_limit_backoff(&GitHubError::RateLimited { reset_at: Some(reset) }, reset - 10), Some(Duration::from_secs(10)));
+        GitHubError::RateLimited {
+            reset_at: Some(reset),
+        } => {
+            assert!(
+                reset >= before + 60 && reset <= after + 60,
+                "reset={reset} before={before} after={after}"
+            );
+            assert_eq!(
+                rate_limit_backoff(
+                    &GitHubError::RateLimited {
+                        reset_at: Some(reset)
+                    },
+                    reset - 10
+                ),
+                Some(Duration::from_secs(10))
+            );
         }
         other => panic!("expected secondary rate limit, got {other:?}"),
     }
@@ -439,8 +477,13 @@ fn rate_limit_auth_and_http_error_classification() {
     let err = client.get_json::<Value>("/too-many-429").unwrap_err();
     let after = unix_now();
     match err {
-        GitHubError::RateLimited { reset_at: Some(reset) } => {
-            assert!(reset >= before + 30 && reset <= after + 30, "reset={reset} before={before} after={after}");
+        GitHubError::RateLimited {
+            reset_at: Some(reset),
+        } => {
+            assert!(
+                reset >= before + 30 && reset <= after + 30,
+                "reset={reset} before={before} after={after}"
+            );
         }
         other => panic!("expected 429 rate limit, got {other:?}"),
     }
@@ -465,7 +508,8 @@ fn rate_limit_auth_and_http_error_classification() {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let bad_host = GitHubHost::from_base_url(&format!("http://127.0.0.1:{port}")).unwrap();
-    let bad_client = GitHubClient::with_token(bad_host, SecretToken::new("token-for-network")).unwrap();
+    let bad_client =
+        GitHubClient::with_token(bad_host, SecretToken::new("token-for-network")).unwrap();
     let err = bad_client.get_json::<Value>("/user").unwrap_err();
     assert!(matches!(err, GitHubError::Network(_)), "{err:?}");
     assert!(!format!("{err} {err:?}").contains("token-for-network"));
@@ -496,13 +540,17 @@ fn graphql_error_envelope_is_classified() {
         ),
         other => panic!("unexpected path {other}"),
     });
-    let client = GitHubClient::with_token(server.host(), SecretToken::new("graphql-token")).unwrap();
+    let client =
+        GitHubClient::with_token(server.host(), SecretToken::new("graphql-token")).unwrap();
     let err = client
         .graphql::<Value>("query { viewer { login } }", json!({}))
         .unwrap_err();
     match err {
         GitHubError::GraphQl { message } => {
-            assert!(message.contains("Could not resolve to a Repository"), "{message}");
+            assert!(
+                message.contains("Could not resolve to a Repository"),
+                "{message}"
+            );
             assert!(message.contains("second error"), "{message}");
         }
         other => panic!("expected GraphQl error, got {other:?}"),

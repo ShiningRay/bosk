@@ -238,8 +238,8 @@ impl DeviceFlow {
                 message: "GitHub Device Flow 服务端错误".to_string(),
             });
         }
-        let wire: DeviceCodeWire = serde_json::from_slice(&body)
-            .map_err(|err| json_parse_error(&err, None))?;
+        let wire: DeviceCodeWire =
+            serde_json::from_slice(&body).map_err(|err| json_parse_error(&err, None))?;
         if let Some(error) = wire.error.as_deref() {
             return Err(oauth_error(error, wire.error_description.as_deref(), None));
         }
@@ -273,10 +273,7 @@ impl DeviceFlow {
     }
 
     /// 单次轮询 `POST /login/oauth/access_token`。
-    pub fn poll_once(
-        &self,
-        device_code: &SecretToken,
-    ) -> Result<DeviceFlowPoll, GitHubError> {
+    pub fn poll_once(&self, device_code: &SecretToken) -> Result<DeviceFlowPoll, GitHubError> {
         let form = [
             ("client_id", self.client_id.as_str()),
             ("device_code", device_code.expose()),
@@ -300,14 +297,12 @@ impl DeviceFlow {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok());
-        let body = response
-            .bytes()
-            .map_err(|err| {
-                GitHubError::Network(redact_text(
-                    &format!("Device Flow 轮询响应读取失败：{err}"),
-                    Some(device_code),
-                ))
-            })?;
+        let body = response.bytes().map_err(|err| {
+            GitHubError::Network(redact_text(
+                &format!("Device Flow 轮询响应读取失败：{err}"),
+                Some(device_code),
+            ))
+        })?;
         if status == 429 {
             return Err(GitHubError::RateLimited {
                 reset_at: retry_after.map(|secs| unix_now().saturating_add(secs)),
@@ -400,18 +395,16 @@ impl DeviceFlow {
     }
 }
 
-fn oauth_error(
-    code: &str,
-    description: Option<&str>,
-    secret: Option<&SecretToken>,
-) -> GitHubError {
+fn oauth_error(code: &str, description: Option<&str>, secret: Option<&SecretToken>) -> GitHubError {
     let message = description
         .map(|text| truncate_chars(&redact_text(text, secret), 300))
         .unwrap_or_default();
     GitHubError::DeviceFlow(match code {
         "access_denied" => DeviceFlowError::AccessDenied,
         "expired_token" => DeviceFlowError::ExpiredToken,
-        "incorrect_client_credentials" | "incorrect_client_id" | "unauthorized_client"
+        "incorrect_client_credentials"
+        | "incorrect_client_id"
+        | "unauthorized_client"
         | "device_flow_disabled" => DeviceFlowError::IncorrectClientCredentials,
         other => DeviceFlowError::Other {
             code: other.to_string(),
@@ -512,7 +505,9 @@ impl GhCli {
             ));
         }
         if token.chars().any(char::is_whitespace) {
-            return Err(GitHubError::GhCli("`gh auth token` 输出格式无效".to_string()));
+            return Err(GitHubError::GhCli(
+                "`gh auth token` 输出格式无效".to_string(),
+            ));
         }
         Ok(SecretToken::new(token))
     }

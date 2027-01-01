@@ -144,10 +144,10 @@ impl BatchReport {
         for outcome in &self.outcomes {
             let repo = outcome.repo.to_string_lossy();
             let operation = outcome.operation.to_string();
-            let result = outcome
-                .sync
-                .as_ref()
-                .map_or_else(|| outcome.status.label(), |sync| sync.classification.label());
+            let result = outcome.sync.as_ref().map_or_else(
+                || outcome.status.label(),
+                |sync| sync.classification.label(),
+            );
             let duration = format_duration_ms(outcome.duration);
             let summary = single_line(&outcome.status.summary());
             out.push_str(&csv_field(&repo));
@@ -206,7 +206,11 @@ mod tests {
         let report = BatchReport {
             request: BatchRequest::default(),
             outcomes: vec![
-                outcome(r"C:\repos\plain", BatchStatus::Success, Duration::from_millis(12)),
+                outcome(
+                    r"C:\repos\plain",
+                    BatchStatus::Success,
+                    Duration::from_millis(12),
+                ),
                 outcome(
                     r"C:\repos\with,comma",
                     BatchStatus::Failed {
@@ -221,7 +225,11 @@ mod tests {
                     },
                     Duration::ZERO,
                 ),
-                outcome(r"C:\repos\cancelled", BatchStatus::Cancelled, Duration::from_secs(1)),
+                outcome(
+                    r"C:\repos\cancelled",
+                    BatchStatus::Cancelled,
+                    Duration::from_secs(1),
+                ),
             ],
             summary: BatchSummary::default(),
             elapsed: Duration::ZERO,
@@ -229,9 +237,14 @@ mod tests {
         let csv = report.to_csv();
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(lines[0], "仓库,操作,结果,耗时,错误摘要");
-        assert!(lines[1].starts_with(r"C:\repos\plain,Fetch,success,12.000ms,"), "{csv}");
         assert!(
-            lines[2].contains(r#""C:\repos\with,comma",Fetch,failed,1.500ms,"fatal: ""boom"", check next line""#),
+            lines[1].starts_with(r"C:\repos\plain,Fetch,success,12.000ms,"),
+            "{csv}"
+        );
+        assert!(
+            lines[2].contains(
+                r#""C:\repos\with,comma",Fetch,failed,1.500ms,"fatal: ""boom"", check next line""#
+            ),
             "{csv}"
         );
         assert!(
@@ -240,15 +253,26 @@ mod tests {
             ),
             "{csv}"
         );
-        assert!(lines[4].contains(r"C:\repos\cancelled,Fetch,cancelled,1000.000ms,cancelled"), "{csv}");
+        assert!(
+            lines[4].contains(r"C:\repos\cancelled,Fetch,cancelled,1000.000ms,cancelled"),
+            "{csv}"
+        );
     }
 
     #[test]
     fn summary_counts_all_statuses() {
         let outcomes = vec![
             outcome("a", BatchStatus::Success, Duration::ZERO),
-            outcome("b", BatchStatus::Failed { error: "x".into() }, Duration::ZERO),
-            outcome("c", BatchStatus::Skipped { reason: "y".into() }, Duration::ZERO),
+            outcome(
+                "b",
+                BatchStatus::Failed { error: "x".into() },
+                Duration::ZERO,
+            ),
+            outcome(
+                "c",
+                BatchStatus::Skipped { reason: "y".into() },
+                Duration::ZERO,
+            ),
             outcome("d", BatchStatus::Cancelled, Duration::ZERO),
         ];
         let summary = BatchSummary::from_outcomes(&outcomes);

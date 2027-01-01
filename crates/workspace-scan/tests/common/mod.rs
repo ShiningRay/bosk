@@ -25,6 +25,10 @@ impl TempWorkspace {
             std::process::id()
         ));
         fs::create_dir_all(&root).unwrap();
+        // 取规范真实路径（Windows 上 TEMP 可能是 8.3 短名 RUNNER~1，
+        // git worktree 写出的 gitdir 是长名 runneradmin；统一为真实路径，
+        // 避免测试夹具与 git 生成路径文本形式不一致）。
+        let root = canonicalize_root(&root);
         Self {
             root,
             links: Vec::new(),
@@ -85,6 +89,24 @@ impl Drop for TempWorkspace {
     }
 }
 
+fn canonicalize_root(path: &Path) -> PathBuf {
+    let canonical = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) => return path.to_path_buf(),
+    };
+    #[cfg(windows)]
+    {
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    canonical
+}
+
 fn create_dir_link(target: &Path, link: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -92,13 +114,17 @@ fn create_dir_link(target: &Path, link: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         match std::os::windows::fs::symlink_dir(target, link) {
             Ok(()) => Ok(()),
             Err(symlink_err) => {
+                // mklink 是 cmd 内建命令，且 Rust 对 cmd 的逐参数转义会破坏
+                // 路径里的反斜杠（Invalid switch - "\back"），这里整条命令行
+                // 以 raw_arg 原样传入。
+                let cmdline = format!("mklink /J \"{}\" \"{}\"", link.display(), target.display());
                 let output = std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(target)
+                    .arg("/C")
+                    .raw_arg(cmdline)
                     .output()?;
                 if output.status.success() {
                     Ok(())

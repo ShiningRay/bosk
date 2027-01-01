@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -186,24 +186,28 @@ impl<D: Send + Sync + 'static> RepoSession<D> {
         let subscribers: Arc<SubscriberMap> = Arc::new(Mutex::new(HashMap::new()));
         let notifier = {
             let subs = Arc::downgrade(&subscribers);
-            Notifier::with_window(config.notify_window, merge_revision, move |batch: Batch<u64>| {
-                // 会话已关闭（订阅表已释放）→ 静默丢弃。
-                let Some(map) = subs.upgrade() else {
-                    return;
-                };
-                let notice = ChangeNotice {
-                    revision: batch.value,
-                    events: batch.events,
-                };
-                // 先取走回调列表再执行：回调里再订阅/退订不会与派发互相等锁。
-                let callbacks: Vec<ChangeCallback> = map
-                    .lock()
-                    .map(|guards| guards.values().cloned().collect())
-                    .unwrap_or_default();
-                for callback in callbacks {
-                    callback(&notice);
-                }
-            })
+            Notifier::with_window(
+                config.notify_window,
+                merge_revision,
+                move |batch: Batch<u64>| {
+                    // 会话已关闭（订阅表已释放）→ 静默丢弃。
+                    let Some(map) = subs.upgrade() else {
+                        return;
+                    };
+                    let notice = ChangeNotice {
+                        revision: batch.value,
+                        events: batch.events,
+                    };
+                    // 先取走回调列表再执行：回调里再订阅/退订不会与派发互相等锁。
+                    let callbacks: Vec<ChangeCallback> = map
+                        .lock()
+                        .map(|guards| guards.values().cloned().collect())
+                        .unwrap_or_default();
+                    for callback in callbacks {
+                        callback(&notice);
+                    }
+                },
+            )
             .expect("viewmodels: spawn notifier thread")
         };
         Self {
@@ -273,7 +277,10 @@ impl<D: Send + Sync + 'static> RepoSession<D> {
         &self,
         callback: impl Fn(&ChangeNotice) + Send + Sync + 'static,
     ) -> Subscription {
-        let id = self.inner.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
+        let id = self
+            .inner
+            .next_subscriber_id
+            .fetch_add(1, Ordering::Relaxed);
         self.inner
             .subscribers
             .lock()
@@ -320,9 +327,12 @@ impl<D: Send + Sync + 'static> RepoSession<D> {
         let commits = self.inner.commits.clone();
         let notifier = Arc::clone(&self.inner.notifier);
         let revision = Arc::clone(&self.inner.revision);
-        let handle = self.inner.scheduler.spawn(Priority::Background, move |token| {
-            run_commit_pump(rx, token, commits, notifier, &revision);
-        });
+        let handle = self
+            .inner
+            .scheduler
+            .spawn(Priority::Background, move |token| {
+                run_commit_pump(rx, token, commits, notifier, &revision);
+            });
         *self
             .inner
             .pump
@@ -350,16 +360,19 @@ impl<D: Send + Sync + 'static> RepoSession<D> {
         let diff_model = Arc::clone(&self.inner.diff);
         let epoch_id = epoch.id;
         let epoch_token = epoch.token;
-        let handle = self.inner.scheduler.spawn(Priority::Interactive, move |token| {
-            // 协作式取消：会话关闭（调度器取消）或本 epoch 被取代都尽快退出。
-            if token.is_cancelled() || epoch_token.is_cancelled() {
-                return (epoch_id, false);
-            }
-            let payload = load(&epoch_token);
-            // 落地前最后校验：epoch 已被取代则旧结果不投递（LatestSlot::is_current）。
-            let applied = diff_model.complete(epoch_id, payload);
-            (epoch_id, applied)
-        });
+        let handle = self
+            .inner
+            .scheduler
+            .spawn(Priority::Interactive, move |token| {
+                // 协作式取消：会话关闭（调度器取消）或本 epoch 被取代都尽快退出。
+                if token.is_cancelled() || epoch_token.is_cancelled() {
+                    return (epoch_id, false);
+                }
+                let payload = load(&epoch_token);
+                // 落地前最后校验：epoch 已被取代则旧结果不投递（LatestSlot::is_current）。
+                let applied = diff_model.complete(epoch_id, payload);
+                (epoch_id, applied)
+            });
         DiffRequestHandle {
             epoch: epoch_id,
             handle,
@@ -539,7 +552,7 @@ mod tests {
 
     use super::*;
     use crate::commit_list::CommitListStatus;
-    use crate::testutil::{oid_hex, row_of, TestRepo};
+    use crate::testutil::{TestRepo, oid_hex, row_of};
 
     fn test_session(name: &str) -> (TestRepo, RepoSession<String>) {
         let repo = TestRepo::new(name);
@@ -573,8 +586,7 @@ mod tests {
         // 与 RepoSession 完全相同的合并路径：merge_revision + 注入时钟的
         // Throttle（确定性，无真实线程）。模拟 2 秒内每 8ms 一次 revision
         // 事件（≈125 事件/秒到达率）。
-        let throttle =
-            task_scheduler::Throttle::with_window(DEFAULT_NOTIFY_WINDOW, merge_revision);
+        let throttle = task_scheduler::Throttle::with_window(DEFAULT_NOTIFY_WINDOW, merge_revision);
         let mut now_ms = 0u64;
         let mut deliveries = 0u64;
         let mut delivered_events = 0u64;
@@ -586,7 +598,10 @@ mod tests {
             while let Some(batch) = throttle.poll_due(now_ms) {
                 deliveries += 1;
                 delivered_events += batch.events;
-                assert!(batch.value >= last_delivered_revision, "交付 revision 必须单调");
+                assert!(
+                    batch.value >= last_delivered_revision,
+                    "交付 revision 必须单调"
+                );
                 last_delivered_revision = batch.value;
                 if let Some(previous_fire) = last_fire_ms {
                     assert!(
@@ -622,13 +637,19 @@ mod tests {
         let revisions = Arc::new(Mutex::new(Vec::new()));
         let _subscription;
         {
-            let (hits, events_sum, revisions) =
-                (Arc::clone(&hits), Arc::clone(&events_sum), Arc::clone(&revisions));
+            let (hits, events_sum, revisions) = (
+                Arc::clone(&hits),
+                Arc::clone(&events_sum),
+                Arc::clone(&revisions),
+            );
             // 订阅句柄必须持有：drop 即退订。
             _subscription = session.subscribe(move |notice: &ChangeNotice| {
                 hits.fetch_add(1, Ordering::Relaxed);
                 events_sum.fetch_add(notice.events, Ordering::Relaxed);
-                revisions.lock().expect("revisions lock").push(notice.revision);
+                revisions
+                    .lock()
+                    .expect("revisions lock")
+                    .push(notice.revision);
             });
         }
 
@@ -652,8 +673,11 @@ mod tests {
         // 事件全部入队后再启动泵：保证按序批量合并（单生产者有序流的确定性）。
         session.pump_receiver(rx);
 
-        let snapshot =
-            wait_for_snapshot(&session, CommitListSnapshot::is_complete, Duration::from_secs(5));
+        let snapshot = wait_for_snapshot(
+            &session,
+            CommitListSnapshot::is_complete,
+            Duration::from_secs(5),
+        );
         producer.join().expect("producer thread");
         // 让 notifier 线程交付完最后一批合并事件。
         thread::sleep(Duration::from_millis(300));
@@ -704,8 +728,11 @@ mod tests {
         drop(tx);
         session.pump_receiver(event_rx);
 
-        let snapshot =
-            wait_for_snapshot(&session, CommitListSnapshot::is_complete, Duration::from_secs(5));
+        let snapshot = wait_for_snapshot(
+            &session,
+            CommitListSnapshot::is_complete,
+            Duration::from_secs(5),
+        );
         assert_eq!(snapshot.total_seen(), 25);
         assert_eq!(snapshot.len(), 25);
         assert_eq!(snapshot.window_start(), 0);
@@ -749,8 +776,11 @@ mod tests {
         .expect("send error");
         drop(tx);
 
-        let snapshot =
-            wait_for_snapshot(&session, CommitListSnapshot::is_error, Duration::from_secs(5));
+        let snapshot = wait_for_snapshot(
+            &session,
+            CommitListSnapshot::is_error,
+            Duration::from_secs(5),
+        );
         assert_eq!(snapshot.total_seen(), 5);
         match snapshot.status() {
             CommitListStatus::Error(message) => assert!(message.contains("boom")),
@@ -812,9 +842,10 @@ mod tests {
     #[test]
     fn diff_slot_works_with_scheduler_spawn_latest() {
         let (_repo, session) = test_session("spawn-latest");
-        let handle = session
-            .scheduler()
-            .spawn_latest(session.diff().slot(), Priority::Normal, |_token| 7i32);
+        let handle =
+            session
+                .scheduler()
+                .spawn_latest(session.diff().slot(), Priority::Normal, |_token| 7i32);
         let stale_epoch = handle.epoch();
         // 同一槽位上 begin（request）→ 取消该任务。
         let _epoch = session.diff().request(DiffTarget::Commit(oid_hex(9)));
@@ -866,7 +897,10 @@ mod tests {
             let (hits1, revisions) = (Arc::clone(&hits1), Arc::clone(&revisions));
             subscription1 = session.subscribe(move |notice: &ChangeNotice| {
                 hits1.fetch_add(1, Ordering::Relaxed);
-                revisions.lock().expect("revisions lock").push(notice.revision);
+                revisions
+                    .lock()
+                    .expect("revisions lock")
+                    .push(notice.revision);
             });
         }
         {

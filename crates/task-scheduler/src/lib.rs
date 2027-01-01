@@ -69,6 +69,7 @@ pub use pool::{
     Outcome, PanicEvent, PoolStats, Priority, Scheduler, SchedulerBuilder, TaskHandle, TaskStatus,
 };
 pub use subprocess::{
-    kill_tree, run_cancelable, run_cancelable_with_interval, SubprocessOutcome, DEFAULT_POLL_INTERVAL,
+    DEFAULT_POLL_INTERVAL, SubprocessOutcome, kill_tree, run_cancelable,
+    run_cancelable_with_interval,
 };
-pub use throttle::{Batch, Notifier, Throttle, DEFAULT_WINDOW};
+pub use throttle::{Batch, DEFAULT_WINDOW, Notifier, Throttle};

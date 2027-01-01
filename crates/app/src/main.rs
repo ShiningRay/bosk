@@ -2,9 +2,9 @@
 //! 验证点：GPUI/GPUI Kit 渲染、窗口标题、Windows 中文拼音 IME 组合与上屏
 //! （docs/plan.md §7 Phase 0 Day 1–2）。
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::TaskExt as _;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, Subscription, TitlebarOptions, Window, WindowOptions, div,
@@ -19,8 +19,7 @@ struct AppView {
 
 impl AppView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("IME 冒烟：ni hao → 你好"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("IME 冒烟：ni hao → 你好"));
         let subscription = cx.subscribe_in(&input, window, |this, _state, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 // 输入框内容变化（含 IME 上屏）后请求重绘。

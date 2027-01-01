@@ -5,9 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{TempWorkspace, same_path};
-use workspace_scan::{
-    RepoKind, ScanConfig, WorkspaceScanner, verify_toplevel_with_git,
-};
+use workspace_scan::{RepoKind, ScanConfig, WorkspaceScanner, verify_toplevel_with_git};
 
 fn git(cwd: &Path, args: &[&str]) -> String {
     let output = Command::new("git")

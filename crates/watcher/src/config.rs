@@ -14,8 +14,14 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(800);
 /// 默认单批 worktree 路径集上限（超出置 `truncated`，消费者按全量刷新处理）。
 pub const DEFAULT_MAX_PATHS: usize = 4096;
 /// 默认剪枝目录（plan §10.2：构建/依赖噪音目录）。
-pub const DEFAULT_PRUNE_DIRS: &[&str] =
-    &["target", "node_modules", "build", "dist", ".cache", "vendor"];
+pub const DEFAULT_PRUNE_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "build",
+    "dist",
+    ".cache",
+    "vendor",
+];
 
 /// 监听配置。
 #[derive(Debug, Clone)]

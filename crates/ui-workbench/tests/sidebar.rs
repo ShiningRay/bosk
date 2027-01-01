@@ -148,18 +148,8 @@ impl Render for SplitRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.commit.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.sidebar.clone()),
-            )
+            .child(div().flex_1().min_h_0().child(self.commit.clone()))
+            .child(div().flex_1().min_h_0().child(self.sidebar.clone()))
     }
 }
 
@@ -183,7 +173,10 @@ fn sidebar_groups_real_refs_expands_collapses_and_filters(cx: &mut TestAppContex
         &["update-ref", "refs/remotes/upstream/dev", &base.to_string()],
     );
     git(&repo.path, &["tag", "v0.1.0", &base.to_string()]);
-    git(&repo.path, &["tag", "-a", "-m", "annotated", "v1.0.0", &base.to_string()]);
+    git(
+        &repo.path,
+        &["tag", "-a", "-m", "annotated", "v1.0.0", &base.to_string()],
+    );
 
     let session = repo.session();
     let mut window_handle = None;
@@ -205,11 +198,7 @@ fn sidebar_groups_real_refs_expands_collapses_and_filters(cx: &mut TestAppContex
         let main = data.local.iter().find(|l| l.name == "main").unwrap();
         assert!(main.is_head, "当前分支 main 必须标 HEAD");
         assert!(!main.annotated);
-        let feature = data
-            .local
-            .iter()
-            .find(|l| l.name == "feature/x")
-            .unwrap();
+        let feature = data.local.iter().find(|l| l.name == "feature/x").unwrap();
         assert!(!feature.is_head);
         let remotes: Vec<&str> = data.remotes.iter().map(|g| g.remote.as_str()).collect();
         assert_eq!(remotes, vec!["origin", "upstream"]);
@@ -238,7 +227,10 @@ fn sidebar_groups_real_refs_expands_collapses_and_filters(cx: &mut TestAppContex
         assert!(ids.contains(&TAGS_GROUP_ID));
         assert!(ids.contains(&"ref:local:main"));
         assert!(ids.contains(&"ref:local:feature/x"));
-        assert!(!ids.contains(&"ref:remote:origin/main"), "remote 子分组默认折叠");
+        assert!(
+            !ids.contains(&"ref:remote:origin/main"),
+            "remote 子分组默认折叠"
+        );
         assert!(ids.contains(&"ref:tag:v1.0.0"));
     });
 
@@ -289,10 +281,7 @@ fn sidebar_groups_real_refs_expands_collapses_and_filters(cx: &mut TestAppContex
 
     // 过滤：大小写不敏感子串；只保留命中分组并自动展开。
     cx.update_entity(&panel, |panel, cx| {
-        panel
-            .sidebar_view_mut()
-            .unwrap()
-            .set_filter("FEATURE", cx);
+        panel.sidebar_view_mut().unwrap().set_filter("FEATURE", cx);
     });
     cx.read(|cx| {
         let view = panel.read(cx).sidebar_view().unwrap();
@@ -389,7 +378,10 @@ fn sidebar_jump_click_and_context_menu_select_commit_rows(cx: &mut TestAppContex
     let base = repo.commit("a.txt", "base\n", "base commit");
     let tip = repo.commit("b.txt", "tip\n", "second commit");
     git(&repo.path, &["branch", "feature", &tip.to_string()]);
-    git(&repo.path, &["tag", "-a", "-m", "annotated", "v1.0.0", &base.to_string()]);
+    git(
+        &repo.path,
+        &["tag", "-a", "-m", "annotated", "v1.0.0", &base.to_string()],
+    );
     git(
         &repo.path,
         &["update-ref", "refs/remotes/origin/main", &tip.to_string()],
@@ -397,7 +389,9 @@ fn sidebar_jump_click_and_context_menu_select_commit_rows(cx: &mut TestAppContex
 
     let session = repo.session();
     // 真实提交流（#18）加载 2 条 commit（tip=row0, base=row1）。
-    session.ensure_stream_started().expect("start commit stream");
+    session
+        .ensure_stream_started()
+        .expect("start commit stream");
     wait_until("commit stream loaded", Duration::from_secs(10), || {
         let snap = session.session().commit_snapshot();
         snap.is_complete() && snap.rows().len() >= 2
@@ -445,10 +439,7 @@ fn sidebar_jump_click_and_context_menu_select_commit_rows(cx: &mut TestAppContex
     let window_handle = window_handle.expect("window handle");
     cx.update_window(window_handle, |_root, window, cx| window.render_frame(cx))
         .expect("render frame before click");
-    let feature_row_id = ElementId::Name(leaf_id(
-        git_engine::RefKind::LocalBranch,
-        "feature",
-    ));
+    let feature_row_id = ElementId::Name(leaf_id(git_engine::RefKind::LocalBranch, "feature"));
     cx.update_window(window_handle, |_root, window, cx| {
         window.click(feature_row_id.clone(), cx);
     })
@@ -463,7 +454,11 @@ fn sidebar_jump_click_and_context_menu_select_commit_rows(cx: &mut TestAppContex
         let panel = commit_panel.read(cx);
         let view = panel.graph_view().unwrap();
         let shared = view.shared().lock().unwrap();
-        assert_eq!(shared.selected(), Some(tip_row), "feature 应跳到其 tip 提交");
+        assert_eq!(
+            shared.selected(),
+            Some(tip_row),
+            "feature 应跳到其 tip 提交"
+        );
         let notice = view.notice().expect("jump notice").to_string();
         assert!(notice.contains("侧栏跳转 feature"), "notice: {notice}");
     });
@@ -520,7 +515,11 @@ fn sidebar_jump_click_and_context_menu_select_commit_rows(cx: &mut TestAppContex
         let panel = commit_panel.read(cx);
         let view = panel.graph_view().unwrap();
         let shared = view.shared().lock().unwrap();
-        assert_eq!(shared.selected(), Some(tip_row), "右键菜单跳转应回到 feature tip 行");
+        assert_eq!(
+            shared.selected(),
+            Some(tip_row),
+            "右键菜单跳转应回到 feature tip 行"
+        );
     });
 
     // 右键 feature 行 → down down enter（第二项「复制名称」）→ 剪贴板有名称。
@@ -613,10 +612,14 @@ fn sidebar_follows_active_tab_and_refreshes_on_switch(cx: &mut TestAppContext) {
     // 切到标签 2（Ctrl+2）→ activate_tab 触发 session_b refs 刷新。
     let rev_b_before = session_b.refs_snapshot().revision;
     cx.simulate_keystrokes("ctrl-2");
-    wait_until("tab b refs refreshed on switch", Duration::from_secs(10), || {
-        let snap = session_b.refs_snapshot();
-        snap.revision > rev_b_before && !snap.loading && snap.refs.is_some()
-    });
+    wait_until(
+        "tab b refs refreshed on switch",
+        Duration::from_secs(10),
+        || {
+            let snap = session_b.refs_snapshot();
+            snap.revision > rev_b_before && !snap.loading && snap.refs.is_some()
+        },
+    );
     let active_path = cx.read(|cx| {
         view.read(cx)
             .active_session()
@@ -656,9 +659,8 @@ fn sidebar_panel_releases_session_when_window_closes(cx: &mut TestAppContext) {
     repo.commit("a.txt", "a\n", "a1");
     let session = repo.session();
     let weak = Arc::downgrade(&session);
-    let (panel, cx) = cx.add_window_view(|window, cx| {
-        SidebarPanel::with_session(window, cx, Arc::clone(&session))
-    });
+    let (panel, cx) = cx
+        .add_window_view(|window, cx| SidebarPanel::with_session(window, cx, Arc::clone(&session)));
     load_sidebar_refs(cx, &panel, &session);
     assert!(weak.upgrade().is_some());
 

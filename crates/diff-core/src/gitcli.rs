@@ -72,9 +72,7 @@ fn git_raw(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, 
             // 子进程 stdin 管道容量足以容纳我们的 patch；关闭写端以交付 EOF。
             // 注意：patch 超过管道容量（64 KiB）时 write_all 需要子进程边读边
             // 消费——git apply 正是流式读取 stdin，死锁风险不存在。
-            stdin
-                .write_all(data)
-                .map_err(GitError::Spawn)?;
+            stdin.write_all(data).map_err(GitError::Spawn)?;
             drop(stdin);
         }
     }

@@ -85,7 +85,10 @@ fn device_flow_pending_slow_down_then_success_with_interval_growth() {
     assert_eq!(start.interval, 5);
     // device_code 属于秘密值：Debug 不得输出明文。
     let start_debug = format!("{start:?}");
-    assert!(!start_debug.contains("dev-code-secret-123"), "{start_debug}");
+    assert!(
+        !start_debug.contains("dev-code-secret-123"),
+        "{start_debug}"
+    );
     assert!(start_debug.contains("<redacted>"), "{start_debug}");
 
     let mut clock = VirtualClock::new();
@@ -97,7 +100,10 @@ fn device_flow_pending_slow_down_then_success_with_interval_growth() {
     assert_eq!(clock.sleeps, vec![5, 5, 10]);
     assert_eq!(clock.elapsed, 20);
     let token_debug = format!("{token:?}");
-    assert!(!token_debug.contains("gho_token_secret_xyz"), "{token_debug}");
+    assert!(
+        !token_debug.contains("gho_token_secret_xyz"),
+        "{token_debug}"
+    );
     assert!(token_debug.contains("<redacted>"), "{token_debug}");
     let flow_debug = format!("{flow:?}");
     assert!(!flow_debug.contains("dev-code-secret-123"), "{flow_debug}");
@@ -113,8 +119,14 @@ fn device_flow_pending_slow_down_then_success_with_interval_growth() {
     );
     assert_eq!(requests[0].header("accept"), Some("application/json"));
     let start_body = requests[0].body_text();
-    assert!(start_body.contains("client_id=client-id-test"), "{start_body}");
-    assert!(start_body.contains("scope=repo+read%3Auser"), "{start_body}");
+    assert!(
+        start_body.contains("client_id=client-id-test"),
+        "{start_body}"
+    );
+    assert!(
+        start_body.contains("scope=repo+read%3Auser"),
+        "{start_body}"
+    );
     assert!(requests[0].header("authorization").is_none());
 
     let poll_req = &requests[1];
@@ -124,8 +136,14 @@ fn device_flow_pending_slow_down_then_success_with_interval_growth() {
         poll_body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"),
         "{poll_body}"
     );
-    assert!(poll_body.contains("device_code=dev-code-secret-123"), "{poll_body}");
-    assert!(poll_body.contains("client_id=client-id-test"), "{poll_body}");
+    assert!(
+        poll_body.contains("device_code=dev-code-secret-123"),
+        "{poll_body}"
+    );
+    assert!(
+        poll_body.contains("client_id=client-id-test"),
+        "{poll_body}"
+    );
     assert!(poll_req.header("authorization").is_none());
 }
 
@@ -161,11 +179,17 @@ fn device_flow_terminal_oauth_errors() {
         let error = flow.wait_with_clock(&start, &mut clock).unwrap_err();
         match error_code {
             "expired_token" => assert!(
-                matches!(error, GitHubError::DeviceFlow(github::DeviceFlowError::ExpiredToken)),
+                matches!(
+                    error,
+                    GitHubError::DeviceFlow(github::DeviceFlowError::ExpiredToken)
+                ),
                 "unexpected: {error:?}"
             ),
             "access_denied" => assert!(
-                matches!(error, GitHubError::DeviceFlow(github::DeviceFlowError::AccessDenied)),
+                matches!(
+                    error,
+                    GitHubError::DeviceFlow(github::DeviceFlowError::AccessDenied)
+                ),
                 "unexpected: {error:?}"
             ),
             "incorrect_client_credentials" => assert!(
@@ -178,7 +202,10 @@ fn device_flow_terminal_oauth_errors() {
             _ => unreachable!(),
         }
         let rendered = format!("{error} / {error:?}");
-        assert!(rendered.to_ascii_lowercase().contains(expected), "{rendered}");
+        assert!(
+            rendered.to_ascii_lowercase().contains(expected),
+            "{rendered}"
+        );
         assert!(!rendered.contains("dev-code-err"), "{rendered}");
         assert_eq!(clock.sleeps, vec![1]);
         assert_eq!(server.request_count(), 2);
@@ -254,7 +281,9 @@ fn device_flow_defaults_to_900s_and_times_out_on_expiry() {
 
     // expires_in 小于 interval 时等待剩余时间后超时，不发起越界轮询。
     let short_server = MockServer::start(move |req, _ix| match req.path() {
-        "/login/oauth/access_token" => MockResponse::json(200, r#"{"error":"authorization_pending"}"#),
+        "/login/oauth/access_token" => {
+            MockResponse::json(200, r#"{"error":"authorization_pending"}"#)
+        }
         other => panic!("unexpected path {other}"),
     });
     let short_flow = DeviceFlow::new(short_server.host(), "client", "repo").unwrap();
@@ -303,8 +332,14 @@ fn device_flow_poll_once_returns_pending_and_slow_down() {
 fn client_id_resolution_and_auth_method_labels() {
     assert!(resolve_client_id("", None).is_err());
     assert!(resolve_client_id("   ", Some("  ")).is_err());
-    assert_eq!(resolve_client_id("", Some("env-client")).unwrap(), "env-client");
-    assert_eq!(resolve_client_id("  configured  ", Some("env")).unwrap(), "configured");
+    assert_eq!(
+        resolve_client_id("", Some("env-client")).unwrap(),
+        "env-client"
+    );
+    assert_eq!(
+        resolve_client_id("  configured  ", Some("env")).unwrap(),
+        "configured"
+    );
     let err = resolve_client_id("", None).unwrap_err();
     assert!(err.to_string().contains("BOSK_GITHUB_CLIENT_ID"), "{err}");
     assert!(DeviceFlow::new(github::GitHubHost::github_com(), "  ", "repo").is_err());

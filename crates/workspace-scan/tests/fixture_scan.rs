@@ -2,8 +2,8 @@ mod common;
 
 use common::{TempWorkspace, same_path};
 use workspace_scan::{
-    DEFAULT_PRUNE_DIRS, RepoKind, ScanConfig, ScanError, WorkspaceScanner, parse_gitdir_contents,
-    GitFileKind,
+    DEFAULT_PRUNE_DIRS, GitFileKind, RepoKind, ScanConfig, ScanError, WorkspaceScanner,
+    parse_gitdir_contents,
 };
 
 struct Fixture {
@@ -175,9 +175,7 @@ fn scans_fixture_repo_group_with_stop_descend_pruning_and_cycles() {
 
     // 符号链接环没有产生重复/失控遍历；结果确定性排序。
     let mut sorted = report.repos.clone();
-    sorted.sort_by(|a, b| {
-        common::path_key(&a.path).cmp(&common::path_key(&b.path))
-    });
+    sorted.sort_by_key(|a| common::path_key(&a.path));
     assert_eq!(report.repos, sorted);
 }
 
@@ -324,7 +322,9 @@ fn gitdir_file_classification_matches_parser() {
         }
     );
     match parse_gitdir_contents(main, "gitdir: /elsewhere/x\n").unwrap() {
-        GitFileKind::Other { gitdir } => assert_eq!(gitdir, std::path::PathBuf::from("/elsewhere/x")),
+        GitFileKind::Other { gitdir } => {
+            assert_eq!(gitdir, std::path::PathBuf::from("/elsewhere/x"))
+        }
         other => panic!("unexpected {other:?}"),
     }
 }

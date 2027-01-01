@@ -91,17 +91,14 @@ fn notifier_rate_stays_within_window_bound_under_load() {
     let events = Arc::new(AtomicU64::new(0));
 
     // 默认窗口路径（16ms）。
-    let notifier = Notifier::new(
-        |acc: &mut u64, event| *acc += event,
-        {
-            let callbacks = callbacks.clone();
-            let events = events.clone();
-            move |batch: Batch<u64>| {
-                callbacks.fetch_add(1, Ordering::Relaxed);
-                events.fetch_add(batch.events, Ordering::Relaxed);
-            }
-        },
-    )
+    let notifier = Notifier::new(|acc: &mut u64, event| *acc += event, {
+        let callbacks = callbacks.clone();
+        let events = events.clone();
+        move |batch: Batch<u64>| {
+            callbacks.fetch_add(1, Ordering::Relaxed);
+            events.fetch_add(batch.events, Ordering::Relaxed);
+        }
+    })
     .unwrap();
 
     // 持续 300ms 全速推事件。

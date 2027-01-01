@@ -159,11 +159,7 @@ impl BatchRequest {
     }
 
     /// 取扫描结果中显式选中的仓库（predicate 决定选择集；不自动加入其他仓库）。
-    pub fn from_scan_report<F>(
-        operation: Operation,
-        report: &ScanReport,
-        include: F,
-    ) -> Self
+    pub fn from_scan_report<F>(operation: Operation, report: &ScanReport, include: F) -> Self
     where
         F: Fn(&DiscoveredRepo) -> bool,
     {
@@ -179,10 +175,7 @@ impl BatchRequest {
 
     /// 取扫描结果中所有已发现的非 bare 仓库（显式全选时的便捷构造）。
     pub fn from_discovered(operation: Operation, repos: &[DiscoveredRepo]) -> Self {
-        Self::new(
-            operation,
-            repos.iter().map(|repo| repo.path.clone()),
-        )
+        Self::new(operation, repos.iter().map(|repo| repo.path.clone()))
     }
 
     /// 取一个 RepoGroup 的主仓与 linked worktrees（submodules 不纳入独立任务，
@@ -248,7 +241,10 @@ mod tests {
             "submodule worktrees are represented via parent precheck, not separate tasks"
         );
 
-        let discovered_repos = vec![discovered(main.clone(), "main"), discovered(submodule.clone(), "sub")];
+        let discovered_repos = vec![
+            discovered(main.clone(), "main"),
+            discovered(submodule.clone(), "sub"),
+        ];
         let from_discovered = BatchRequest::from_discovered(Operation::Status, &discovered_repos);
         assert_eq!(from_discovered.tasks.len(), 2);
         let report = ScanReport {
@@ -257,9 +253,8 @@ mod tests {
             groups: vec![group],
             stats: workspace_scan::ScanStats::default(),
         };
-        let filtered = BatchRequest::from_scan_report(Operation::Fetch, &report, |repo| {
-            repo.name == "main"
-        });
+        let filtered =
+            BatchRequest::from_scan_report(Operation::Fetch, &report, |repo| repo.name == "main");
         assert_eq!(filtered.tasks.len(), 1);
         assert_eq!(filtered.tasks[0].repo, main);
         let _ = std::fs::remove_dir_all(&root);

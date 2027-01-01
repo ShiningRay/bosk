@@ -95,10 +95,11 @@ impl ScanCache {
             path: path.to_path_buf(),
             source,
         })?;
-        let cache: Self = serde_json::from_slice(&bytes).map_err(|source| ScanError::CacheParse {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let cache: Self =
+            serde_json::from_slice(&bytes).map_err(|source| ScanError::CacheParse {
+                path: path.to_path_buf(),
+                source,
+            })?;
         if cache.version != CACHE_VERSION {
             return Err(ScanError::UnsupportedCacheVersion {
                 found: cache.version,

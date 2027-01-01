@@ -122,11 +122,8 @@ impl Drop for EventPump {
     }
 }
 
-fn pump_loop<F>(
-    throttle: Arc<Throttle<Vec<BatchEvent>>>,
-    signal: Arc<PumpSignal>,
-    mut on_batch: F,
-) where
+fn pump_loop<F>(throttle: Arc<Throttle<Vec<BatchEvent>>>, signal: Arc<PumpSignal>, mut on_batch: F)
+where
     F: FnMut(Vec<BatchEvent>) + Send + 'static,
 {
     let anchor = Instant::now();
@@ -221,7 +218,11 @@ mod tests {
         pump.finish();
         let stamps = stamps.lock().unwrap();
         assert!(*seen.lock().unwrap() == 45, "all events must be delivered");
-        assert!(stamps.len() <= 31, "expected throttle/cap to coalesce callbacks: {}", stamps.len());
+        assert!(
+            stamps.len() <= 31,
+            "expected throttle/cap to coalesce callbacks: {}",
+            stamps.len()
+        );
         for (index, stamp) in stamps.iter().enumerate() {
             let in_window = stamps[..=index]
                 .iter()

@@ -9,10 +9,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc};
 use std::thread;
 use std::time::Instant;
 
@@ -71,7 +71,10 @@ impl GixEngine {
         Self::from_thread_safe(tsr, path.to_path_buf())
     }
 
-    fn from_thread_safe(tsr: gix::ThreadSafeRepository, origin_path: PathBuf) -> EngineResult<Self> {
+    fn from_thread_safe(
+        tsr: gix::ThreadSafeRepository,
+        origin_path: PathBuf,
+    ) -> EngineResult<Self> {
         let repo = gix::Repository::from(&tsr);
         if repo.object_hash() != gix::hash::Kind::Sha1 {
             return Err(EngineError::new(
@@ -123,7 +126,8 @@ impl GixEngine {
 
     /// 懒创建并共享 cat-file 池（克隆共用同一实例）。
     fn cat_file(&self) -> &CatFilePool {
-        self.cat_file.get_or_init(|| CatFilePool::open(&self.origin_path))
+        self.cat_file
+            .get_or_init(|| CatFilePool::open(&self.origin_path))
     }
 
     /// 诊断（测试/运维用）：cat-file 池当前存活的子进程 pid 列表。
@@ -135,7 +139,9 @@ impl GixEngine {
     fn resolve_tree_id(repo: &gix::Repository, id: ObjectId) -> EngineResult<ObjectId> {
         let header = repo
             .try_find_header(id)
-            .map_err(|err| EngineError::wrap(EngineErrorKind::ObjectRead, "read object header", err))?
+            .map_err(|err| {
+                EngineError::wrap(EngineErrorKind::ObjectRead, "read object header", err)
+            })?
             .ok_or_else(|| {
                 EngineError::new(
                     EngineErrorKind::ObjectMissing,
@@ -220,7 +226,10 @@ impl GixEngine {
             return Err(EngineError::new(
                 EngineErrorKind::ProcessFailed,
                 "read blob (cat-file)",
-                format!("size changed between check and read: {} vs {}", meta.size, obj.meta.size),
+                format!(
+                    "size changed between check and read: {} vs {}",
+                    meta.size, obj.meta.size
+                ),
             ));
         }
         Ok(blob_from_parts(meta.oid, meta.size, obj.data, false))
@@ -259,11 +268,22 @@ fn map_entry_kind(kind: GixEntryKind) -> EntryKind {
 
 /// 组装 [`BlobData`]（gix 与 cat-file 池两条读路径共用的收尾：二进制嗅探
 /// 与文本解码；截断时按 git 启发式恒标 binary）。
-pub(crate) fn blob_from_parts(oid: Oid, total_size: u64, data: Vec<u8>, truncated: bool) -> BlobData {
-    let binary = truncated
-        || data[..data.len().min(BINARY_PROBE_BYTES)].contains(&0u8);
+pub(crate) fn blob_from_parts(
+    oid: Oid,
+    total_size: u64,
+    data: Vec<u8>,
+    truncated: bool,
+) -> BlobData {
+    let binary = truncated || data[..data.len().min(BINARY_PROBE_BYTES)].contains(&0u8);
     let text = (!binary).then(|| String::from_utf8_lossy(&data).into_owned());
-    BlobData { oid, total_size, data, truncated, binary, text }
+    BlobData {
+        oid,
+        total_size,
+        data,
+        truncated,
+        binary,
+        text,
+    }
 }
 
 fn signature_from(sig: &gix::actor::SignatureRef<'_>) -> Signature {
@@ -280,7 +300,11 @@ fn signature_from(sig: &gix::actor::SignatureRef<'_>) -> Signature {
 /// 校验 tree 内相对路径：`/` 分隔、禁空段/`.`/`..`/反斜杠/NUL。
 fn validate_tree_path(path: &str) -> EngineResult<Vec<String>> {
     if path.is_empty() {
-        return Err(EngineError::new(EngineErrorKind::PathInvalid, "parse path", "empty path"));
+        return Err(EngineError::new(
+            EngineErrorKind::PathInvalid,
+            "parse path",
+            "empty path",
+        ));
     }
     let mut comps = Vec::new();
     for comp in path.split('/') {
@@ -417,10 +441,13 @@ impl GitEngine for GixEngine {
             .references()
             .map_err(|err| EngineError::wrap(EngineErrorKind::RefsRead, "open references", err))?
             .all()
-            .map_err(|err| EngineError::wrap(EngineErrorKind::RefsRead, "iterate references", err))?
+            .map_err(|err| {
+                EngineError::wrap(EngineErrorKind::RefsRead, "iterate references", err)
+            })?
         {
-            let mut reference = reference
-                .map_err(|err| EngineError::wrap(EngineErrorKind::RefsRead, "read reference", err))?;
+            let mut reference = reference.map_err(|err| {
+                EngineError::wrap(EngineErrorKind::RefsRead, "read reference", err)
+            })?;
             // 先拷出名字（owned），后面 peel_to_id 需要 &mut reference。
             let name = reference.name().as_bstr().to_owned();
             let full_bytes = name.as_bytes();
@@ -459,7 +486,11 @@ impl GitEngine for GixEngine {
                 is_head,
             });
         }
-        out.sort_by(|a, b| kind_rank(a.kind).cmp(&kind_rank(b.kind)).then_with(|| a.name.cmp(&b.name)));
+        out.sort_by(|a, b| {
+            kind_rank(a.kind)
+                .cmp(&kind_rank(b.kind))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         Ok(out)
     }
 
@@ -533,7 +564,10 @@ impl GitEngine for GixEngine {
         match Self::read_blob_via_pool(self.cat_file(), oid, opts) {
             Ok(blob) => return Ok(blob),
             Err(err)
-                if matches!(err.kind, EngineErrorKind::ObjectMissing | EngineErrorKind::InvalidInput) =>
+                if matches!(
+                    err.kind,
+                    EngineErrorKind::ObjectMissing | EngineErrorKind::InvalidInput
+                ) =>
             {
                 return Err(err);
             }
@@ -662,8 +696,10 @@ fn try_run_stream(
     // 退化为不截断（Done.cutoff_applied=false 如实透出）。
     let graph = repo.commit_graph_if_enabled().unwrap_or(None);
     let min_generation = query.min_generation.unwrap_or(0);
-    let cutoff_applied =
-        min_generation >= 1 && graph.as_ref().is_some_and(|g| g.generation_numbers_available());
+    let cutoff_applied = min_generation >= 1
+        && graph
+            .as_ref()
+            .is_some_and(|g| g.generation_numbers_available());
 
     if tips.is_empty() {
         tx.send(StreamEvent::Done {
@@ -714,13 +750,13 @@ fn try_run_stream(
         if sent >= query.max_count {
             break;
         }
-        let info = info
-            .map_err(|err| EngineError::wrap(EngineErrorKind::WalkRead, "walk commit", err))?;
+        let info =
+            info.map_err(|err| EngineError::wrap(EngineErrorKind::WalkRead, "walk commit", err))?;
         // 元数据（author/subject）需要整个对象；parents/时间在 ByCommitTime
         // 排序下已由 walk 取过（有 commit-graph 时直接命中图，不重复解压）。
-        let commit = info
-            .object()
-            .map_err(|err| EngineError::wrap(EngineErrorKind::WalkRead, "load commit object", err))?;
+        let commit = info.object().map_err(|err| {
+            EngineError::wrap(EngineErrorKind::WalkRead, "load commit object", err)
+        })?;
         let subject = String::from_utf8_lossy(
             commit
                 .message()

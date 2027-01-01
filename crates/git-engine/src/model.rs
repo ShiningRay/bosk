@@ -319,7 +319,9 @@ pub struct BlobOptions {
 
 impl Default for BlobOptions {
     fn default() -> Self {
-        Self { max_bytes: DEFAULT_BLOB_MAX_BYTES }
+        Self {
+            max_bytes: DEFAULT_BLOB_MAX_BYTES,
+        }
     }
 }
 

@@ -204,18 +204,25 @@ impl Repo {
 
     fn git_in_str(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
         let bytes = self.run_git_in(dir, args, None, &[])?;
-        String::from_utf8(bytes)
-            .map_err(|e| format!("git {} in {} stdout not UTF-8: {e}", args.join(" "), dir.display()))
+        String::from_utf8(bytes).map_err(|e| {
+            format!(
+                "git {} in {} stdout not UTF-8: {e}",
+                args.join(" "),
+                dir.display()
+            )
+        })
     }
 
     pub fn git_str(&self, args: &[&str]) -> Result<String, String> {
         let bytes = self.run_git(args, None, &[])?;
-        String::from_utf8(bytes).map_err(|e| format!("git {} stdout not UTF-8: {e}", args.join(" ")))
+        String::from_utf8(bytes)
+            .map_err(|e| format!("git {} stdout not UTF-8: {e}", args.join(" ")))
     }
 
     pub fn git_str_stdin(&self, args: &[&str], input: &[u8]) -> Result<String, String> {
         let bytes = self.run_git(args, Some(input), &[])?;
-        String::from_utf8(bytes).map_err(|e| format!("git {} stdout not UTF-8: {e}", args.join(" ")))
+        String::from_utf8(bytes)
+            .map_err(|e| format!("git {} stdout not UTF-8: {e}", args.join(" ")))
     }
 
     pub fn git_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -311,8 +318,7 @@ impl Repo {
     pub fn write_worktree_file(&self, rel: &str, content: &[u8]) -> Result<(), String> {
         let full = self.path().join(rel);
         if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create dir for {rel:?}: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| format!("create dir for {rel:?}: {e}"))?;
         }
         fs::write(&full, content).map_err(|e| format!("write worktree file {rel:?}: {e}"))
     }
@@ -381,8 +387,7 @@ impl Repo {
         self.git_in_str(&sub, &["config", "user.name", "Bosk Sub"])?;
         self.git_in_str(&sub, &["config", "core.autocrlf", "false"])?;
         self.git_in_str(&sub, &["config", "commit.gpgsign", "false"])?;
-        fs::write(sub.join(file_name), content)
-            .map_err(|e| format!("write nested file: {e}"))?;
+        fs::write(sub.join(file_name), content).map_err(|e| format!("write nested file: {e}"))?;
         self.git_in_str(&sub, &["add", "-A"])?;
         self.git_in_str(&sub, &["commit", "-q", "-m", "nested baseline"])?;
         let head = self
@@ -487,14 +492,7 @@ impl Repo {
             let stage: u32 = stage_text
                 .parse()
                 .map_err(|e| format!("bad ls-files stage {stage_text:?}: {e}"))?;
-            entries.insert(
-                path,
-                IndexEntry {
-                    mode,
-                    sha,
-                    stage,
-                },
-            );
+            entries.insert(path, IndexEntry { mode, sha, stage });
         }
         Ok(entries)
     }
@@ -737,11 +735,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
             copy_dir_all(&src_path, &dst_path)?;
         } else {
             fs::copy(&src_path, &dst_path).map_err(|e| {
-                format!(
-                    "copy {} -> {}: {e}",
-                    src_path.display(),
-                    dst_path.display()
-                )
+                format!("copy {} -> {}: {e}", src_path.display(), dst_path.display())
             })?;
         }
     }
@@ -806,7 +800,8 @@ pub fn dump_fixture(repo: &Repo, meta: &FailureMeta<'_>) -> Result<PathBuf, Stri
         "Replay from the workspace root:\n\n  cargo test -p diff-core --test staging_golden_500 -- --case \"{}\"\n\nOr with the environment variable (PowerShell):\n\n  $env:BOSK_STAGING_GOLDEN_CASE = \"{}\"\n  cargo test -p diff-core --test staging_golden_500\n",
         meta.case_id, meta.case_id
     );
-    fs::write(dir.join("reproduce.txt"), replay).map_err(|e| format!("write reproduce.txt: {e}"))?;
+    fs::write(dir.join("reproduce.txt"), replay)
+        .map_err(|e| format!("write reproduce.txt: {e}"))?;
 
     // Best-effort live state captures before copying the repository.
     if let Ok(text) = repo.git_str(&["ls-files", "-s"]) {

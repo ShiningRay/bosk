@@ -66,7 +66,10 @@ impl<T> Throttle<T> {
     }
 
     /// 指定窗口。
-    pub fn with_window(window: Duration, merge: impl Fn(&mut T, T) + Send + Sync + 'static) -> Self {
+    pub fn with_window(
+        window: Duration,
+        merge: impl Fn(&mut T, T) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             window_ms: u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
             state: Mutex::new(ThrottleState::default()),

@@ -241,7 +241,10 @@ impl<K: Ord + Clone> CacheInvalidator<K> {
             }
         }
         for path in &deps.paths {
-            self.by_path.entry(path.clone()).or_default().insert(key.clone());
+            self.by_path
+                .entry(path.clone())
+                .or_default()
+                .insert(key.clone());
         }
     }
 
@@ -363,18 +366,42 @@ mod tests {
         ingest(&mut truncated, &wt("a"));
         ingest(&mut truncated, &wt("b"));
         assert!(truncated.is_truncated());
-        assert!(truncated.affects_path("anything"), "truncated is conservative");
+        assert!(
+            truncated.affects_path("anything"),
+            "truncated is conservative"
+        );
     }
 
     #[test]
     fn invalidator_only_invalidates_affected_keys() {
         let mut inv: CacheInvalidator<u32> = CacheInvalidator::new();
-        inv.register(1, CacheDeps { paths: vec!["src/a.rs".into()], ..Default::default() });
-        inv.register(2, CacheDeps { index: true, ..Default::default() });
-        inv.register(3, CacheDeps { refs: true, ..Default::default() });
+        inv.register(
+            1,
+            CacheDeps {
+                paths: vec!["src/a.rs".into()],
+                ..Default::default()
+            },
+        );
+        inv.register(
+            2,
+            CacheDeps {
+                index: true,
+                ..Default::default()
+            },
+        );
+        inv.register(
+            3,
+            CacheDeps {
+                refs: true,
+                ..Default::default()
+            },
+        );
         inv.register(
             4,
-            CacheDeps { paths: vec!["src/a.rs".into(), "src/b.rs".into()], ..Default::default() },
+            CacheDeps {
+                paths: vec!["src/a.rs".into(), "src/b.rs".into()],
+                ..Default::default()
+            },
         );
         assert_eq!(inv.len(), 4);
 
@@ -396,14 +423,30 @@ mod tests {
         let mut truncated = ChangeBatch::new(1);
         ingest(&mut truncated, &wt("x"));
         ingest(&mut truncated, &wt("y"));
-        assert_eq!(inv.invalidate(&truncated), vec![1, 2, 3, 4], "truncated = full");
+        assert_eq!(
+            inv.invalidate(&truncated),
+            vec![1, 2, 3, 4],
+            "truncated = full"
+        );
     }
 
     #[test]
     fn invalidator_register_replaces_old_deps() {
         let mut inv: CacheInvalidator<u32> = CacheInvalidator::new();
-        inv.register(1, CacheDeps { paths: vec!["old.txt".into()], ..Default::default() });
-        inv.register(1, CacheDeps { paths: vec!["new.txt".into()], ..Default::default() });
+        inv.register(
+            1,
+            CacheDeps {
+                paths: vec!["old.txt".into()],
+                ..Default::default()
+            },
+        );
+        inv.register(
+            1,
+            CacheDeps {
+                paths: vec!["new.txt".into()],
+                ..Default::default()
+            },
+        );
 
         let mut batch_old = ChangeBatch::new(8);
         ingest(&mut batch_old, &wt("old.txt"));

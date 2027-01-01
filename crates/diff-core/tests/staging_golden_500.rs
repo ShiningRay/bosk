@@ -18,7 +18,7 @@ mod golden_support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use diff_core::patch::{parse_patch, FilePatch, LineKind};
+use diff_core::patch::{FilePatch, LineKind, parse_patch};
 use diff_core::stage::{
     FileSelection, HunkSelection, StageError, StageOutcome, StageRequest, StageSelection, stage,
     unstage,
@@ -191,7 +191,9 @@ fn scenario_list() -> Vec<Scenario> {
         ];
         let base = Doc::mixed(
             &lines,
-            &["\r\n", "\n", "\r\n", "\n", "\r\n", "\r\n", "\n", "\r\n", "\n", "\r\n"],
+            &[
+                "\r\n", "\n", "\r\n", "\n", "\r\n", "\r\n", "\n", "\r\n", "\n", "\r\n",
+            ],
         );
         let mut post = base.clone();
         post.set(1, "LINE 02 CHANGED");
@@ -232,7 +234,9 @@ fn scenario_list() -> Vec<Scenario> {
     }
     {
         let base = Doc::uniform(
-            &["line 01", "line 02", "line 03", "line 04", "line 05", "line 06"],
+            &[
+                "line 01", "line 02", "line 03", "line 04", "line 05", "line 06",
+            ],
             "\n",
             true,
         );
@@ -454,9 +458,7 @@ fn scenario_list() -> Vec<Scenario> {
     }
     {
         let base: Vec<u8> = (0..128u8).collect();
-        let post: Vec<u8> = (0..128u8)
-            .map(|i| if i == 64 { 255 } else { i })
-            .collect();
+        let post: Vec<u8> = (0..128u8).map(|i| if i == 64 { 255 } else { i }).collect();
         out.push(Scenario {
             id: "binary/new-nul",
             category: "binary",
@@ -481,10 +483,7 @@ fn scenario_list() -> Vec<Scenario> {
     }
     {
         let base: Vec<u8> = (0..=255u8).rev().collect();
-        let post: Vec<u8> = base
-            .iter()
-            .map(|b| if *b == 42 { 7 } else { *b })
-            .collect();
+        let post: Vec<u8> = base.iter().map(|b| if *b == 42 { 7 } else { *b }).collect();
         out.push(Scenario {
             id: "binary/rename-modify-nul",
             category: "binary",
@@ -501,7 +500,9 @@ fn scenario_list() -> Vec<Scenario> {
     // ---------------- Partial line overlap ----------------
     {
         let base = Doc::uniform(
-            &["row 1", "row 2", "row 3", "row 4", "row 5", "row 6", "row 7"],
+            &[
+                "row 1", "row 2", "row 3", "row 4", "row 5", "row 6", "row 7",
+            ],
             "\n",
             true,
         );
@@ -518,11 +519,7 @@ fn scenario_list() -> Vec<Scenario> {
         ));
     }
     {
-        let base = Doc::uniform(
-            &["a1", "a2", "a3", "a4", "a5", "a6"],
-            "\n",
-            true,
-        );
+        let base = Doc::uniform(&["a1", "a2", "a3", "a4", "a5", "a6"], "\n", true);
         let mut post = base.clone();
         post.remove(2);
         post.insert(2, "NEW A", "\n");
@@ -627,11 +624,7 @@ fn scenario_list() -> Vec<Scenario> {
 
     // ---------------- Empty files / new files / deleted files ----------------
     {
-        let post = Doc::uniform(
-            &["first", "second", "third", "fourth", "fifth"],
-            "\n",
-            true,
-        );
+        let post = Doc::uniform(&["first", "second", "third", "fourth", "fifth"], "\n", true);
         out.push(modify_scenario(
             "empty/from-empty-to-text",
             "empty_file",
@@ -641,11 +634,7 @@ fn scenario_list() -> Vec<Scenario> {
         ));
     }
     {
-        let base = Doc::uniform(
-            &["first", "second", "third", "fourth", "fifth"],
-            "\n",
-            true,
-        );
+        let base = Doc::uniform(&["first", "second", "third", "fourth", "fifth"], "\n", true);
         out.push(modify_scenario(
             "empty/from-text-to-empty",
             "empty_file",
@@ -683,7 +672,13 @@ fn scenario_list() -> Vec<Scenario> {
     }
     {
         let post = Doc::uniform(
-            &["fresh one", "fresh two", "fresh three", "fresh four", "fresh five"],
+            &[
+                "fresh one",
+                "fresh two",
+                "fresh three",
+                "fresh four",
+                "fresh five",
+            ],
             "\n",
             true,
         );
@@ -730,11 +725,7 @@ fn scenario_list() -> Vec<Scenario> {
         });
     }
     {
-        let base = Doc::uniform(
-            &["one", "two", "three", "four", "five"],
-            "\n",
-            true,
-        );
+        let base = Doc::uniform(&["one", "two", "three", "four", "five"], "\n", true);
         out.push(Scenario {
             id: "deletefile/plain",
             category: "deleted_file",
@@ -879,7 +870,11 @@ fn scenario_list() -> Vec<Scenario> {
         out.push(Scenario {
             id: "symlink/rename-target",
             category: "symlink",
-            baseline: vec![FileSpec::special("old-link", 0o120000, b"target-old".to_vec())],
+            baseline: vec![FileSpec::special(
+                "old-link",
+                0o120000,
+                b"target-old".to_vec(),
+            )],
             action: Action::IndexOps {
                 ops: vec![
                     IndexOp::Remove {
@@ -954,12 +949,7 @@ fn scenario_list() -> Vec<Scenario> {
     }
     {
         let base = Doc::uniform(
-            &[
-                "\u{feff}// 第一行",
-                "// 第二行",
-                "// 第三行",
-                "// 第四行",
-            ],
+            &["\u{feff}// 第一行", "// 第二行", "// 第三行", "// 第四行"],
             "\n",
             true,
         );
@@ -1006,7 +996,14 @@ fn scenario_list() -> Vec<Scenario> {
     {
         let base = Doc::uniform(
             &[
-                "第一行", "第二行", "第三行", "第四行", "第五行", "第六行", "第七行", "第八行",
+                "第一行",
+                "第二行",
+                "第三行",
+                "第四行",
+                "第五行",
+                "第六行",
+                "第七行",
+                "第八行",
             ],
             "\n",
             true,
@@ -1042,7 +1039,9 @@ fn scenario_list() -> Vec<Scenario> {
         let long_old = "x".repeat(40_000);
         let long_new = "y".repeat(40_000);
         let base = Doc::uniform(
-            &["line 01", "line 02", &long_old, "line 04", "line 05", "line 06"],
+            &[
+                "line 01", "line 02", &long_old, "line 04", "line 05", "line 06",
+            ],
             "\n",
             true,
         );
@@ -1134,7 +1133,9 @@ fn scenario_list() -> Vec<Scenario> {
     // ---------------- Pure add / pure delete / block changes ----------------
     {
         let base = Doc::uniform(
-            &["line 01", "line 02", "line 03", "line 04", "line 05", "line 06"],
+            &[
+                "line 01", "line 02", "line 03", "line 04", "line 05", "line 06",
+            ],
             "\n",
             true,
         );
@@ -1218,7 +1219,11 @@ fn expected_target_path(action: &Action) -> Option<String> {
         | Action::DeleteFile { path } => Some(path.clone()),
         Action::Rename { to, .. } => Some(to.clone()),
         Action::IndexOps { ops } => {
-            if let Some(IndexOp::Set { path, .. }) = ops.iter().rev().find(|op| matches!(op, IndexOp::Set { .. })) {
+            if let Some(IndexOp::Set { path, .. }) = ops
+                .iter()
+                .rev()
+                .find(|op| matches!(op, IndexOp::Set { .. }))
+            {
                 Some(path.clone())
             } else {
                 match ops.last() {
@@ -1440,7 +1445,11 @@ fn generate_cases(prepared: &PreparedScenario) -> Vec<CaseSpec> {
     push("whole", StageSelection::WholeFile, false);
 
     if category == "submodule" {
-        push("lines-empty", StageSelection::Lines(FileSelection::default()), false);
+        push(
+            "lines-empty",
+            StageSelection::Lines(FileSelection::default()),
+            false,
+        );
         push("hunks-empty", StageSelection::Hunks(Vec::new()), false);
         if !patch.hunks.is_empty() {
             let changed = changed_positions(patch);
@@ -1472,13 +1481,21 @@ fn generate_cases(prepared: &PreparedScenario) -> Vec<CaseSpec> {
 
     if patch.is_binary {
         push("hunks-empty", StageSelection::Hunks(Vec::new()), false);
-        push("lines-empty", StageSelection::Lines(FileSelection::default()), false);
+        push(
+            "lines-empty",
+            StageSelection::Lines(FileSelection::default()),
+            false,
+        );
         push("hunks-index-0", StageSelection::Hunks(vec![0]), false);
         return cases;
     }
 
     if patch.hunks.is_empty() {
-        push("lines-empty", StageSelection::Lines(FileSelection::default()), false);
+        push(
+            "lines-empty",
+            StageSelection::Lines(FileSelection::default()),
+            false,
+        );
         push("hunks-empty", StageSelection::Hunks(Vec::new()), false);
         push("bad-hunk-index", StageSelection::Hunks(vec![0]), false);
         push("bad-line-index", make_lines_selection(&[(0, 0)]), false);
@@ -1527,11 +1544,8 @@ fn generate_cases(prepared: &PreparedScenario) -> Vec<CaseSpec> {
                 reversed.push(last);
             }
             push("hunks-rev-dup", StageSelection::Hunks(reversed), false);
-            let first_hunk_changed: Vec<(usize, usize)> = changed
-                .iter()
-                .copied()
-                .filter(|&(h, _)| h == 0)
-                .collect();
+            let first_hunk_changed: Vec<(usize, usize)> =
+                changed.iter().copied().filter(|&(h, _)| h == 0).collect();
             if !first_hunk_changed.is_empty() {
                 push(
                     "hunk-0-lines",
@@ -1600,25 +1614,14 @@ fn generate_cases(prepared: &PreparedScenario) -> Vec<CaseSpec> {
         }
 
         if !contexts.is_empty() {
-            push(
-                "context-only",
-                make_lines_selection(&contexts),
-                false,
-            );
-            let first_hunk_context: Vec<(usize, usize)> = contexts
-                .iter()
-                .copied()
-                .filter(|&(h, _)| h == 0)
-                .collect();
+            push("context-only", make_lines_selection(&contexts), false);
+            let first_hunk_context: Vec<(usize, usize)> =
+                contexts.iter().copied().filter(|&(h, _)| h == 0).collect();
             let first_hunk_change = changed.iter().copied().find(|&(h, _)| h == 0);
             if let Some(change) = first_hunk_change {
                 let mut entries = first_hunk_context;
                 entries.push(change);
-                push(
-                    "lines-context-plus",
-                    make_lines_selection(&entries),
-                    false,
-                );
+                push("lines-context-plus", make_lines_selection(&entries), false);
             }
         }
     } else {
@@ -1750,8 +1753,8 @@ fn validate_no_newline_rules(
                 .rev()
                 .find(|(_, previous)| previous.kind != LineKind::Addition);
             if let Some((previous_index, previous_line)) = previous_old {
-                let removed = previous_line.kind == LineKind::Deletion
-                    && chosen.contains(&previous_index);
+                let removed =
+                    previous_line.kind == LineKind::Deletion && chosen.contains(&previous_index);
                 if previous_line.no_newline && !removed {
                     return Err(ErrorExpectation::Build);
                 }
@@ -1855,10 +1858,8 @@ fn expected_for_stage(
     };
     let whole_file = matches!(selection, StageSelection::WholeFile);
     let has_selected_changes = !selected.is_empty();
-    let has_metadata = patch.is_new_file
-        || patch.is_deleted
-        || patch.is_rename
-        || patch.has_mode_change();
+    let has_metadata =
+        patch.is_new_file || patch.is_deleted || patch.is_rename || patch.has_mode_change();
     if !has_selected_changes && !(whole_file && has_metadata) {
         return Ok(StageExpectation::NoOp);
     }
@@ -1892,13 +1893,7 @@ fn expected_for_stage(
         if !selects_addition {
             return Err("test model: gitlink selection without the new commit line".to_string());
         }
-        expected.insert(
-            new_path.to_string(),
-            ExpectedEntry {
-                mode,
-                sha: new_sha,
-            },
-        );
+        expected.insert(new_path.to_string(), ExpectedEntry { mode, sha: new_sha });
         return Ok(StageExpectation::Applied(expected));
     }
 
@@ -1916,10 +1911,7 @@ fn expected_for_stage(
     }
 
     if patch.is_new_file {
-        let mode = patch
-            .new_file_mode
-            .or(patch.new_mode)
-            .unwrap_or(0o100644);
+        let mode = patch.new_file_mode.or(patch.new_mode).unwrap_or(0o100644);
         let sha = repo.blob_sha(&new_bytes)?;
         expected.insert(new_path.to_string(), ExpectedEntry { mode, sha });
         return Ok(StageExpectation::Applied(expected));
@@ -1963,14 +1955,11 @@ fn run_case(
     let baseline = &prepared.baseline;
 
     if case.unstage_whole_staged {
-        let full_plan = expected_for_stage(
-            repo,
-            baseline,
-            patch,
-            &StageSelection::WholeFile,
-        )?;
+        let full_plan = expected_for_stage(repo, baseline, patch, &StageSelection::WholeFile)?;
         let StageExpectation::Applied(full_index) = full_plan else {
-            return Err("internal: whole-file unstage replay requires an applicable whole patch".into());
+            return Err(
+                "internal: whole-file unstage replay requires an applicable whole patch".into(),
+            );
         };
         repo.apply_cached_patch(&prepared.patch_bytes)?;
         repo.verify_golden(baseline, &full_index)?;
@@ -1993,8 +1982,8 @@ fn run_case(
     match plan {
         StageExpectation::Applied(expected) => {
             let request = StageRequest::new(patch, case.selection.clone());
-            let outcome = stage(repo.path(), &request)
-                .map_err(|err| format!("stage failed: {err}"))?;
+            let outcome =
+                stage(repo.path(), &request).map_err(|err| format!("stage failed: {err}"))?;
             if !matches!(outcome, StageOutcome::Applied { .. }) {
                 return Err(format!("expected StageOutcome::Applied, got {outcome:?}"));
             }
@@ -2006,7 +1995,9 @@ fn run_case(
             let outcome = unstage(repo.path(), &request)
                 .map_err(|err| format!("unstage after stage failed: {err}"))?;
             if !matches!(outcome, StageOutcome::Applied { .. }) {
-                return Err(format!("expected unstage StageOutcome::Applied, got {outcome:?}"));
+                return Err(format!(
+                    "expected unstage StageOutcome::Applied, got {outcome:?}"
+                ));
             }
             repo.verify_golden(baseline, &baseline.expected_index())?;
         }
@@ -2029,7 +2020,10 @@ fn run_case(
                 (kind, &result),
                 (ErrorExpectation::Binary, Err(StageError::Binary { .. }))
                     | (ErrorExpectation::Build, Err(StageError::Build(_)))
-                    | (ErrorExpectation::BadSelection, Err(StageError::BadSelection(_)))
+                    | (
+                        ErrorExpectation::BadSelection,
+                        Err(StageError::BadSelection(_))
+                    )
             );
             if !matches_error {
                 return Err(format!(
@@ -2093,7 +2087,9 @@ struct HarnessOptions {
 
 fn parse_args() -> Result<HarnessOptions, String> {
     let mut options = HarnessOptions {
-        only_case: std::env::var("BOSK_STAGING_GOLDEN_CASE").ok().filter(|s| !s.is_empty()),
+        only_case: std::env::var("BOSK_STAGING_GOLDEN_CASE")
+            .ok()
+            .filter(|s| !s.is_empty()),
         list: false,
         force_fail: std::env::var("BOSK_STAGING_GOLDEN_FORCE_FAIL")
             .ok()
@@ -2411,10 +2407,7 @@ fn real_main() -> Result<(), String> {
                     },
                 )?;
                 eprintln!("[FAIL] {}\n{err}", case.id);
-                eprintln!(
-                    "fixture dumped to {}",
-                    display_path(&dir)
-                );
+                eprintln!("fixture dumped to {}", display_path(&dir));
                 eprintln!(
                     "replay: cargo test -p diff-core --test staging_golden_500 -- --case \"{}\"",
                     case.id
@@ -2428,42 +2421,43 @@ fn real_main() -> Result<(), String> {
         let force_fail = options.force_fail.as_deref();
         let verbose = options.verbose;
         let scenario_ref = &scenarios;
-        let mut runs: Vec<ScenarioRun> = std::thread::scope(|scope| -> Result<Vec<ScenarioRun>, String> {
-            let mut handles = Vec::new();
-            for worker in 0..jobs {
-                let handle = scope.spawn(move || -> Result<Vec<ScenarioRun>, String> {
-                    let mut repo = Repo::init()?;
-                    let mut local_runs = Vec::new();
-                    for (index, scenario) in scenario_ref.iter().enumerate() {
-                        if index % jobs != worker {
-                            continue;
+        let mut runs: Vec<ScenarioRun> =
+            std::thread::scope(|scope| -> Result<Vec<ScenarioRun>, String> {
+                let mut handles = Vec::new();
+                for worker in 0..jobs {
+                    let handle = scope.spawn(move || -> Result<Vec<ScenarioRun>, String> {
+                        let mut repo = Repo::init()?;
+                        let mut local_runs = Vec::new();
+                        for (index, scenario) in scenario_ref.iter().enumerate() {
+                            if index % jobs != worker {
+                                continue;
+                            }
+                            local_runs.push(run_scenario_worker(
+                                &mut repo,
+                                index,
+                                scenario.clone(),
+                                force_fail,
+                                verbose,
+                            ));
                         }
-                        local_runs.push(run_scenario_worker(
-                            &mut repo,
-                            index,
-                            scenario.clone(),
-                            force_fail,
-                            verbose,
-                        ));
-                    }
-                    Ok(local_runs)
-                });
-                handles.push(handle);
-            }
-            let mut collected = Vec::new();
-            for handle in handles {
-                match handle.join() {
-                    Ok(result) => collected.extend(result?),
-                    Err(payload) => {
-                        return Err(format!(
-                            "worker thread panicked: {}",
-                            panic_message(payload)
-                        ));
+                        Ok(local_runs)
+                    });
+                    handles.push(handle);
+                }
+                let mut collected = Vec::new();
+                for handle in handles {
+                    match handle.join() {
+                        Ok(result) => collected.extend(result?),
+                        Err(payload) => {
+                            return Err(format!(
+                                "worker thread panicked: {}",
+                                panic_message(payload)
+                            ));
+                        }
                     }
                 }
-            }
-            Ok(collected)
-        })?;
+                Ok(collected)
+            })?;
         runs.sort_by_key(|run| run.index);
 
         let mut total_cases = 0usize;

@@ -9,9 +9,9 @@ use std::fs;
 use std::path::{Component, Path};
 
 use crate::error::ConflictError;
-use crate::git::{argv_strings, run_git_checked, RawGitOutput};
+use crate::git::{RawGitOutput, argv_strings, run_git_checked};
 use crate::merge::ResolvedFile;
-use crate::state::{detect_conflict_state, OperationKind};
+use crate::state::{OperationKind, detect_conflict_state};
 
 /// 显式 git 写命令（stage / continue / abort）的执行结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,10 +174,7 @@ pub fn continue_operation(
     };
     let extra_env: &[(&str, &str)] = match kind {
         OperationKind::Merge => &[("GIT_EDITOR", "true"), ("GIT_MERGE_AUTOEDIT", "no")],
-        OperationKind::Rebase => &[
-            ("GIT_EDITOR", "true"),
-            ("GIT_SEQUENCE_EDITOR", "true"),
-        ],
+        OperationKind::Rebase => &[("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")],
         OperationKind::CherryPick | OperationKind::Revert => &[("GIT_EDITOR", "true")],
     };
     let raw = run_git_checked(repo, args, extra_env)?;
@@ -188,10 +185,7 @@ pub fn continue_operation(
 /// `git cherry-pick --abort` / `git revert --abort`）。
 ///
 /// 只会在调用者显式调用时执行；操作类型不匹配或当前无该操作时返回错误。
-pub fn abort_operation(
-    repo: &Path,
-    kind: OperationKind,
-) -> Result<CommandOutcome, ConflictError> {
+pub fn abort_operation(repo: &Path, kind: OperationKind) -> Result<CommandOutcome, ConflictError> {
     verify_operation(repo, kind)?;
     let args: &[&str] = match kind {
         OperationKind::Merge => &["merge", "--abort"],

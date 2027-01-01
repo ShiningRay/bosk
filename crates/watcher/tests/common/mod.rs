@@ -73,7 +73,27 @@ pub fn init_plain_dir(tag: &str) -> TempRepo {
 
 /// 启动 watcher（失败直接 panic，测试语义）。
 pub fn start(repo: &Path, config: WatchConfig) -> (RepoWatcher, Receiver<ChangeBatch>) {
-    RepoWatcher::with_config(repo, config).expect("start watcher")
+    // macOS FSEvents 的 watch 起点按事件 ID 捕获，但刚写完的 fixture 事件
+    // （git init / mkdir / 预置文件）可能尚未分配事件 ID，启动流后会被回放。
+    // 先静置让事件落定，再把启动后短时间内可能回放的旧批次排空，保证用例
+    // 从干净通道开始。其它平台（inotify / ReadDirectoryChangesW）不会回放。
+    #[cfg(target_os = "macos")]
+    std::thread::sleep(Duration::from_millis(300));
+    let debounce = config.debounce;
+    let (watcher, rx) = RepoWatcher::with_config(repo, config).expect("start watcher");
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = Instant::now() + debounce + Duration::from_millis(500);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(remaining) {
+                Ok(_stale_batch) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = debounce;
+    (watcher, rx)
 }
 
 /// 等一个批次（超时视为失败）。

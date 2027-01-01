@@ -13,10 +13,7 @@ pub enum WatchError {
     /// 注册监听失败。
     Notify(notify::Error),
     /// 打开仓库路径（canonicalize 等）失败。
-    Io {
-        path: PathBuf,
-        source: io::Error,
-    },
+    Io { path: PathBuf, source: io::Error },
     /// 配置越界（防抖窗口须在 500–1000ms、路径集上限 > 0 等）。
     Config(String),
     /// worker 线程创建失败。

@@ -74,12 +74,11 @@ pub fn stage_and_verify(
     }
     let sel = diff_core::selection_for_line_marks(file_patch, &marks);
     let selected_set: std::collections::HashSet<_> = marks.iter().copied().collect();
-    let selected_changed: Vec<(diff_core::LineKind, String)> =
-        diff_core::changed_lines(file_patch)
-            .into_iter()
-            .filter(|(_, o, n, _)| selected_set.contains(&(*o, *n)))
-            .map(|(k, _, _, c)| (k, c.to_string()))
-            .collect();
+    let selected_changed: Vec<(diff_core::LineKind, String)> = diff_core::changed_lines(file_patch)
+        .into_iter()
+        .filter(|(_, o, n, _)| selected_set.contains(&(*o, *n)))
+        .map(|(k, _, _, c)| (k, c.to_string()))
+        .collect();
     if selected_changed.is_empty() {
         return fail("选区内没有变更行（只有上下文行）".into());
     }
@@ -107,13 +106,12 @@ pub fn stage_and_verify(
     }
 
     // 验证 1：`git diff --cached` 的变更行与选区逐字一致（类型 + 内容）。
-    let cached = match diff_core::gitcli::git_text(
-        repo,
-        &["-c", "core.autocrlf=false", "diff", "--cached"],
-    ) {
-        Ok(t) => t,
-        Err(e) => return fail(format!("读取 git diff --cached 失败：{e}")),
-    };
+    let cached =
+        match diff_core::gitcli::git_text(repo, &["-c", "core.autocrlf=false", "diff", "--cached"])
+        {
+            Ok(t) => t,
+            Err(e) => return fail(format!("读取 git diff --cached 失败：{e}")),
+        };
     log.log("git-diff-cached", &cached);
     let cached_files = match diff_core::parse_patch(&cached) {
         Ok(f) => f,
@@ -162,9 +160,7 @@ pub fn stage_and_verify(
     };
     let summary = format!(
         "selection: path={} side={:?} {}..={}\nselected changed lines: {} (+{added}/-{deleted})\nverdict: byte_identical={content_equal}\n--- git diff --cached ---\n{cached}",
-        file_patch
-            .target_path()
-            .unwrap_or("<unknown>"),
+        file_patch.target_path().unwrap_or("<unknown>"),
         range.side(),
         range.start(),
         range.end(),

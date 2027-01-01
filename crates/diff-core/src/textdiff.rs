@@ -188,14 +188,8 @@ mod tests {
         // "注释" → "備注"：histogram 把未变的「注」滑动到新位置，
         // 改动落点为「释」↔「備」。断言只要求被改动的单字内容正确。
         let (old_spans, new_spans) = word_diff_char_spans("中文注释", "中文備注");
-        let old_texts: Vec<&str> = old_spans
-            .iter()
-            .map(|r| &"中文注释"[r.clone()])
-            .collect();
-        let new_texts: Vec<&str> = new_spans
-            .iter()
-            .map(|r| &"中文備注"[r.clone()])
-            .collect();
+        let old_texts: Vec<&str> = old_spans.iter().map(|r| &"中文注释"[r.clone()]).collect();
+        let new_texts: Vec<&str> = new_spans.iter().map(|r| &"中文備注"[r.clone()]).collect();
         assert_eq!(old_texts, vec!["释"]);
         assert_eq!(new_texts, vec!["備"]);
     }

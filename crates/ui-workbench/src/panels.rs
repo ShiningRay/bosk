@@ -226,9 +226,11 @@ impl CommitListPanel {
             (None, _) => Self {
                 focus,
                 graph: None,
-                placeholder: SharedString::from(entry.error.unwrap_or_else(|| {
-                    "Commit Graph：未连接仓库会话（#18）".to_string()
-                })),
+                placeholder: SharedString::from(
+                    entry
+                        .error
+                        .unwrap_or_else(|| "Commit Graph：未连接仓库会话（#18）".to_string()),
+                ),
             },
         }
     }
@@ -312,11 +314,7 @@ impl DiffPanel {
     }
 
     /// 以显式条目构建（测试注入 / 特殊装配路径用）。
-    pub fn with_entry(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        entry: SessionEntry,
-    ) -> Self {
+    pub fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
         let focus = cx.focus_handle();
         match (entry.session, entry.diff) {
             (Some(session), Some(bridge)) => Self {
@@ -552,11 +550,7 @@ pub fn install_default_layout(
     let status = panel_handle(cx.new(|cx| StatusPanel::for_area(window, cx, Some(area_id))));
     let status_id = status.panel_id(cx);
 
-    area.set_center(
-        DockLayout::tabs().panel_view(commits, cx),
-        window,
-        cx,
-    );
+    area.set_center(DockLayout::tabs().panel_view(commits, cx), window, cx);
     area.set_dock(
         DockPlacement::Left,
         DockLayout::tabs().panel_view(sidebar, cx),

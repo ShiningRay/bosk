@@ -52,7 +52,10 @@ impl GitHubHost {
             return Err(GitHubError::Config(format!("无效的 GitHub host：{raw}")));
         }
         let host = host.to_ascii_lowercase();
-        if matches!(host.as_str(), "github.com" | "www.github.com" | "api.github.com") {
+        if matches!(
+            host.as_str(),
+            "github.com" | "www.github.com" | "api.github.com"
+        ) {
             return Ok(Self::github_com());
         }
         let valid_chars = host
@@ -143,7 +146,10 @@ mod tests {
         assert_eq!(host, GitHubHost::github_com());
         assert_eq!(host.rest_url("/user"), "https://api.github.com/user");
         assert_eq!(host.graphql_url, "https://api.github.com/graphql");
-        assert_eq!(host.device_code_url(), "https://github.com/login/device/code");
+        assert_eq!(
+            host.device_code_url(),
+            "https://github.com/login/device/code"
+        );
         assert_eq!(
             host.access_token_url(),
             "https://github.com/login/oauth/access_token"
@@ -154,18 +160,31 @@ mod tests {
 
     #[test]
     fn enterprise_endpoints_follow_ghe_layout() {
-        for input in ["ghe.example.com", "https://ghe.example.com/", "GHE.Example.com"] {
+        for input in [
+            "ghe.example.com",
+            "https://ghe.example.com/",
+            "GHE.Example.com",
+        ] {
             let host = GitHubHost::parse(input).unwrap();
             assert_eq!(host.name, "ghe.example.com");
             assert_eq!(host.rest_base, "https://ghe.example.com/api/v3");
-            assert_eq!(host.rest_url("repos/o/r/pulls"), "https://ghe.example.com/api/v3/repos/o/r/pulls");
+            assert_eq!(
+                host.rest_url("repos/o/r/pulls"),
+                "https://ghe.example.com/api/v3/repos/o/r/pulls"
+            );
             assert_eq!(host.graphql_url, "https://ghe.example.com/api/graphql");
-            assert_eq!(host.device_code_url(), "https://ghe.example.com/login/device/code");
+            assert_eq!(
+                host.device_code_url(),
+                "https://ghe.example.com/login/device/code"
+            );
             assert_eq!(
                 host.access_token_url(),
                 "https://ghe.example.com/login/oauth/access_token"
             );
-            assert_eq!(host.verification_uri(), "https://ghe.example.com/login/device");
+            assert_eq!(
+                host.verification_uri(),
+                "https://ghe.example.com/login/device"
+            );
             assert!(host.is_enterprise);
         }
         let with_port = GitHubHost::parse("ghe.example.com:8443").unwrap();
@@ -174,7 +193,15 @@ mod tests {
 
     #[test]
     fn invalid_hosts_are_rejected() {
-        for bad in ["", "  ", "https://", "ghe.example.com/path", "user@ghe.example.com", "host with space", "a..b"] {
+        for bad in [
+            "",
+            "  ",
+            "https://",
+            "ghe.example.com/path",
+            "user@ghe.example.com",
+            "host with space",
+            "a..b",
+        ] {
             assert!(GitHubHost::parse(bad).is_err(), "should reject {bad:?}");
         }
     }
@@ -184,7 +211,10 @@ mod tests {
         let host = GitHubHost::from_base_url("http://127.0.0.1:4567/").unwrap();
         assert_eq!(host.rest_url("/user"), "http://127.0.0.1:4567/user");
         assert_eq!(host.graphql_url, "http://127.0.0.1:4567/graphql");
-        assert_eq!(host.device_code_url(), "http://127.0.0.1:4567/login/device/code");
+        assert_eq!(
+            host.device_code_url(),
+            "http://127.0.0.1:4567/login/device/code"
+        );
         assert_eq!(host.keychain_account(), "127.0.0.1:4567");
         assert!(GitHubHost::from_base_url("ftp://x").is_err());
         assert!(GitHubHost::from_base_url("not a url").is_err());

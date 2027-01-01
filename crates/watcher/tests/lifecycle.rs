@@ -26,7 +26,10 @@ fn assert_disconnected(rx: &Receiver<ChangeBatch>, wait: Duration) {
     let started = Instant::now();
     match rx.recv_timeout(wait) {
         Err(RecvTimeoutError::Disconnected) => {
-            eprintln!("[test] worker exited after {}ms", started.elapsed().as_millis());
+            eprintln!(
+                "[test] worker exited after {}ms",
+                started.elapsed().as_millis()
+            );
         }
         Err(RecvTimeoutError::Timeout) => {
             panic!("worker did not exit within {wait:?} (thread leak?)");
@@ -49,7 +52,10 @@ fn drop_stops_worker_and_releases_channel() {
     let started = Instant::now();
     drop(watcher);
     let drop_elapsed = started.elapsed();
-    assert!(drop_elapsed < Duration::from_secs(5), "drop must not hang: {drop_elapsed:?}");
+    assert!(
+        drop_elapsed < Duration::from_secs(5),
+        "drop must not hang: {drop_elapsed:?}"
+    );
     assert_disconnected(&rx, Duration::from_secs(5));
 }
 
@@ -65,7 +71,10 @@ fn stop_is_idempotent_and_waits_for_exit() {
     watcher.stop(); // 幂等：第二次立即返回。
     let second = started.elapsed();
     assert!(first < Duration::from_secs(5), "first stop: {first:?}");
-    assert!(second - first < Duration::from_millis(50), "second stop must be a no-op");
+    assert!(
+        second - first < Duration::from_millis(50),
+        "second stop must be a no-op"
+    );
     assert_disconnected(&rx, Duration::from_secs(5));
     watcher.stop(); // 第三次同样安全。
 }
@@ -81,7 +90,10 @@ fn stop_during_pending_window_does_not_hang() {
     let started = Instant::now();
     watcher.stop();
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(5), "stop while busy: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "stop while busy: {elapsed:?}"
+    );
     assert_disconnected(&rx, Duration::from_secs(5));
 }
 
@@ -125,5 +137,8 @@ fn plain_directory_without_git_still_works() {
     let batch = expect_batch(&rx, BATCH_WAIT);
     assert!(batch.worktree_changed());
     assert!(!batch.refs_changed() && !batch.index_changed());
-    assert_eq!(batch.worktree_paths().iter().collect::<Vec<_>>(), ["note.txt"]);
+    assert_eq!(
+        batch.worktree_paths().iter().collect::<Vec<_>>(),
+        ["note.txt"]
+    );
 }

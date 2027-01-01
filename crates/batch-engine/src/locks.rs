@@ -158,7 +158,9 @@ mod tests {
     fn repo_and_gitdir_keys_are_mutually_exclusive_and_cancellable() {
         let locks = RepoLocks::new();
         let first = layout("repo-a", "common-gitdir");
-        let guard = locks.acquire(&first, &CancelToken::new()).expect("acquire first");
+        let guard = locks
+            .acquire(&first, &CancelToken::new())
+            .expect("acquire first");
 
         // 同仓库（即便 gitdir 键不同）必须互斥。
         let same_repo = locks.clone();
@@ -167,30 +169,42 @@ mod tests {
             let guard = same_repo.acquire(&layout("repo-a", "other-gitdir"), &CancelToken::new());
             let _ = tx.send(guard.is_some());
         });
-        assert!(rx.recv_timeout(Duration::from_millis(60)).is_err(), "same repo must wait");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "same repo must wait"
+        );
         drop(guard);
         assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
         waiter.join().unwrap();
 
         // 不同仓库但共享 gitdir（linked worktree）也必须互斥。
-        let guard = locks.acquire(&first, &CancelToken::new()).expect("reacquire");
+        let guard = locks
+            .acquire(&first, &CancelToken::new())
+            .expect("reacquire");
         let shared_gitdir = locks.clone();
         let (tx, rx) = mpsc::channel();
         let waiter = thread::spawn(move || {
-            let guard = shared_gitdir.acquire(&layout("repo-b", "common-gitdir"), &CancelToken::new());
+            let guard =
+                shared_gitdir.acquire(&layout("repo-b", "common-gitdir"), &CancelToken::new());
             let _ = tx.send(guard.is_some());
         });
-        assert!(rx.recv_timeout(Duration::from_millis(60)).is_err(), "same gitdir must wait");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "same gitdir must wait"
+        );
         drop(guard);
         assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
         waiter.join().unwrap();
 
         // 等待中的取消请求返回 None（可取消，不卡死）。
-        let guard = locks.acquire(&first, &CancelToken::new()).expect("reacquire");
+        let guard = locks
+            .acquire(&first, &CancelToken::new())
+            .expect("reacquire");
         let cancelled_token = CancelToken::new();
         let cancel_probe = cancelled_token.clone();
         let wait_locks = locks.clone();
-        let thread_handle = thread::spawn(move || wait_locks.acquire(&first, &cancel_probe).is_some());
+        let thread_handle =
+            thread::spawn(move || wait_locks.acquire(&first, &cancel_probe).is_some());
         thread::sleep(Duration::from_millis(20));
         cancelled_token.cancel();
         assert!(!thread_handle.join().unwrap());

@@ -5,6 +5,18 @@
 [graph]
 all-features = true
 
+# 来源白名单（R6）：只允许 crates.io 与根 Cargo.toml [patch.crates-io] 中显式
+# 记录的 zed-industries 宽松许可 fork（calloop / khronos-egl）。任何新增 git
+# 依赖（尤其是 zed-industries/zed 编辑器本体）都会被 sources 门禁拒绝。
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+  "https://github.com/zed-industries/calloop",
+  "https://github.com/zed-industries/khronos-egl",
+]
+
 [licenses]
 version = 2
 allow = [

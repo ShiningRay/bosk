@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use git_engine::{
-    BlobOptions, CatFileConfig, CatFileType, CatFilePool, EngineErrorKind, GitEngine, GixEngine,
+    BlobOptions, CatFileConfig, CatFilePool, CatFileType, EngineErrorKind, GitEngine, GixEngine,
     Oid, open,
 };
 
@@ -177,7 +177,11 @@ fn read_content_and_metadata() {
         let obj = pool.read(&oid.to_string()).expect("pool read");
         assert_eq!(obj.meta.oid, oid, "回带 oid");
         assert_eq!(obj.meta.kind, CatFileType::Blob);
-        assert_eq!(obj.data.as_slice(), content.as_slice(), "内容应精确一致 ({name})");
+        assert_eq!(
+            obj.data.as_slice(),
+            content.as_slice(),
+            "内容应精确一致 ({name})"
+        );
         assert_eq!(obj.data.len() as u64, obj.meta.size);
         // `--batch-check`：只元数据。
         let meta = pool.check(&oid.to_string()).expect("pool check");
@@ -189,7 +193,9 @@ fn read_content_and_metadata() {
     let tree = f.rev_parse("HEAD^{tree}");
     let meta_tree = pool.check(&tree.to_string()).expect("check tree");
     assert_eq!(meta_tree.kind, CatFileType::Tree);
-    let peeled = pool.read(&format!("{head}^{{tree}}")).expect("read ^{tree}");
+    let peeled = pool
+        .read(&format!("{head}^{{tree}}"))
+        .expect("read ^{tree}");
     assert_eq!(peeled.meta.oid, tree, "^{tree} 应剥到同一棵树");
     assert_eq!(peeled.meta.kind, CatFileType::Tree);
     // 大小与 `git cat-file -s` 对照。
@@ -198,7 +204,10 @@ fn read_content_and_metadata() {
         .current_dir(&f.path)
         .output()
         .expect("git cat-file -s");
-    let git_size: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().expect("size");
+    let git_size: u64 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("size");
     assert_eq!(peeled.meta.size, git_size, "tree 大小与 git 对照");
 }
 
@@ -213,7 +222,9 @@ fn rev_path_requests() {
     assert_eq!(obj.data, b"alpha content\n");
     assert_eq!(obj.meta.kind, CatFileType::Blob);
     // 子目录文件。
-    let obj = pool.read(&format!("{head}:sub/nested.txt")).expect("read nested");
+    let obj = pool
+        .read(&format!("{head}:sub/nested.txt"))
+        .expect("read nested");
     assert_eq!(obj.data, b"nested file\n");
     // 目录 → tree 类型（调用方据此判「该路径无 blob」）。
     let meta = pool.check(&format!("{head}:sub")).expect("check dir");
@@ -224,7 +235,9 @@ fn rev_path_requests() {
     let err = pool.read(&format!("{head}:no/such/file.txt")).unwrap_err();
     assert_eq!(err.kind, EngineErrorKind::ObjectMissing);
     // 空文件：size 0、内容空、仍成功。
-    let obj = pool.read(&format!("{head}:empty.txt")).expect("read empty file");
+    let obj = pool
+        .read(&format!("{head}:empty.txt"))
+        .expect("read empty file");
     assert_eq!(obj.meta.size, 0);
     assert!(obj.data.is_empty());
     // 二进制文件原样透传。
@@ -257,7 +270,11 @@ fn missing_rev_keeps_pipe_in_sync() {
     let err = pool.read(&format!("{missing}:whatever.txt")).unwrap_err();
     assert_eq!(err.kind, EngineErrorKind::ObjectMissing);
     let err = pool.check("not-an-object-spec").unwrap_err();
-    assert_eq!(err.kind, EngineErrorKind::ObjectMissing, "git 对无法解析的请求回 missing");
+    assert_eq!(
+        err.kind,
+        EngineErrorKind::ObjectMissing,
+        "git 对无法解析的请求回 missing"
+    );
 
     let obj = pool.read(&good.to_string()).expect("read after missing");
     assert_eq!(obj.data, files[0].1);
@@ -267,7 +284,10 @@ fn missing_rev_keeps_pipe_in_sync() {
     let after = pool.process_ids();
     assert_eq!(before.len(), after.len(), "坏 rev 不应改变进程数");
     for pid in &before {
-        assert!(after.contains(pid), "进程 {pid} 应仍在池中（未被坏请求污染）");
+        assert!(
+            after.contains(pid),
+            "进程 {pid} 应仍在池中（未被坏请求污染）"
+        );
     }
 }
 
@@ -278,10 +298,16 @@ fn missing_rev_keeps_pipe_in_sync() {
 #[test]
 fn concurrent_reads_across_threads() {
     let (f, files) = fixture_with_files("concurrent");
-    let cfg = CatFileConfig { min_processes: 2, max_processes: 4, ..CatFileConfig::default() };
+    let cfg = CatFileConfig {
+        min_processes: 2,
+        max_processes: 4,
+        ..CatFileConfig::default()
+    };
     let pool = Arc::new(CatFilePool::open_with_config(&f.path, cfg).expect("config valid"));
-    let oids: Vec<Oid> =
-        files.iter().map(|(name, _)| f.rev_parse(&format!("HEAD:{name}"))).collect();
+    let oids: Vec<Oid> = files
+        .iter()
+        .map(|(name, _)| f.rev_parse(&format!("HEAD:{name}")))
+        .collect();
 
     // 预热（补齐保活进程）后再并发。
     pool.read(&oids[0].to_string()).expect("warm up");
@@ -328,16 +354,23 @@ fn crash_restart_recovers_pool() {
         kill_pid(*pid);
     }
     // 下一次调用自动重启并成功。
-    let obj = pool.read(&good.to_string()).expect("read after crash restart");
+    let obj = pool
+        .read(&good.to_string())
+        .expect("read after crash restart");
     assert_eq!(obj.data, files[0].1);
     let new_pids = pool.process_ids();
     assert_eq!(new_pids.len(), 2, "重启后仍应保活 2 个");
     for old in &pids {
         assert!(!new_pids.contains(old), "旧进程 {old} 不应再出现在池中");
-        assert!(wait_pid_gone(*old, Duration::from_secs(5)), "旧进程 {old} 应已被回收");
+        assert!(
+            wait_pid_gone(*old, Duration::from_secs(5)),
+            "旧进程 {old} 应已被回收"
+        );
     }
     // 新进程继续服务。
-    let obj = pool.read(&good.to_string()).expect("read on restarted pool");
+    let obj = pool
+        .read(&good.to_string())
+        .expect("read on restarted pool");
     assert_eq!(obj.data, files[0].1);
     pool.shutdown();
 }
@@ -350,8 +383,10 @@ fn crash_restart_recovers_pool() {
 fn shutdown_kills_children_and_cancels_requests() {
     let (f, files) = fixture_with_files("shutdown");
     let pool = Arc::new(CatFilePool::open(&f.path));
-    let oids: Vec<Oid> =
-        files.iter().map(|(name, _)| f.rev_parse(&format!("HEAD:{name}"))).collect();
+    let oids: Vec<Oid> = files
+        .iter()
+        .map(|(name, _)| f.rev_parse(&format!("HEAD:{name}")))
+        .collect();
     pool.read(&oids[0].to_string()).expect("warm up");
     let pids = pool.process_ids();
     assert!(!pids.is_empty());
@@ -385,7 +420,10 @@ fn shutdown_kills_children_and_cancels_requests() {
     worker.join().expect("worker thread joins after shutdown");
 
     for pid in &pids {
-        assert!(wait_pid_gone(*pid, Duration::from_secs(5)), "pid {pid} 应已死亡");
+        assert!(
+            wait_pid_gone(*pid, Duration::from_secs(5)),
+            "pid {pid} 应已死亡"
+        );
     }
     assert_eq!(pool.live_process_count(), 0, "shutdown 后无存活子进程");
     // 幂等 + 关闭后所有请求报 Cancelled。
@@ -405,7 +443,10 @@ fn pool_drop_reaps_all_children_no_zombies() {
         pool.read(&good.to_string()).expect("warm up");
         pool.check(&good.to_string()).expect("warm check");
         let pids = pool.process_ids();
-        assert!(pids.len() >= 3, "cycle {cycle}: 内容池 + 元数据池都应有进程");
+        assert!(
+            pids.len() >= 3,
+            "cycle {cycle}: 内容池 + 元数据池都应有进程"
+        );
         drop(pool);
         for pid in pids {
             assert!(
@@ -436,7 +477,10 @@ fn idle_reap_recycles_above_min() {
     assert_eq!(obj.data, files[0].1);
     let second = pool.process_ids();
     assert!(!second.contains(&first[0]), "空闲进程应被回收换新");
-    assert!(wait_pid_gone(first[0], Duration::from_secs(5)), "被回收的进程应已退出");
+    assert!(
+        wait_pid_gone(first[0], Duration::from_secs(5)),
+        "被回收的进程应已退出"
+    );
     pool.shutdown();
 }
 
@@ -480,7 +524,11 @@ fn gix_engine_read_paths_use_pool_with_gix_semantics() {
     for (name, content) in files.iter().take(3) {
         let oid = f.rev_parse(&format!("HEAD:{name}"));
         let blob = engine.read_blob(oid, defaults).expect("read_blob");
-        assert_eq!(blob.data.as_slice(), content.as_slice(), "read_blob ({name})");
+        assert_eq!(
+            blob.data.as_slice(),
+            content.as_slice(),
+            "read_blob ({name})"
+        );
         assert_eq!(blob.oid, oid);
         assert!(!blob.truncated);
     }
@@ -497,11 +545,17 @@ fn gix_engine_read_paths_use_pool_with_gix_semantics() {
     assert_eq!(blob.data, b"alpha content\n");
     assert_eq!(blob.oid, f.rev_parse("HEAD:a.txt"));
     assert!(
-        engine.read_blob_by_path(head, "no/such.txt", defaults).expect("no error").is_none(),
+        engine
+            .read_blob_by_path(head, "no/such.txt", defaults)
+            .expect("no error")
+            .is_none(),
         "缺失路径 → None"
     );
     assert!(
-        engine.read_blob_by_path(head, "sub", defaults).expect("no error").is_none(),
+        engine
+            .read_blob_by_path(head, "sub", defaults)
+            .expect("no error")
+            .is_none(),
         "目录路径 → None"
     );
     let bin = engine
@@ -520,7 +574,9 @@ fn gix_engine_read_paths_use_pool_with_gix_semantics() {
     // 超限截断：oid 与路径两条入口，语义与 gix 直读一致（不解压内容）。
     let small = BlobOptions { max_bytes: 4096 };
     let big_oid = f.rev_parse("HEAD:big.bin");
-    let t = engine.read_blob(big_oid, small).expect("read_blob oversize");
+    let t = engine
+        .read_blob(big_oid, small)
+        .expect("read_blob oversize");
     assert!(t.truncated);
     assert_eq!(t.total_size, BIG_SIZE);
     assert!(t.data.is_empty());
@@ -547,7 +603,11 @@ fn gix_engine_read_paths_use_pool_with_gix_semantics() {
 #[test]
 fn config_validation_rejects_bad_pool_config() {
     let f = Fixture::new("config");
-    let cfg = CatFileConfig { min_processes: 4, max_processes: 2, ..CatFileConfig::default() };
+    let cfg = CatFileConfig {
+        min_processes: 4,
+        max_processes: 2,
+        ..CatFileConfig::default()
+    };
     let err = CatFilePool::open_with_config(&f.path, cfg).unwrap_err();
     assert_eq!(err.kind, EngineErrorKind::InvalidInput);
 }

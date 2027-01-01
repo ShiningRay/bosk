@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use git_engine::{
-    CommitQuery, CommitRow, CommitStream, DrainEvent, DrainOutcome, GitEngine, open,
-};
+use git_engine::{CommitQuery, CommitRow, CommitStream, DrainEvent, DrainOutcome, GitEngine, open};
 
 struct Fixture {
     path: PathBuf,
@@ -21,11 +19,8 @@ struct Fixture {
 impl Fixture {
     /// 建一个空 git 仓库，本地身份 + 确定性递增时间。
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "bosk-git-engine-{}-{}",
-            name,
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("bosk-git-engine-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create fixture dir");
         git(&path, &["init", "-b", "main"]);
@@ -48,7 +43,11 @@ impl Fixture {
             .args(["add", "."])
             .output()
             .expect("git add");
-        assert!(add.status.success(), "git add failed: {}", String::from_utf8_lossy(&add.stderr));
+        assert!(
+            add.status.success(),
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
         let commit = self
             .raw(&[
                 ("GIT_AUTHOR_DATE", date.as_str()),
@@ -156,11 +155,18 @@ fn read_all_with_done(
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match git_engine::drain_available(&stream, |event| match event {
-            DrainEvent::Batch { start_index, rows: batch } => {
+            DrainEvent::Batch {
+                start_index,
+                rows: batch,
+            } => {
                 assert_eq!(start_index, rows.len(), "批次必须连续无重叠");
                 rows.extend(batch);
             }
-            DrainEvent::Done { total, cutoff_applied, .. } => {
+            DrainEvent::Done {
+                total,
+                cutoff_applied,
+                ..
+            } => {
                 done = Some((total, cutoff_applied));
             }
         }) {
@@ -246,13 +252,14 @@ fn linear_history_matches_git_topo_and_date_order() {
     // 元数据抽查：首条 subject / author。
     assert!(rows[0].subject.contains("linear commit 12"));
     assert_eq!(rows[0].author, "Bosk Test");
-    assert!(rows.last().map(|r| r.parents.is_empty()).unwrap_or(false), "根提交无父");
+    assert!(
+        rows.last().map(|r| r.parents.is_empty()).unwrap_or(false),
+        "根提交无父"
+    );
     // 装饰：main 在 HEAD 行，且标记 is_head。
     let head_refs = &rows[0].refs;
     assert!(
-        head_refs
-            .iter()
-            .any(|d| d.name == "main" && d.is_head),
+        head_refs.iter().any(|d| d.name == "main" && d.is_head),
         "HEAD 行应有 main 装饰: {head_refs:?}"
     );
 }
@@ -364,5 +371,8 @@ fn empty_commits_stream_and_match_git() {
     let engine_hashes: Vec<String> = rows.iter().map(|r| r.oid.to_string()).collect();
     assert_eq!(engine_hashes, git_hashes, "含空提交的线性仓序应与 git 一致");
     assert_children_before_parents(&rows);
-    assert!(rows.last().map(|r| r.parents.is_empty()).unwrap_or(false), "根提交无父");
+    assert!(
+        rows.last().map(|r| r.parents.is_empty()).unwrap_or(false),
+        "根提交无父"
+    );
 }

@@ -4,8 +4,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::Condvar;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::config::ScanConfig;
@@ -47,10 +47,7 @@ impl WorkspaceScanner {
                 return Err(ScanError::RootNotFound(root));
             }
             Err(source) => {
-                return Err(ScanError::Io {
-                    path: root,
-                    source,
-                });
+                return Err(ScanError::Io { path: root, source });
             }
         }
         let started = Instant::now();

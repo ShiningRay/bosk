@@ -118,24 +118,16 @@ fn match_char(
                 k += 1;
             }
         }
-        '?' => {
-            ti < text.len()
-                && text[ti] != '/'
-                && go(pattern, text, pi + 1, ti + 1, failed)
-        }
+        '?' => ti < text.len() && text[ti] != '/' && go(pattern, text, pi + 1, ti + 1, failed),
         '[' => {
             if let Some((end, class_match)) = match_class(pattern, pi, text.get(ti).copied()) {
                 class_match && go(pattern, text, end, ti + 1, failed)
             } else {
-                ti < text.len()
-                    && text[ti] == '['
-                    && go(pattern, text, pi + 1, ti + 1, failed)
+                ti < text.len() && text[ti] == '[' && go(pattern, text, pi + 1, ti + 1, failed)
             }
         }
         literal => {
-            ti < text.len()
-                && text[ti] == literal
-                && go(pattern, text, pi + 1, ti + 1, failed)
+            ti < text.len() && text[ti] == literal && go(pattern, text, pi + 1, ti + 1, failed)
         }
     }
 }
@@ -183,7 +175,10 @@ mod tests {
     #[test]
     fn star_does_not_cross_slash() {
         assert!(glob_match(&"*.rs".chars().collect::<Vec<_>>(), "main.rs"));
-        assert!(!glob_match(&"*.rs".chars().collect::<Vec<_>>(), "src/main.rs"));
+        assert!(!glob_match(
+            &"*.rs".chars().collect::<Vec<_>>(),
+            "src/main.rs"
+        ));
     }
 
     #[test]

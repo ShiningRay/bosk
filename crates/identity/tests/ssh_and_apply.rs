@@ -5,10 +5,11 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{GitEnv, TempRoot, config_get, git_ok, git_output, init_git_repo};
+#[cfg(not(unix))]
+use identity::WINDOWS_PERMISSION_SKIP_NOTE;
 use identity::{
-    IdentityProfile, RepoLocalSyncPlan, SshKeyIssue, WINDOWS_PERMISSION_SKIP_NOTE,
-    apply_repo_local_sync, check_ssh_key, git_environment, git_override_args, git_overrides,
-    plan_repo_local_sync, ssh_command_for,
+    IdentityProfile, RepoLocalSyncPlan, SshKeyIssue, apply_repo_local_sync, check_ssh_key,
+    git_environment, git_override_args, git_overrides, plan_repo_local_sync, ssh_command_for,
 };
 
 fn repo_env(tag: &str) -> (TempRoot, GitEnv, std::path::PathBuf) {
@@ -63,6 +64,11 @@ fn ssh_key_existence_and_non_file_checks() {
     assert_eq!(missing.issues, vec![SshKeyIssue::Missing]);
 
     let key_path = root.write("id_work", "synthetic key placeholder\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let existing = check_ssh_key(&key_path);
     assert!(existing.exists);
     assert!(existing.is_file);

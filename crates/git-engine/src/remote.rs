@@ -54,7 +54,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -75,6 +75,9 @@ const ASKPASS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// askpass 桥脚本内等待答案的上限（600 × 50ms；watcher 未答 → 脚本 exit 1）。
 const ASKPASS_SCRIPT_ROUNDS: u32 = 600;
 
+/// askpass 桥临时目录序号：并行 git 操作在同一时钟 tick 安装桥时也要唯一。
+static ASKPASS_SEQ: AtomicU64 = AtomicU64::new(0);
+
 // ---------------------------------------------------------------------------
 // 错误
 // ---------------------------------------------------------------------------
@@ -91,7 +94,10 @@ pub enum RemoteError {
     Timeout { timeout: Duration },
     /// git 失败但未能归类（stderr 已脱敏；exit code 为 spawn 后无法取得
     /// 时是 `None`）。
-    Git { exit_code: Option<i32>, message: String },
+    Git {
+        exit_code: Option<i32>,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for RemoteError {
@@ -99,9 +105,14 @@ impl std::fmt::Display for RemoteError {
         match self {
             Self::Spawn { message } => write!(f, "git-engine remote spawn: {message}"),
             Self::Cancelled => write!(f, "git-engine remote: cancelled"),
-            Self::Timeout { timeout } => write!(f, "git-engine remote: timed out after {timeout:?}"),
+            Self::Timeout { timeout } => {
+                write!(f, "git-engine remote: timed out after {timeout:?}")
+            }
             Self::Git { exit_code, message } => {
-                write!(f, "git-engine remote: git failed (exit {exit_code:?}): {message}")
+                write!(
+                    f,
+                    "git-engine remote: git failed (exit {exit_code:?}): {message}"
+                )
             }
         }
     }
@@ -189,7 +200,12 @@ impl RemoteOutcome {
     pub fn is_success(&self) -> bool {
         matches!(
             self,
-            Self::UpToDate | Self::Fetched | Self::FastForward | Self::Rebased | Self::Merged | Self::Pushed
+            Self::UpToDate
+                | Self::Fetched
+                | Self::FastForward
+                | Self::Rebased
+                | Self::Merged
+                | Self::Pushed
         )
     }
 
@@ -335,7 +351,9 @@ fn parse_progress_body(body: &str) -> Option<ProgressEvent> {
 
 /// `rest` 以 `NN%` 开头时返回 (NN, 剩余)。
 fn split_percent(rest: &str) -> Option<(&str, &str)> {
-    let digits_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let digits_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
     if digits_end == 0 {
         return None;
     }
@@ -367,7 +385,12 @@ pub struct FetchOptions {
 
 impl Default for FetchOptions {
     fn default() -> Self {
-        Self { remote: "origin".into(), refspec: None, prune: false, all_remotes: false }
+        Self {
+            remote: "origin".into(),
+            refspec: None,
+            prune: false,
+            all_remotes: false,
+        }
     }
 }
 
@@ -449,7 +472,11 @@ pub struct RunOptions {
 
 impl Default for RunOptions {
     fn default() -> Self {
-        Self { cancel: CancelToken::new(), timeout: None, poll_interval: Duration::from_millis(10) }
+        Self {
+            cancel: CancelToken::new(),
+            timeout: None,
+            poll_interval: Duration::from_millis(10),
+        }
     }
 }
 
@@ -512,7 +539,10 @@ impl CredentialStore for MemoryCredentialStore {
         self.0
             .lock()
             .expect("memory credential store mutex poisoned")
-            .insert((service.to_string(), account.to_string()), secret.to_string());
+            .insert(
+                (service.to_string(), account.to_string()),
+                secret.to_string(),
+            );
         Ok(())
     }
 
@@ -555,29 +585,38 @@ impl Default for KeyringCredentialStore {
 
 impl CredentialStore for KeyringCredentialStore {
     fn save(&self, service: &str, account: &str, secret: &str) -> Result<(), CredentialStoreError> {
-        let entry = keyring::Entry::new(service, account)
-            .map_err(|err| CredentialStoreError { backend: err.to_string() })?;
+        let entry = keyring::Entry::new(service, account).map_err(|err| CredentialStoreError {
+            backend: err.to_string(),
+        })?;
         entry
             .set_password(secret)
-            .map_err(|err| CredentialStoreError { backend: err.to_string() })
+            .map_err(|err| CredentialStoreError {
+                backend: err.to_string(),
+            })
     }
 
     fn load(&self, service: &str, account: &str) -> Result<Option<String>, CredentialStoreError> {
-        let entry = keyring::Entry::new(service, account)
-            .map_err(|err| CredentialStoreError { backend: err.to_string() })?;
+        let entry = keyring::Entry::new(service, account).map_err(|err| CredentialStoreError {
+            backend: err.to_string(),
+        })?;
         match entry.get_password() {
             Ok(secret) => Ok(Some(secret)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(CredentialStoreError { backend: err.to_string() }),
+            Err(err) => Err(CredentialStoreError {
+                backend: err.to_string(),
+            }),
         }
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<(), CredentialStoreError> {
-        let entry = keyring::Entry::new(service, account)
-            .map_err(|err| CredentialStoreError { backend: err.to_string() })?;
+        let entry = keyring::Entry::new(service, account).map_err(|err| CredentialStoreError {
+            backend: err.to_string(),
+        })?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(CredentialStoreError { backend: err.to_string() }),
+            Err(err) => Err(CredentialStoreError {
+                backend: err.to_string(),
+            }),
         }
     }
 }
@@ -607,8 +646,13 @@ impl AskpassBridge {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let dir = std::env::temp_dir()
-            .join(format!("bosk-askpass-{}-{}", std::process::id(), nanos));
+        let seq = ASKPASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bosk-askpass-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
         std::fs::create_dir_all(&dir)?;
         let script = windows_space_free_path(dir.join("askpass.sh"));
         let body = askpass_script_body(&dir);
@@ -645,7 +689,12 @@ impl AskpassBridge {
                     std::thread::sleep(ASKPASS_POLL_INTERVAL);
                 }
             })?;
-        Ok(Self { dir, script, stop, watcher: Some(watcher) })
+        Ok(Self {
+            dir,
+            script,
+            stop,
+            watcher: Some(watcher),
+        })
     }
 
     /// 交给子进程的 env（`GIT_ASKPASS=<脚本路径>`）。
@@ -725,13 +774,13 @@ fn windows_space_free_path(path: PathBuf) -> PathBuf {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn GetShortPathNameW(
-                long: *const u16,
-                short: *mut u16,
-                len: u32,
-            ) -> u32;
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
         }
-        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = p
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let len = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
         if len == 0 {
             return None;
@@ -745,14 +794,13 @@ fn windows_space_free_path(path: PathBuf) -> PathBuf {
         Some(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
     }
 
-    let spaced = path
-        .to_string_lossy()
-        .chars()
-        .any(char::is_whitespace);
+    let spaced = path.to_string_lossy().chars().any(char::is_whitespace);
     if !spaced {
         return path;
     }
-    short_path(&path).filter(|p| !p.to_string_lossy().chars().any(char::is_whitespace)).unwrap_or(path)
+    short_path(&path)
+        .filter(|p| !p.to_string_lossy().chars().any(char::is_whitespace))
+        .unwrap_or(path)
 }
 
 #[cfg(not(windows))]
@@ -801,7 +849,13 @@ impl GitRemote {
         let repo = repo.as_ref().to_path_buf();
         let git_binary = "git".to_string();
         let direct = resolve_direct_git(&git_binary);
-        Self { repo, git_binary, extra_config: Vec::new(), credential_provider: None, direct }
+        Self {
+            repo,
+            git_binary,
+            extra_config: Vec::new(),
+            credential_provider: None,
+            direct,
+        }
     }
 
     /// 覆盖 git 可执行入口（默认 PATH 上的 `git`）。
@@ -901,14 +955,18 @@ impl GitRemote {
         }
         // askpass 桥先行安装（Drop 时清理目录/线程）。
         let bridge = match &self.credential_provider {
-            Some(provider) => Some(
-                AskpassBridge::install(provider.clone())
-                    .map_err(|err| RemoteError::Spawn { message: format!("askpass bridge: {err}") })?,
-            ),
+            Some(provider) => Some(AskpassBridge::install(provider.clone()).map_err(|err| {
+                RemoteError::Spawn {
+                    message: format!("askpass bridge: {err}"),
+                }
+            })?),
             None => None,
         };
 
-        let binary = self.direct.clone().unwrap_or_else(|| PathBuf::from(&self.git_binary));
+        let binary = self
+            .direct
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&self.git_binary));
         let mut cmd = Command::new(&binary);
         for (k, v) in &self.extra_config {
             cmd.arg("-c").arg(format!("{k}={v}"));
@@ -919,8 +977,10 @@ impl GitRemote {
         // - GIT_EDITOR=:：pull merge 提交信息绝不打开编辑器挂起后台线程
         //   （argv 已带 --no-edit，这里兜底覆盖用户配置）。
         // SSH 认证不接管：继承用户环境走系统 ssh-agent / SSH_ASKPASS。
-        let mut envs: Vec<(&'static str, String)> =
-            vec![("GIT_TERMINAL_PROMPT", "0".into()), ("GIT_EDITOR", ":".into())];
+        let mut envs: Vec<(&'static str, String)> = vec![
+            ("GIT_TERMINAL_PROMPT", "0".into()),
+            ("GIT_EDITOR", ":".into()),
+        ];
         if let Some(bridge) = &bridge {
             let (k, v) = bridge.env_pair();
             envs.push((k, v));
@@ -928,12 +988,21 @@ impl GitRemote {
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let (mut child, tree) = spawn_contained(&mut cmd)
-            .map_err(|err| RemoteError::Spawn { message: format!("{}: {err}", binary.display()) })?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, tree) = spawn_contained(&mut cmd).map_err(|err| RemoteError::Spawn {
+            message: format!("{}: {err}", binary.display()),
+        })?;
 
-        let stdout: ChildStdout = child.stdout.take().expect("piped stdout was just configured");
-        let stderr: ChildStderr = child.stderr.take().expect("piped stderr was just configured");
+        let stdout: ChildStdout = child
+            .stdout
+            .take()
+            .expect("piped stdout was just configured");
+        let stderr: ChildStderr = child
+            .stderr
+            .take()
+            .expect("piped stderr was just configured");
         let (tx, rx) = channel::<RemoteEvent>();
         let stdout_text = Arc::new(Mutex::new(String::new()));
         let stderr_text = Arc::new(Mutex::new(String::new()));
@@ -964,7 +1033,9 @@ impl GitRemote {
                     let _ = stdout_reader.join();
                     let _ = stderr_reader.join();
                     drain_events(&rx, on_event);
-                    return Err(RemoteError::Spawn { message: format!("wait: {err}") });
+                    return Err(RemoteError::Spawn {
+                        message: format!("wait: {err}"),
+                    });
                 }
             }
             if run.cancel.is_cancelled() {
@@ -1000,7 +1071,9 @@ impl GitRemote {
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 drain_events(&rx, on_event);
-                Err(RemoteError::Timeout { timeout: run.timeout.unwrap_or_default() })
+                Err(RemoteError::Timeout {
+                    timeout: run.timeout.unwrap_or_default(),
+                })
             }
         }
     }
@@ -1015,7 +1088,11 @@ fn spawn_reader<R: Read + Send + 'static>(
     capture: Arc<Mutex<String>>,
 ) -> Result<JoinHandle<()>, RemoteError> {
     std::thread::Builder::new()
-        .name(if is_stderr { "git-remote-stderr".into() } else { "git-remote-stdout".into() })
+        .name(if is_stderr {
+            "git-remote-stderr".into()
+        } else {
+            "git-remote-stdout".into()
+        })
         .spawn(move || {
             let mut splitter = LineSplitter::default();
             let mut buf = [0u8; 8 * 1024];
@@ -1033,7 +1110,9 @@ fn spawn_reader<R: Read + Send + 'static>(
                 emit_line(is_stderr, &line, &tx, &capture);
             }
         })
-        .map_err(|err| RemoteError::Spawn { message: format!("reader thread: {err}") })
+        .map_err(|err| RemoteError::Spawn {
+            message: format!("reader thread: {err}"),
+        })
 }
 
 fn emit_line(is_stderr: bool, line: &str, tx: &Sender<RemoteEvent>, capture: &Mutex<String>) {
@@ -1050,7 +1129,8 @@ fn emit_line(is_stderr: bool, line: &str, tx: &Sender<RemoteEvent>, capture: &Mu
         }
     }
     let event = if is_stderr {
-        parse_progress_line(line).map_or_else(|| RemoteEvent::Log(line.to_string()), RemoteEvent::Progress)
+        parse_progress_line(line)
+            .map_or_else(|| RemoteEvent::Log(line.to_string()), RemoteEvent::Progress)
     } else {
         RemoteEvent::Log(line.to_string())
     };
@@ -1115,8 +1195,11 @@ const AUTH_FAILURE_MARKERS: [&str; 7] = [
 
 const CONFLICT_MARKERS: [&str; 2] = ["CONFLICT ", "Automatic merge failed"];
 
-const REJECTED_MARKERS: [&str; 3] =
-    ["! [rejected]", "failed to push some refs", "Not possible to fast-forward"];
+const REJECTED_MARKERS: [&str; 3] = [
+    "! [rejected]",
+    "failed to push some refs",
+    "Not possible to fast-forward",
+];
 
 /// 退出码 + 输出 → [`RemoteOutcome`]（消息先脱敏）。
 ///
@@ -1132,15 +1215,24 @@ pub(crate) fn classify(
     let combined = redact_url_credentials(&format!("{stdout}\n{stderr}"));
     if !success {
         if AUTH_FAILURE_MARKERS.iter().any(|m| combined.contains(m)) {
-            return Ok(RemoteOutcome::AuthFailed { message: concise_message(&combined) });
+            return Ok(RemoteOutcome::AuthFailed {
+                message: concise_message(&combined),
+            });
         }
         if CONFLICT_MARKERS.iter().any(|m| combined.contains(m)) {
-            return Ok(RemoteOutcome::Conflict { message: concise_message(&combined) });
+            return Ok(RemoteOutcome::Conflict {
+                message: concise_message(&combined),
+            });
         }
         if REJECTED_MARKERS.iter().any(|m| combined.contains(m)) {
-            return Ok(RemoteOutcome::Rejected { message: concise_message(&combined) });
+            return Ok(RemoteOutcome::Rejected {
+                message: concise_message(&combined),
+            });
         }
-        return Err(RemoteError::Git { exit_code, message: concise_message(&combined) });
+        return Err(RemoteError::Git {
+            exit_code,
+            message: concise_message(&combined),
+        });
     }
     Ok(match kind {
         RemoteKind::Fetch => {
@@ -1157,7 +1249,9 @@ pub(crate) fn classify(
                 RemoteOutcome::Merged
             } else if combined.contains("Fast-forward") {
                 RemoteOutcome::FastForward
-            } else if combined.contains("Already up to date") || combined.contains("Already up-to-date") {
+            } else if combined.contains("Already up to date")
+                || combined.contains("Already up-to-date")
+            {
                 RemoteOutcome::UpToDate
             } else {
                 // pull 内部一定先 fetch；识别不出合入形态时按"取回了更新"收。
@@ -1302,13 +1396,18 @@ mod tests {
         assert!(e.finished);
         assert_eq!(e.raw, "Counting objects: 100% (5/5), done.");
 
-        let e = parse_progress_line("Receiving objects:  23% (34/148), 12.34 KiB | 456.00 KiB/s").unwrap();
+        let e = parse_progress_line("Receiving objects:  23% (34/148), 12.34 KiB | 456.00 KiB/s")
+            .unwrap();
         assert_eq!(e.phase, ProgressPhase::Receiving);
-        assert_eq!((e.done, e.total, e.percent), (Some(34), Some(148), Some(23)));
+        assert_eq!(
+            (e.done, e.total, e.percent),
+            (Some(34), Some(148), Some(23))
+        );
         assert!(!e.finished);
         assert_eq!(e.throughput.as_deref(), Some("456.00 KiB/s"));
 
-        let e = parse_progress_line("Writing objects: 100% (3/3), 253 bytes | 253.00 KiB/s, done.").unwrap();
+        let e = parse_progress_line("Writing objects: 100% (3/3), 253 bytes | 253.00 KiB/s, done.")
+            .unwrap();
         assert_eq!(e.phase, ProgressPhase::Writing);
         assert!(e.finished);
         assert_eq!(e.throughput.as_deref(), Some("253.00 KiB/s"));
@@ -1319,7 +1418,8 @@ mod tests {
         assert_eq!(e.total, None);
         assert_eq!(e.percent, None);
 
-        let e = parse_progress_line("Total 3 (delta 1), reused 2 (delta 0), pack-reused 0").unwrap();
+        let e =
+            parse_progress_line("Total 3 (delta 1), reused 2 (delta 0), pack-reused 0").unwrap();
         assert_eq!(e.phase, ProgressPhase::Total);
         assert_eq!(e.done, Some(3));
 
@@ -1365,7 +1465,10 @@ mod tests {
                 "Unpacking objects: 100% (2/2), done.",
             ]
         );
-        let events: Vec<_> = lines.iter().filter_map(|l| parse_progress_line(l)).collect();
+        let events: Vec<_> = lines
+            .iter()
+            .filter_map(|l| parse_progress_line(l))
+            .collect();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].percent, Some(10));
         assert!(events[1].finished);
@@ -1375,7 +1478,10 @@ mod tests {
 
     #[test]
     fn classify_fetch_up_to_date_and_fetched() {
-        assert_eq!(classify(RemoteKind::Fetch, true, Some(0), "", "").unwrap(), RemoteOutcome::UpToDate);
+        assert_eq!(
+            classify(RemoteKind::Fetch, true, Some(0), "", "").unwrap(),
+            RemoteOutcome::UpToDate
+        );
         let stderr = "From file:///tmp/x\n * [new branch]      main       -> origin/main\n";
         assert_eq!(
             classify(RemoteKind::Fetch, true, Some(0), "", stderr).unwrap(),
@@ -1392,12 +1498,22 @@ mod tests {
     fn classify_pull_strategies_and_conflict() {
         let cases = [
             ("Already up to date.", RemoteOutcome::UpToDate),
-            ("\nFast-forward\n  a.txt | 1 +\n", RemoteOutcome::FastForward),
+            (
+                "\nFast-forward\n  a.txt | 1 +\n",
+                RemoteOutcome::FastForward,
+            ),
             ("Merge made by the 'ort' strategy.", RemoteOutcome::Merged),
-            ("Successfully rebased and updated refs/heads/main.", RemoteOutcome::Rebased),
+            (
+                "Successfully rebased and updated refs/heads/main.",
+                RemoteOutcome::Rebased,
+            ),
         ];
         for (text, want) in cases {
-            assert_eq!(classify(RemoteKind::Pull, true, Some(0), text, "").unwrap(), want, "{text}");
+            assert_eq!(
+                classify(RemoteKind::Pull, true, Some(0), text, "").unwrap(),
+                want,
+                "{text}"
+            );
         }
         let conflict = stdout_of_conflict();
         assert!(matches!(
@@ -1413,11 +1529,25 @@ mod tests {
     #[test]
     fn classify_push_up_to_date_pushed_rejected() {
         assert_eq!(
-            classify(RemoteKind::Push, true, Some(0), "Everything up-to-date\n", "").unwrap(),
+            classify(
+                RemoteKind::Push,
+                true,
+                Some(0),
+                "Everything up-to-date\n",
+                ""
+            )
+            .unwrap(),
             RemoteOutcome::UpToDate
         );
         assert_eq!(
-            classify(RemoteKind::Push, true, Some(0), "To file:///tmp/x\n   abc..def  main -> main\n", "").unwrap(),
+            classify(
+                RemoteKind::Push,
+                true,
+                Some(0),
+                "To file:///tmp/x\n   abc..def  main -> main\n",
+                ""
+            )
+            .unwrap(),
             RemoteOutcome::Pushed
         );
         let rejected = "To file:///tmp/x\n ! [rejected]        main -> main (non-fast-forward)\nerror: failed to push some refs to 'file:///tmp/x'\n";
@@ -1445,8 +1575,17 @@ mod tests {
     #[test]
     fn classify_unrecognized_failure_is_git_error() {
         assert!(matches!(
-            classify(RemoteKind::Fetch, false, Some(128), "", "fatal: bad object refs/heads/x"),
-            Err(RemoteError::Git { exit_code: Some(128), .. })
+            classify(
+                RemoteKind::Fetch,
+                false,
+                Some(128),
+                "",
+                "fatal: bad object refs/heads/x"
+            ),
+            Err(RemoteError::Git {
+                exit_code: Some(128),
+                ..
+            })
         ));
     }
 
@@ -1455,7 +1594,9 @@ mod tests {
     #[test]
     fn redact_url_credentials_masks_userinfo_and_keeps_plain_urls() {
         assert_eq!(
-            redact_url_credentials("fatal: could not read Username for 'https://user:s3cr3t@example.com/repo': x"),
+            redact_url_credentials(
+                "fatal: could not read Username for 'https://user:s3cr3t@example.com/repo': x"
+            ),
             "fatal: could not read Username for 'https://***@example.com/repo': x"
         );
         assert_eq!(
@@ -1463,14 +1604,20 @@ mod tests {
             "ssh://***@host:2222/path"
         );
         // 无 userinfo 的 URL 原样保留；@ 在路径里（如 email）不受影响。
-        assert_eq!(redact_url_credentials("https://example.com/a?b=1#c"), "https://example.com/a?b=1#c");
+        assert_eq!(
+            redact_url_credentials("https://example.com/a?b=1#c"),
+            "https://example.com/a?b=1#c"
+        );
         assert_eq!(
             redact_url_credentials("Author: a@b.com in body"),
             "Author: a@b.com in body"
         );
         // 多个 URL 各自脱敏。
         let two = "https://u1:p1@a.com/x https://u2:p2@b.com/y";
-        assert_eq!(redact_url_credentials(two), "https://***@a.com/x https://***@b.com/y");
+        assert_eq!(
+            redact_url_credentials(two),
+            "https://***@a.com/x https://***@b.com/y"
+        );
     }
 
     #[test]
@@ -1492,8 +1639,22 @@ mod tests {
     #[test]
     fn plan_argv_matches_contract_and_never_contains_force() {
         let r = GitRemote::open("/tmp/repo").with_extra_config("credential.helper", "");
-        let argv = r.plan_fetch(&FetchOptions { prune: true, ..FetchOptions::default() });
-        assert_eq!(argv, ["git", "-c", "credential.helper=", "fetch", "--progress", "--prune", "origin"]);
+        let argv = r.plan_fetch(&FetchOptions {
+            prune: true,
+            ..FetchOptions::default()
+        });
+        assert_eq!(
+            argv,
+            [
+                "git",
+                "-c",
+                "credential.helper=",
+                "fetch",
+                "--progress",
+                "--prune",
+                "origin"
+            ]
+        );
 
         let argv = r.plan_fetch(&FetchOptions {
             prune: true,
@@ -1501,10 +1662,34 @@ mod tests {
             remote: "ignored".into(),
             refspec: Some("ignored".into()),
         });
-        assert_eq!(argv, ["git", "-c", "credential.helper=", "fetch", "--progress", "--prune", "--all"]);
+        assert_eq!(
+            argv,
+            [
+                "git",
+                "-c",
+                "credential.helper=",
+                "fetch",
+                "--progress",
+                "--prune",
+                "--all"
+            ]
+        );
 
-        let argv = r.plan_fetch(&FetchOptions { all_remotes: true, ..FetchOptions::default() });
-        assert_eq!(argv, ["git", "-c", "credential.helper=", "fetch", "--progress", "--all"]);
+        let argv = r.plan_fetch(&FetchOptions {
+            all_remotes: true,
+            ..FetchOptions::default()
+        });
+        assert_eq!(
+            argv,
+            [
+                "git",
+                "-c",
+                "credential.helper=",
+                "fetch",
+                "--progress",
+                "--all"
+            ]
+        );
 
         let argv = r.plan_pull(&PullOptions {
             strategy: PullStrategy::Rebase,
@@ -1514,14 +1699,28 @@ mod tests {
         });
         assert_eq!(
             argv,
-            ["git", "-c", "credential.helper=", "pull", "--progress", "--no-edit", "--rebase", "--autostash", "origin", "main"]
+            [
+                "git",
+                "-c",
+                "credential.helper=",
+                "pull",
+                "--progress",
+                "--no-edit",
+                "--rebase",
+                "--autostash",
+                "origin",
+                "main"
+            ]
         );
 
         let argv = r.plan_pull(&PullOptions::default());
         assert!(argv.contains(&"--ff-only".to_string()));
         assert!(!argv.contains(&"--autostash".to_string()));
 
-        let argv = r.plan_pull(&PullOptions { strategy: PullStrategy::Merge, ..PullOptions::default() });
+        let argv = r.plan_pull(&PullOptions {
+            strategy: PullStrategy::Merge,
+            ..PullOptions::default()
+        });
         assert!(argv.contains(&"--no-rebase".to_string()));
 
         let argv = r.plan_push(&PushOptions {
@@ -1532,7 +1731,17 @@ mod tests {
         });
         assert_eq!(
             argv,
-            ["git", "-c", "credential.helper=", "push", "--progress", "--set-upstream", "--force-with-lease", "origin", "feature"]
+            [
+                "git",
+                "-c",
+                "credential.helper=",
+                "push",
+                "--progress",
+                "--set-upstream",
+                "--force-with-lease",
+                "origin",
+                "feature"
+            ]
         );
         assert!(!argv.contains(&"--force".to_string()));
 
@@ -1588,8 +1797,19 @@ mod tests {
     fn outcome_kind_labels_are_stable() {
         assert_eq!(RemoteOutcome::UpToDate.kind(), "up-to-date");
         assert_eq!(RemoteOutcome::Rebased.kind(), "rebased");
-        assert_eq!(RemoteOutcome::AuthFailed { message: String::new() }.kind(), "auth-failed");
+        assert_eq!(
+            RemoteOutcome::AuthFailed {
+                message: String::new()
+            }
+            .kind(),
+            "auth-failed"
+        );
         assert!(RemoteOutcome::Pushed.is_success());
-        assert!(!RemoteOutcome::Rejected { message: String::new() }.is_success());
+        assert!(
+            !RemoteOutcome::Rejected {
+                message: String::new()
+            }
+            .is_success()
+        );
     }
 }

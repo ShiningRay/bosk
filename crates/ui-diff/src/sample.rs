@@ -135,9 +135,7 @@ pub fn generate_patch(target_patch_lines: usize, seed: u64) -> (String, usize) {
 
 fn context_line(old_line: u32, new_line: u32, rng: &mut Lcg) -> String {
     if rng.next() % 2 == 0 {
-        format!(
-            "    // 上下文 {old_line}/{new_line}：中文注释行（示例样例样本）\n"
-        )
+        format!("    // 上下文 {old_line}/{new_line}：中文注释行（示例样例样本）\n")
     } else {
         format!(
             "    let context_{old_line}_{new_line} = compute({}, {}); // context line\n",
@@ -171,10 +169,7 @@ mod tests {
         let (a, n_a) = generate_patch(500, 42);
         let (b, _n_b) = generate_patch(500, 42);
         assert_eq!(a, b, "same seed must reproduce");
-        assert!(
-            (450..=550).contains(&n_a),
-            "patch lines ~target: {n_a}"
-        );
+        assert!((450..=550).contains(&n_a), "patch lines ~target: {n_a}");
         let files = diff_core::parse_patch(&a).expect("patch must parse");
         assert_eq!(files.len(), 1);
         assert!(files[0].hunks.len() > 3, "multiple hunks expected");

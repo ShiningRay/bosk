@@ -103,7 +103,9 @@ impl TestRepo {
     }
 
     pub fn branch(&self) -> String {
-        self.git_ok(&["branch", "--show-current"]).trim().to_string()
+        self.git_ok(&["branch", "--show-current"])
+            .trim()
+            .to_string()
     }
 
     pub fn status_porcelain(&self) -> String {

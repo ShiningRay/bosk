@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use gpui_kit::TaskExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
 use gpui_kit::component::{ActiveTheme, IndexPath};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::TaskExt as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _,
     PathBuilder, Pixels, Render, ScrollStrategy, SharedString, Styled as _, Subscription,
@@ -28,8 +28,8 @@ use gpui_kit::{
 };
 
 use git_engine::{
-    CommitQuery, CommitRow, CommitStream, DrainEvent, DrainOutcome, GitEngine, Oid, RefKind, open,
-    CHUNK_SIZE, DEFAULT_MAX_COUNT,
+    CHUNK_SIZE, CommitQuery, CommitRow, CommitStream, DEFAULT_MAX_COUNT, DrainEvent, DrainOutcome,
+    GitEngine, Oid, RefKind, open,
 };
 use git_graph::{GraphBuilder, LaneRow};
 
@@ -544,14 +544,16 @@ impl GraphView {
             });
 
         // 聚合泵：12ms 轮询非阻塞通道，每轮聚合一批并只 notify 一次。
-        cx.spawn(async move |this, cx| loop {
-            let finished = this.update(cx, |view, cx| view.pump(cx)).unwrap_or(true);
-            if finished {
-                break;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let finished = this.update(cx, |view, cx| view.pump(cx)).unwrap_or(true);
+                if finished {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
             }
-            cx.background_executor()
-                .timer(Duration::from_millis(12))
-                .await;
         })
         .detach();
 
@@ -610,7 +612,9 @@ impl GraphView {
                         model.hash_to_row.insert(row.oid, start_row + i);
                         let parents: Vec<String> =
                             row.parents.iter().map(|p| p.to_string()).collect();
-                        model.lanes.push(builder.push(row.oid.to_string(), &parents));
+                        model
+                            .lanes
+                            .push(builder.push(row.oid.to_string(), &parents));
                         for r in &row.refs {
                             model.refs.push(RefEntry {
                                 name: r.name.clone(),
@@ -625,7 +629,11 @@ impl GraphView {
                     model.max_lanes = stats.max_lanes;
                     model.lane_reuse = stats.lane_reuse_count;
                 }
-                DrainEvent::Done { total, elapsed_ms, cutoff_applied } => {
+                DrainEvent::Done {
+                    total,
+                    elapsed_ms,
+                    cutoff_applied,
+                } => {
                     let loaded = model.rows.len();
                     if loaded != total {
                         println!("WARN engine_total={total} loaded={loaded}");
@@ -680,7 +688,11 @@ impl GraphView {
             .map(|engine| {
                 let info = engine.repo_info();
                 match &info.commit_graph {
-                    git_engine::CommitGraphInfo::Present { commit_count, generations_available, .. } => {
+                    git_engine::CommitGraphInfo::Present {
+                        commit_count,
+                        generations_available,
+                        ..
+                    } => {
                         format!("graph=present(commits={commit_count},gen={generations_available})")
                     }
                     git_engine::CommitGraphInfo::Absent => "graph=absent".to_string(),
@@ -785,12 +797,7 @@ fn build_jump_targets(rows: usize) -> Vec<usize> {
 
 /// 统一跳转入口（供输入框/按钮/bench 队列共用）。窗口由帧回调显式传入：
 /// 裸 App 上下文里 update_in 解析不到 current window（实测）。
-fn jump_to(
-    view: &WeakEntity<GraphView>,
-    row: usize,
-    window: &mut Window,
-    cx: &mut gpui_kit::App,
-) {
+fn jump_to(view: &WeakEntity<GraphView>, row: usize, window: &mut Window, cx: &mut gpui_kit::App) {
     let _ = view.update(cx, |gv, cx| gv.jump_to_inner(row, window, cx));
 }
 
@@ -985,12 +992,7 @@ impl Render for GraphView {
                             .p_2()
                             .gap_2()
                             .child(Input::new(&self.input))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .child(List::new(&self.list)),
-                            ),
+                            .child(div().flex_1().min_h_0().child(List::new(&self.list))),
                     ),
             )
     }

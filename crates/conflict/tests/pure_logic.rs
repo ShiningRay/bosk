@@ -7,11 +7,7 @@ use conflict::{
     side_labels, stage_resolved,
 };
 
-fn file(
-    base: Option<&str>,
-    ours: Option<&str>,
-    theirs: Option<&str>,
-) -> ThreeWayFile {
+fn file(base: Option<&str>, ours: Option<&str>, theirs: Option<&str>) -> ThreeWayFile {
     ThreeWayFile::new(
         "f.txt",
         base.map(str::to_string),
@@ -87,13 +83,7 @@ fn analysis_distinguishes_conflicts_from_auto_merged_segments() {
     assert_unchanged(&analysis.segments[0], 0..1, 0..1, 0..1);
     assert!(matches!(analysis.segments[1], MergeSegment::Conflict(_)));
     assert_unchanged(&analysis.segments[2], 2..3, 2..3, 2..3);
-    assert_auto(
-        &analysis.segments[3],
-        AutoMergeSide::Ours,
-        3..4,
-        3..4,
-        3..4,
-    );
+    assert_auto(&analysis.segments[3], AutoMergeSide::Ours, 3..4, 3..4, 3..4);
     assert_auto(
         &analysis.segments[4],
         AutoMergeSide::Theirs,
@@ -102,13 +92,7 @@ fn analysis_distinguishes_conflicts_from_auto_merged_segments() {
         4..5,
     );
     assert_unchanged(&analysis.segments[5], 5..6, 5..6, 5..6);
-    assert_auto(
-        &analysis.segments[6],
-        AutoMergeSide::Both,
-        6..7,
-        6..7,
-        6..7,
-    );
+    assert_auto(&analysis.segments[6], AutoMergeSide::Both, 6..7, 6..7, 6..7);
     let auto_sides: Vec<AutoMergeSide> = analysis
         .auto_merged_segments()
         .map(|segment| match segment {
@@ -158,7 +142,10 @@ fn analysis_distinguishes_conflicts_from_auto_merged_segments() {
         "a\nTHEIRS-b\nOURS-b\nc\nOURS-d\nTHEIRS-e\nf\nSAME-g\n"
     );
     assert_eq!(DefaultStrategy::Ours.label(), "all-ours");
-    assert_eq!(DefaultStrategy::BothOursThenTheirs.label(), "all-both-ours-then-theirs");
+    assert_eq!(
+        DefaultStrategy::BothOursThenTheirs.label(),
+        "all-both-ours-then-theirs"
+    );
     assert_eq!(HunkChoice::Manual("x".into()).label(), "manual");
 }
 
@@ -177,10 +164,7 @@ fn resolve_file_keeps_markers_when_choices_are_missing_and_ignores_extras() {
 
     let extra = resolve_file(
         &twf,
-        &[
-            HunkChoice::Theirs,
-            HunkChoice::Manual("ignored\n".into()),
-        ],
+        &[HunkChoice::Theirs, HunkChoice::Manual("ignored\n".into())],
     );
     assert!(extra.complete);
     assert_eq!(extra.content, "a\nT\n");
@@ -224,13 +208,7 @@ fn add_add_edge_cases_keep_presence_semantics() {
     let analysis = analyze_three_way(&identical);
     assert!(!analysis.has_conflicts());
     assert_eq!(analysis.segments.len(), 1);
-    assert_auto(
-        &analysis.segments[0],
-        AutoMergeSide::Both,
-        0..0,
-        0..1,
-        0..1,
-    );
+    assert_auto(&analysis.segments[0], AutoMergeSide::Both, 0..0, 0..1, 0..1);
     let resolved = resolve_all_ours(&identical);
     assert_eq!(resolved.content, "same\n");
     assert!(!resolved.deleted);
@@ -244,7 +222,10 @@ fn add_add_edge_cases_keep_presence_semantics() {
     assert_eq!(analysis.hunks[0].theirs_range, 0..1);
     let ours = resolve_all_ours(&empty_vs_nonempty);
     assert_eq!(ours.content, "");
-    assert!(!ours.deleted, "choosing an added empty file keeps it present");
+    assert!(
+        !ours.deleted,
+        "choosing an added empty file keeps it present"
+    );
     let theirs = resolve_all_theirs(&empty_vs_nonempty);
     assert_eq!(theirs.content, "theirs\n");
 
@@ -318,13 +299,7 @@ fn delete_modify_conflict_and_clean_deletion_semantics() {
     let analysis = analyze_three_way(&clean_delete);
     assert!(!analysis.has_conflicts());
     assert_eq!(analysis.segments.len(), 1);
-    assert_auto(
-        &analysis.segments[0],
-        AutoMergeSide::Ours,
-        0..1,
-        0..0,
-        0..1,
-    );
+    assert_auto(&analysis.segments[0], AutoMergeSide::Ours, 0..1, 0..0, 0..1);
     let resolved = resolve_all_ours(&clean_delete);
     assert!(resolved.deleted);
     assert_eq!(resolved.content, "");
@@ -395,7 +370,13 @@ fn rebase_side_labels_are_explicit_and_distinct_from_merge() {
 #[test]
 fn explicit_actions_reject_unsafe_paths_and_incomplete_resolution() {
     let dummy_repo = Path::new(".");
-    for bad in ["", "../escape.txt", "/absolute.txt", "./local.txt", "a/../b.txt"] {
+    for bad in [
+        "",
+        "../escape.txt",
+        "/absolute.txt",
+        "./local.txt",
+        "a/../b.txt",
+    ] {
         let err = apply_resolution(dummy_repo, bad, "x").unwrap_err();
         assert!(
             matches!(err, ConflictError::InvalidPath { .. }),

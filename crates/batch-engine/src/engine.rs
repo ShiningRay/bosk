@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -44,9 +44,7 @@ use crate::precheck::{
     PrecheckRow, classify_repo, evaluate_precheck,
 };
 use crate::request::{BatchRequest, BatchTask};
-use crate::sync::{
-    SyncClassification, SyncOptions, SyncOutcome, sync_repo,
-};
+use crate::sync::{SyncClassification, SyncOptions, SyncOutcome, sync_repo};
 
 /// 默认全局并发上限（plan §10.4：默认 4–8，可配）。
 pub const DEFAULT_MAX_CONCURRENCY: usize = 6;
@@ -117,11 +115,7 @@ impl BatchEngineBuilder {
     }
 
     /// 追加 `-c key=value` 配置（如清空 credential.helper 隔离系统 GCM）。
-    pub fn extra_git_config(
-        mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
+    pub fn extra_git_config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.extra_config.push((key.into(), value.into()));
         self
     }
@@ -399,9 +393,15 @@ impl BatchRunHandle {
         self.finished = true;
         match self.report_rx.take() {
             Some(rx) => rx.recv().unwrap_or_else(|_| {
-                failed_spawn_report(&self.fallback_request, "batch coordinator ended without a report")
+                failed_spawn_report(
+                    &self.fallback_request,
+                    "batch coordinator ended without a report",
+                )
             }),
-            None => failed_spawn_report(&self.fallback_request, "batch report channel already consumed"),
+            None => failed_spawn_report(
+                &self.fallback_request,
+                "batch report channel already consumed",
+            ),
         }
     }
 }
@@ -573,7 +573,9 @@ fn run_coordinator(ctx: CoordContext) -> BatchReport {
         } else {
             let (status, log, sync_classification, issues) = match decision {
                 PrecheckDecision::Skip { reason, issues } => (
-                    BatchStatus::Skipped { reason: reason.clone() },
+                    BatchStatus::Skipped {
+                        reason: reason.clone(),
+                    },
                     reason,
                     if issues
                         .iter()
@@ -591,7 +593,9 @@ fn run_coordinator(ctx: CoordContext) -> BatchReport {
                     issues,
                 ),
                 PrecheckDecision::Fail { error, issues } => (
-                    BatchStatus::Failed { error: error.clone() },
+                    BatchStatus::Failed {
+                        error: error.clone(),
+                    },
                     error,
                     SyncClassification::Failed,
                     issues,
@@ -811,14 +815,7 @@ fn execute_task(
     };
     let mut log = String::new();
     let (status, sync) = if matches!(task.operation, Operation::Sync) {
-        execute_sync(
-            config,
-            broker,
-            task,
-            pending.auto_stash,
-            token,
-            &mut log,
-        )
+        execute_sync(config, broker, task, pending.auto_stash, token, &mut log)
     } else if pending.auto_stash && matches!(task.operation, Operation::Pull { .. }) {
         (
             execute_autostash_pull(config, broker, task, &pending.commands, token, &mut log),
@@ -861,8 +858,7 @@ fn execute_sync(
         options = options.extra_git_config(key.clone(), value.clone());
     }
     if let Some(broker) = broker {
-        options = options
-            .credential_provider(Arc::clone(broker) as Arc<dyn CredentialProvider>);
+        options = options.credential_provider(Arc::clone(broker) as Arc<dyn CredentialProvider>);
     }
     let outcome = sync_repo(&task.repo, &options);
     append_log(log, &outcome.log);
@@ -935,8 +931,7 @@ fn execute_autostash_pull(
         cancel: token,
     };
     let push_command = commands.first().cloned().unwrap_or_else(|| {
-        GitCommand::new(AUTOSTASH_PUSH_ARGS.iter().copied())
-            .with_extra_config(&config.extra_config)
+        GitCommand::new(AUTOSTASH_PUSH_ARGS.iter().copied()).with_extra_config(&config.extra_config)
     });
     append_log(log, &format!("$ {push_command}"));
     let saved = match run_git_local(&task.repo, AUTOSTASH_PUSH_ARGS, &opts) {
@@ -968,7 +963,9 @@ fn execute_autostash_pull(
                 local_detail(&stdout, &stderr)
             );
             append_log(log, &error);
-            return BatchStatus::Failed { error: redact(&error) };
+            return BatchStatus::Failed {
+                error: redact(&error),
+            };
         }
         LocalOutcome::Cancelled => return BatchStatus::Cancelled,
         LocalOutcome::TimedOut { timeout } => {
@@ -1023,7 +1020,9 @@ fn execute_autostash_pull(
                         local_detail(&stdout, &stderr)
                     );
                     append_log(log, &error);
-                    BatchStatus::Failed { error: redact(&error) }
+                    BatchStatus::Failed {
+                        error: redact(&error),
+                    }
                 }
                 LocalOutcome::Cancelled => {
                     append_log(log, "auto-stash retained after cancellation during pop");
@@ -1182,7 +1181,9 @@ fn run_local_op(
                 local_detail(&stdout, &stderr)
             );
             append_log(log, &error);
-            BatchStatus::Failed { error: redact(&error) }
+            BatchStatus::Failed {
+                error: redact(&error),
+            }
         }
         LocalOutcome::Cancelled => BatchStatus::Cancelled,
         LocalOutcome::TimedOut { timeout } => BatchStatus::Failed {

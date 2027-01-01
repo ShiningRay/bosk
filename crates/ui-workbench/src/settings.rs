@@ -27,9 +27,7 @@
 
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs,
-    io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -42,11 +40,17 @@ pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const REPO_SETTINGS_FILE_NAME: &str = "bosk-settings.json";
 
 /// 敏感键名提示词（大小写不敏感，按 key 路径最后一段匹配）。
-pub const SECRET_KEY_HINTS: [&str; 6] = ["token", "api_key", "apikey", "secret", "password", "credential"];
+pub const SECRET_KEY_HINTS: [&str; 6] = [
+    "token",
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "credential",
+];
 
 /// 导出/分享设置时的脱敏提示文案（面板 Advanced 页引用）。
-pub const EXPORT_SANITIZATION_NOTE: &str =
-    "导出设置不包含任何密钥：API key / token 只存 OS keychain，绝不写入 JSON；\
+pub const EXPORT_SANITIZATION_NOTE: &str = "导出设置不包含任何密钥：API key / token 只存 OS keychain，绝不写入 JSON；\
      导出前还会按敏感键名单二次过滤。";
 
 /// 扁平层：key 路径（`group.item`）→ JSON 值。只存显式设置过的键。
@@ -279,11 +283,11 @@ pub fn parse_custom_commands(text: &str) -> Result<Vec<CustomCommand>, String> {
         out.push(CustomCommand {
             name: parts[0].to_string(),
             command: parts[1].to_string(),
-            args: parts[2]
-                .split_whitespace()
-                .map(str::to_string)
-                .collect(),
-            shortcut: parts.get(3).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            args: parts[2].split_whitespace().map(str::to_string).collect(),
+            shortcut: parts
+                .get(3)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
         });
     }
     Ok(out)
@@ -632,7 +636,10 @@ impl SettingsStore {
 
     /// 打开存储：加载用户层与（若给了仓库）仓库层。文件不存在按空层
     /// 处理；JSON 损坏返回错误，由调用方决定回退（不得 panic）。
-    pub fn open(state_dir: impl Into<PathBuf>, repo_path: Option<PathBuf>) -> Result<Self, SettingsError> {
+    pub fn open(
+        state_dir: impl Into<PathBuf>,
+        repo_path: Option<PathBuf>,
+    ) -> Result<Self, SettingsError> {
         let mut store = Self::new(state_dir, repo_path);
         store.user = load_layer(&store.user_file())?;
         store.repo = match store.repo_path.as_deref() {
@@ -1044,8 +1051,14 @@ mod tests {
         store.set_user(keys::REMEMBER_TABS, json!(false)).unwrap();
 
         let reloaded = SettingsStore::open(&dir, None).expect("reopen");
-        assert_eq!(reloaded.user_value(keys::DEFAULT_BRANCH_NAME), Some(&json!("trunk")));
-        assert_eq!(reloaded.user_value(keys::REMEMBER_TABS), Some(&json!(false)));
+        assert_eq!(
+            reloaded.user_value(keys::DEFAULT_BRANCH_NAME),
+            Some(&json!("trunk"))
+        );
+        assert_eq!(
+            reloaded.user_value(keys::REMEMBER_TABS),
+            Some(&json!(false))
+        );
         assert_eq!(reloaded.resolve().general.default_branch_name, "trunk");
         assert!(!reloaded.resolve().general.remember_tabs);
         std::fs::remove_dir_all(&dir).ok();
@@ -1059,7 +1072,11 @@ mod tests {
             CustomCommand {
                 name: "Show log".to_string(),
                 command: "git".to_string(),
-                args: vec!["log".to_string(), "--oneline".to_string(), "$SHA".to_string()],
+                args: vec![
+                    "log".to_string(),
+                    "--oneline".to_string(),
+                    "$SHA".to_string(),
+                ],
                 shortcut: Some("ctrl+alt+l".to_string()),
             },
             CustomCommand {
@@ -1070,7 +1087,10 @@ mod tests {
             },
         ];
         store
-            .set_user(keys::EXTERNAL_CUSTOM_COMMANDS, serde_json::to_value(&commands).unwrap())
+            .set_user(
+                keys::EXTERNAL_CUSTOM_COMMANDS,
+                serde_json::to_value(&commands).unwrap(),
+            )
             .unwrap();
 
         let reloaded = SettingsStore::open(&dir, None).unwrap();
@@ -1092,15 +1112,21 @@ mod tests {
 
         let mut store = SettingsStore::new(&dir, Some(repo_a.clone()));
         // 键 1：三层各不同。
-        store.set_user(keys::GIT_USER_NAME, json!("user-layer")).unwrap();
-        store.set_repo(keys::GIT_USER_NAME, json!("repo-layer")).unwrap();
+        store
+            .set_user(keys::GIT_USER_NAME, json!("user-layer"))
+            .unwrap();
+        store
+            .set_repo(keys::GIT_USER_NAME, json!("repo-layer"))
+            .unwrap();
         assert_eq!(store.resolve().git.user_name, "repo-layer");
         assert_eq!(
             store.resolve_value(keys::GIT_USER_NAME),
             Some(json!("repo-layer"))
         );
         // 键 2：仓库级没有 → 用户层生效。
-        store.set_user(keys::AUTO_FETCH_INTERVAL, json!(30)).unwrap();
+        store
+            .set_user(keys::AUTO_FETCH_INTERVAL, json!(30))
+            .unwrap();
         assert_eq!(store.resolve().general.auto_fetch_interval_minutes, 30);
         // 键 3：都没有 → 默认。
         assert_eq!(store.resolve().general.default_branch_name, "main");
@@ -1124,7 +1150,9 @@ mod tests {
         fs::create_dir_all(repo_b.join(".git")).unwrap();
 
         let mut store = SettingsStore::new(&dir, Some(repo_a.clone()));
-        store.set_repo(keys::GIT_USER_EMAIL, json!("a@example.com")).unwrap();
+        store
+            .set_repo(keys::GIT_USER_EMAIL, json!("a@example.com"))
+            .unwrap();
 
         // 同一存储切到仓库 B：读不到 A 的覆盖。
         store.set_repo_path(Some(repo_b.clone())).unwrap();
@@ -1135,7 +1163,10 @@ mod tests {
         assert!(!repo_b.join(".git").join(REPO_SETTINGS_FILE_NAME).exists());
         // 切回 A 覆盖仍在。
         store.set_repo_path(Some(repo_a.clone())).unwrap();
-        assert_eq!(store.repo_value(keys::GIT_USER_EMAIL), Some(&json!("a@example.com")));
+        assert_eq!(
+            store.repo_value(keys::GIT_USER_EMAIL),
+            Some(&json!("a@example.com"))
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1147,7 +1178,9 @@ mod tests {
         let mut store = SettingsStore::new(&dir, None);
         store.set_user(keys::REMEMBER_TABS, json!(false)).unwrap();
         store.set_user(keys::AUTO_PRUNE, json!(true)).unwrap();
-        store.set_user(keys::DEFAULT_BRANCH_NAME, json!("dev")).unwrap();
+        store
+            .set_user(keys::DEFAULT_BRANCH_NAME, json!("dev"))
+            .unwrap();
 
         // 单项 reset：移除用户层键 → 回落默认。
         assert!(store.remove_user(keys::REMEMBER_TABS).unwrap());
@@ -1170,8 +1203,12 @@ mod tests {
         let repo = dir.join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
         let mut store = SettingsStore::new(&dir, Some(repo.clone()));
-        store.set_user(keys::GIT_USER_NAME, json!("global-name")).unwrap();
-        store.set_repo(keys::GIT_USER_NAME, json!("repo-name")).unwrap();
+        store
+            .set_user(keys::GIT_USER_NAME, json!("global-name"))
+            .unwrap();
+        store
+            .set_repo(keys::GIT_USER_NAME, json!("repo-name"))
+            .unwrap();
         assert_eq!(store.resolve().git.user_name, "repo-name");
 
         assert!(store.remove_repo(keys::GIT_USER_NAME).unwrap());
@@ -1242,7 +1279,10 @@ mod tests {
             (keys::GITHUB_AUTH_METHOD, json!("pat")),
             (keys::GITHUB_CLIENT_ID, json!("Iv1.exampleclientid")),
         ] {
-            assert!(!is_secret_key(key), "{key} is account metadata, not a secret");
+            assert!(
+                !is_secret_key(key),
+                "{key} is account metadata, not a secret"
+            );
             store.set_user(key, value).unwrap();
         }
 
@@ -1256,8 +1296,12 @@ mod tests {
         // 模拟 keychain 存 token：token 只进 keychain，settings.json 绝不含明文。
         let host = github::GitHubHost::parse("ghe.example.com").unwrap();
         let token_store = github::MemoryTokenStore::new();
-        github::save_host_token(&token_store, &host, &github::SecretToken::new("ghp_never_in_json_123"))
-            .unwrap();
+        github::save_host_token(
+            &token_store,
+            &host,
+            &github::SecretToken::new("ghp_never_in_json_123"),
+        )
+        .unwrap();
         assert_eq!(
             github::load_host_token(&token_store, &host)
                 .unwrap()
@@ -1282,9 +1326,15 @@ mod tests {
     #[test]
     fn accounts_defaults_resolve_for_frozen_keys() {
         let store = SettingsStore::new(temp_dir("accounts-defaults"), None);
-        assert_eq!(store.resolve_value(keys::GITHUB_HOST), Some(json!("github.com")));
+        assert_eq!(
+            store.resolve_value(keys::GITHUB_HOST),
+            Some(json!("github.com"))
+        );
         assert_eq!(store.resolve_value(keys::GITHUB_LOGIN), Some(json!("")));
-        assert_eq!(store.resolve_value(keys::GITHUB_AUTH_METHOD), Some(json!("")));
+        assert_eq!(
+            store.resolve_value(keys::GITHUB_AUTH_METHOD),
+            Some(json!(""))
+        );
         assert_eq!(store.resolve_value(keys::GITHUB_CLIENT_ID), Some(json!("")));
     }
 
@@ -1373,7 +1423,9 @@ mod tests {
         let dir = temp_dir("gitconfig");
         fs::create_dir_all(&dir).unwrap();
         let global = dir.join("isolated.gitconfig");
-        let backend = GitConfigCli::new().with_git(&git).with_isolated_global(&global);
+        let backend = GitConfigCli::new()
+            .with_git(&git)
+            .with_isolated_global(&global);
 
         // 初次读：未设置。
         assert_eq!(
@@ -1385,7 +1437,10 @@ mod tests {
             .write(&ConfigScope::Global, "user.name", "Bosk Test")
             .unwrap();
         assert_eq!(
-            backend.read(&ConfigScope::Global, "user.name").unwrap().as_deref(),
+            backend
+                .read(&ConfigScope::Global, "user.name")
+                .unwrap()
+                .as_deref(),
             Some("Bosk Test")
         );
         // 替换语义。
@@ -1393,7 +1448,10 @@ mod tests {
             .write(&ConfigScope::Global, "user.name", "Bosk Rewritten")
             .unwrap();
         assert_eq!(
-            backend.read(&ConfigScope::Global, "user.name").unwrap().as_deref(),
+            backend
+                .read(&ConfigScope::Global, "user.name")
+                .unwrap()
+                .as_deref(),
             Some("Bosk Rewritten")
         );
         // 真实 ~/.gitconfig 未被触碰：隔离文件之外没有写入。
@@ -1404,14 +1462,24 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         run_git(&git, Some(&dir), &["init", "-q", repo.to_str().unwrap()]);
         backend
-            .write(&ConfigScope::Repo(repo.clone()), "user.email", "repo@example.com")
+            .write(
+                &ConfigScope::Repo(repo.clone()),
+                "user.email",
+                "repo@example.com",
+            )
             .unwrap();
         assert_eq!(
-            backend.read(&ConfigScope::Repo(repo.clone()), "user.email").unwrap().as_deref(),
+            backend
+                .read(&ConfigScope::Repo(repo.clone()), "user.email")
+                .unwrap()
+                .as_deref(),
             Some("repo@example.com")
         );
         // 全局作用域读不到仓库本地值。
-        assert_eq!(backend.read(&ConfigScope::Global, "user.email").unwrap(), None);
+        assert_eq!(
+            backend.read(&ConfigScope::Global, "user.email").unwrap(),
+            None
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1432,6 +1500,10 @@ mod tests {
             cmd.current_dir(dir);
         }
         let out = cmd.output().expect("spawn git");
-        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

@@ -21,7 +21,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::diff::{DiffFile, DiffMode};
-use gpui_kit::{AppContext as _, SharedString, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, size, px, point};
+use gpui_kit::{
+    AppContext as _, SharedString, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions,
+    point, px, size,
+};
 use view::{DiffDemo, Logger};
 
 struct Args {
@@ -52,10 +55,7 @@ fn parse_args() -> Result<Args, String> {
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
-        let mut value = || {
-            it.next()
-                .ok_or_else(|| format!("{flag} 需要一个参数"))
-        };
+        let mut value = || it.next().ok_or_else(|| format!("{flag} 需要一个参数"));
         match flag.as_str() {
             "--sample" => args.sample = value()?,
             "--seed" => args.seed = value()?.parse().map_err(|_| "--seed 需要整数")?,
@@ -146,7 +146,10 @@ fn prepare_patch(args: &Args, log: &Logger) -> Result<PreparedPatch, String> {
         let (text, actual) = sample::generate_patch(target, args.seed);
         (
             text,
-            format!("合成样本 {target} 行目标 / 实际 {actual} 行 patch（seed {}）", args.seed),
+            format!(
+                "合成样本 {target} 行目标 / 实际 {actual} 行 patch（seed {}）",
+                args.seed
+            ),
         )
     };
 
@@ -218,7 +221,10 @@ fn main() {
     };
     log.log(
         "startup",
-        &format!("pre-window startup: {:.1} ms", started_all.elapsed().as_secs_f64() * 1000.0),
+        &format!(
+            "pre-window startup: {:.1} ms",
+            started_all.elapsed().as_secs_f64() * 1000.0
+        ),
     );
 
     let title: SharedString = format!("Bosk ui-diff — {label}").into();

@@ -93,10 +93,7 @@ impl FilePatch {
     /// 是否只有文件级元数据变化（无文本 hunk）：新建/删除/重命名/改模式。
     pub fn is_metadata_only(&self) -> bool {
         self.hunks.is_empty()
-            && (self.is_new_file
-                || self.is_deleted
-                || self.is_rename
-                || self.has_mode_change())
+            && (self.is_new_file || self.is_deleted || self.is_rename || self.has_mode_change())
     }
 }
 
@@ -218,18 +215,15 @@ fn parse_file_section(lines: &[&str], start: usize) -> Result<(FilePatch, usize)
             continue;
         }
         if let Some(rest) = line.strip_prefix("similarity index ") {
-            similarity = rest
-                .trim()
-                .trim_end_matches('%')
-                .parse::<u32>()
-                .ok();
+            similarity = rest.trim().trim_end_matches('%').parse::<u32>().ok();
             i += 1;
             continue;
         }
         if line.starts_with("rename from ") {
             is_rename = true;
             old_path = Some(unescape_path(
-                line.trim_start_matches("rename from ").trim_end_matches('\r'),
+                line.trim_start_matches("rename from ")
+                    .trim_end_matches('\r'),
             ));
             i += 1;
             continue;
@@ -345,8 +339,12 @@ fn paths_from_git_line(line: &str) -> Result<(Option<String>, Option<String>), P
         }
         if parts.len() == 2 {
             return Ok((
-                parts[0].as_ref().and_then(|p| p.strip_prefix("a/").map(str::to_string)),
-                parts[1].as_ref().and_then(|p| p.strip_prefix("b/").map(str::to_string)),
+                parts[0]
+                    .as_ref()
+                    .and_then(|p| p.strip_prefix("a/").map(str::to_string)),
+                parts[1]
+                    .as_ref()
+                    .and_then(|p| p.strip_prefix("b/").map(str::to_string)),
             ));
         }
         return Result::Err(ParseError::MissingPaths { line_no: 0 });
@@ -472,8 +470,8 @@ fn parse_num_count(s: &str) -> Option<(u32, u32, &str)> {
 
 /// 解析一个 hunk 及其 body，返回该 hunk 与下一个待读取下标。
 fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), ParseError> {
-    let (old_start, old_count, new_start, new_count, section) =
-        parse_hunk_header(lines[start]).ok_or_else(|| ParseError::UnexpectedBodyLine {
+    let (old_start, old_count, new_start, new_count, section) = parse_hunk_header(lines[start])
+        .ok_or_else(|| ParseError::UnexpectedBodyLine {
             line_no: start + 1,
             line: lines[start].to_string(),
         })?;
@@ -689,9 +687,7 @@ mod tests {
         assert_eq!(h.lines[2].content, "ctx keep\r");
         // 超长行（16 KB）不受解析影响。
         let long = "x".repeat(16 * 1024);
-        let patch = format!(
-            "diff --git a/l b/l\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-old\n+{long}\n"
-        );
+        let patch = format!("diff --git a/l b/l\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-old\n+{long}\n");
         let files = parse_patch(&patch).unwrap();
         assert_eq!(files[0].hunks[0].lines[1].content.len(), 16 * 1024);
     }
@@ -721,14 +717,8 @@ index 111..222 100644\n\
 -a\n\
 +b\n";
         let files = parse_patch(quoted).unwrap();
-        assert_eq!(
-            files[0].old_path.as_deref(),
-            Some("目录 with space.txt")
-        );
-        assert_eq!(
-            files[0].new_path.as_deref(),
-            Some("目录 with space.txt")
-        );
+        assert_eq!(files[0].old_path.as_deref(), Some("目录 with space.txt"));
+        assert_eq!(files[0].new_path.as_deref(), Some("目录 with space.txt"));
 
         let unquoted = "diff --git a/foo bar.txt b/foo bar.txt\n\
 --- a/foo bar.txt\t\n\

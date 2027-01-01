@@ -18,9 +18,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use task_scheduler::CancelToken;
 use ui_workbench::commit_graph::{CommitGraphSession, SessionEntry};
-use ui_workbench::diff_view::{
-    DiffBridge, PatchContent, PatchView,
-};
+use ui_workbench::diff_view::{DiffBridge, PatchContent, PatchView};
 use ui_workbench::panels::DiffPanel;
 use ui_workbench::{LayoutStore, SettingsGlobal, SettingsStore, WorkbenchView};
 use viewmodels::DiffState as VmDiffState;
@@ -64,8 +62,11 @@ impl TestRepo {
 
     /// 普通 commit：改 1 行 + 新增 2 行 + 新文件（diff ≤ 2000 行）。
     fn commit_small(&self) -> Oid {
-        std::fs::write(self.path.join("src/lib.rs"), "line1\nCHANGED\nline3\nline4\n")
-            .expect("write");
+        std::fs::write(
+            self.path.join("src/lib.rs"),
+            "line1\nCHANGED\nline3\nline4\n",
+        )
+        .expect("write");
         std::fs::write(self.path.join("src/new.rs"), "fn a() {}\nfn b() {}\n").expect("write");
         git(&self.path, &["add", "."]);
         git(&self.path, &["commit", "-m", "small commit", "-q"]);
@@ -187,7 +188,10 @@ fn git_runner_timeout_kills_process_tree() {
         u64::MAX,
     )
     .expect_err("1ns 预算必然超时");
-    assert!(err.to_string().contains("超时"), "错误应表达超时语义：{err}");
+    assert!(
+        err.to_string().contains("超时"),
+        "错误应表达超时语义：{err}"
+    );
 }
 
 #[test]
@@ -254,9 +258,15 @@ fn numstat_pipeline_parses_real_rename_and_counts() {
     assert!(!truncated);
     let files = ui_workbench::parse_numstat_z(&out).expect("parse");
     assert_eq!(files.len(), 2, "两个变更文件：{files:?}");
-    let lib = files.iter().find(|f| f.path == "src/lib.rs").expect("lib.rs");
+    let lib = files
+        .iter()
+        .find(|f| f.path == "src/lib.rs")
+        .expect("lib.rs");
     assert_eq!((lib.added, lib.deleted), (Some(2), Some(1)));
-    let new = files.iter().find(|f| f.path == "src/new.rs").expect("new.rs");
+    let new = files
+        .iter()
+        .find(|f| f.path == "src/new.rs")
+        .expect("new.rs");
     assert_eq!((new.added, new.deleted), (Some(2), Some(0)));
 
     // rename 提交：old→new 路径成对出现，行数 0/0。
@@ -303,11 +313,12 @@ fn bridge_file_list_loads_and_then_hits_cache() {
         .request_file_list(small, Some(base))
         .expect("首次应有后台任务");
     let epoch = bridge.list_model().current_epoch();
-    let payload = wait_until("file list ready", Duration::from_secs(10), || {
-        match bridge.list_model().snapshot() {
-            VmDiffState::Ready(snap) if snap.epoch() == epoch => Some(snap),
-            _ => None,
-        }
+    let payload = wait_until("file list ready", Duration::from_secs(10), || match bridge
+        .list_model()
+        .snapshot()
+    {
+        VmDiffState::Ready(snap) if snap.epoch() == epoch => Some(snap),
+        _ => None,
     });
     assert_eq!(*payload.target(), viewmodels::DiffTarget::Commit(small));
     assert!(!payload.payload().from_cache);
@@ -342,7 +353,12 @@ fn bridge_commit_patch_loads_parses_and_hits_cache() {
             _ => None,
         }
     });
-    let PatchContent::FullCommit { files, meta, plain_lines, .. } = &payload.payload().content
+    let PatchContent::FullCommit {
+        files,
+        meta,
+        plain_lines,
+        ..
+    } = &payload.payload().content
     else {
         panic!("expected FullCommit");
     };
@@ -370,15 +386,14 @@ fn bridge_root_commit_diffs_against_empty_tree() {
     let bridge = DiffBridge::new(Arc::clone(&session));
 
     // base=None（根提交）→ diff-tree --root。
-    let _handle = bridge
-        .request_commit_patch(root, None)
-        .expect("后台任务");
+    let _handle = bridge.request_commit_patch(root, None).expect("后台任务");
     let epoch = bridge.patch_model().current_epoch();
-    let payload = wait_until("root patch ready", Duration::from_secs(10), || {
-        match bridge.patch_model().snapshot() {
-            VmDiffState::Ready(snap) if snap.epoch() == epoch => Some(snap),
-            _ => None,
-        }
+    let payload = wait_until("root patch ready", Duration::from_secs(10), || match bridge
+        .patch_model()
+        .snapshot()
+    {
+        VmDiffState::Ready(snap) if snap.epoch() == epoch => Some(snap),
+        _ => None,
     });
     let PatchContent::FullCommit { files, .. } = &payload.payload().content else {
         panic!("expected FullCommit");
@@ -475,15 +490,11 @@ fn diff_panel_shows_files_and_patch_for_hub_selection(cx: &mut TestAppContext) {
     // （模型读取是纯 Mutex 操作，不需要 cx。）
     bridge.hub().publish(small, Some(base), "small commit");
     cx.update_entity(&view, |view, cx| view.poll_once(cx));
-    wait_until(
-        "list+patch payload ready",
-        Duration::from_secs(10),
-        || {
-            (matches!(bridge.list_model().snapshot(), VmDiffState::Ready(_))
-                && matches!(bridge.patch_model().snapshot(), VmDiffState::Ready(_)))
-            .then_some(())
-        },
-    );
+    wait_until("list+patch payload ready", Duration::from_secs(10), || {
+        (matches!(bridge.list_model().snapshot(), VmDiffState::Ready(_))
+            && matches!(bridge.patch_model().snapshot(), VmDiffState::Ready(_)))
+        .then_some(())
+    });
     cx.update_entity(&view, |view, cx| view.poll_once(cx));
 
     cx.read(|cx| {
@@ -504,7 +515,11 @@ fn diff_panel_shows_files_and_patch_for_hub_selection(cx: &mut TestAppContext) {
     });
     cx.read(|cx| {
         let view = view.read(cx);
-        assert!(view.status().contains("视图"), "切换状态应透出：{}", view.status());
+        assert!(
+            view.status().contains("视图"),
+            "切换状态应透出：{}",
+            view.status()
+        );
     });
 
     // 渲染一帧不 panic（Diff 组件 + 文件列表都在树里）。

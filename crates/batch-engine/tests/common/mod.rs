@@ -47,7 +47,12 @@ pub fn git_output(dir: &Path, args: &[&str]) -> Output {
     Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always"])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "protocol.file.allow=always",
+        ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -105,6 +110,7 @@ pub fn init_repo_with_commit(root: &TempRoot, name: &str) -> PathBuf {
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.email", "test@example.com"]);
     git(&repo, &["config", "user.name", "Bosk Test"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
     write_file(&repo, "README.md", "seed\n");
     commit_all(&repo, "initial");
     repo
@@ -128,6 +134,7 @@ impl TestRemote {
         git(&seed, &["init", "-q", "-b", "main"]);
         git(&seed, &["config", "user.email", "seed@example.com"]);
         git(&seed, &["config", "user.name", "Seed"]);
+        git(&seed, &["config", "core.autocrlf", "false"]);
         write_file(&seed, "shared.txt", "base\n");
         commit_all(&seed, "base");
         git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
@@ -141,6 +148,8 @@ impl TestRemote {
         git(
             &self.root.path,
             &[
+                "-c",
+                "core.autocrlf=false",
                 "clone",
                 "-q",
                 "--no-hardlinks",
@@ -150,7 +159,11 @@ impl TestRemote {
         );
         git(&local, &["config", "user.email", "local@example.com"]);
         git(&local, &["config", "user.name", "Local"]);
-        git(&local, &["remote", "set-url", "origin", &file_url(&self.bare)]);
+        git(&local, &["config", "core.autocrlf", "false"]);
+        git(
+            &local,
+            &["remote", "set-url", "origin", &file_url(&self.bare)],
+        );
         local
     }
 
@@ -182,11 +195,14 @@ pub const AUTH_USER: &str = "bosk-user";
 pub const AUTH_PASS: &str = "s3cr3t-token-XYZ";
 
 fn base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         out.push(TABLE[(b[0] >> 2) as usize] as char);
         out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
         out.push(if chunk.len() > 1 {
@@ -314,7 +330,9 @@ fn handle_auth_conn(
     }
     let rel = path.trim_start_matches('/');
     let safe = !rel.is_empty()
-        && !rel.split('/').any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+        && !rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
         && !rel.contains('\\');
     let file = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     if safe && file.is_file() {

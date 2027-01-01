@@ -6,8 +6,8 @@
 
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 协作式取消信号：可克隆（cheap）、无锁读取、幂等触发。
 #[derive(Clone, Debug, Default)]

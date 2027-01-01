@@ -26,9 +26,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use git_engine::{CommitQuery, CommitRow, GitEngine, Oid, RefInfo, RefKind, StatusImpl};
@@ -39,8 +39,8 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels,
-    ScrollStrategy, SharedString, Styled as _, Subscription, WeakEntity, Window, canvas, div,
-    fill, point, px, rgb, size,
+    ScrollStrategy, SharedString, Styled as _, Subscription, WeakEntity, Window, canvas, div, fill,
+    point, px, rgb, size,
 };
 use viewmodels::{ChangeNotice, CommitListSnapshot, CommitListStatus, RepoSession};
 
@@ -179,7 +179,10 @@ impl GraphModel {
             self.ref_rows.clear();
         }
         if end > first_missing {
-            for (i, row) in snapshot.rows()[(first_missing - window_start)..].iter().enumerate() {
+            for (i, row) in snapshot.rows()[(first_missing - window_start)..]
+                .iter()
+                .enumerate()
+            {
                 self.append_row(first_missing + i, row);
                 changed = true;
             }
@@ -550,8 +553,7 @@ impl CommitGraphSession {
     /// 覆盖加载窗口上限（必须在 `ensure_stream_started` 之前调用；
     /// bench 模式按 `--count` 设置）。
     pub fn set_window_limit(&self, max_count: usize) {
-        self.window_limit
-            .store(max_count.max(1), Ordering::SeqCst);
+        self.window_limit.store(max_count.max(1), Ordering::SeqCst);
     }
 
     pub fn window_limit(&self) -> usize {
@@ -559,7 +561,10 @@ impl CommitGraphSession {
     }
 
     pub fn stream_error(&self) -> Option<String> {
-        self.stream_error.lock().ok().and_then(|guard| guard.clone())
+        self.stream_error
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// 标签激活时调用：首次启动窗口上限内的后台流式读取（幂等）。
@@ -626,7 +631,8 @@ impl CommitGraphSession {
                 refs.finish(result);
             });
         if let Err(err) = spawned {
-            self.refs.finish(Err(format!("无法启动 refs 加载线程：{err}")));
+            self.refs
+                .finish(Err(format!("无法启动 refs 加载线程：{err}")));
         }
         true
     }
@@ -713,9 +719,7 @@ impl SessionRegistry {
         if !cx.has_global::<SessionRegistry>() {
             return None;
         }
-        cx.global_mut::<SessionRegistry>()
-            .entries
-            .remove(&area_id)
+        cx.global_mut::<SessionRegistry>().entries.remove(&area_id)
     }
 
     /// 查找条目。
@@ -777,10 +781,9 @@ impl RowProvider for CommitGraphRows {
     fn render_row(&mut self, row: usize, cx: &App) -> AnyElement {
         let shared = self.shared.lock().expect("commit graph shared mutex");
         let absolute = shared.snapshot.window_start() + row;
-        let (Some(commit), Some(lane)) = (
-            shared.snapshot.rows().get(row),
-            shared.graph.lane(absolute),
-        ) else {
+        let (Some(commit), Some(lane)) =
+            (shared.snapshot.rows().get(row), shared.graph.lane(absolute))
+        else {
             return div().h(px(ROW_HEIGHT)).w_full().into_any_element();
         };
         let selected = shared.selected == Some(absolute);
@@ -822,13 +825,7 @@ impl RowProvider for CommitGraphRows {
                     .flex_none()
                     .child(lane_canvas(&lane)),
             )
-            .child(
-                div()
-                    .w(px(64.0))
-                    .flex_none()
-                    .text_color(muted)
-                    .child(hash),
-            );
+            .child(div().w(px(64.0)).flex_none().text_color(muted).child(hash));
         for (name, color) in refs {
             line = line.child(
                 div()
@@ -1082,7 +1079,9 @@ impl CommitGraphView {
     }
 
     /// 虚拟列表实体（GPUI 测试驱动用）。
-    pub fn list(&self) -> &Entity<ListState<crate::virtual_list::VirtualListDelegate<CommitGraphRows>>> {
+    pub fn list(
+        &self,
+    ) -> &Entity<ListState<crate::virtual_list::VirtualListDelegate<CommitGraphRows>>> {
         &self.list
     }
 
@@ -1153,7 +1152,10 @@ impl CommitGraphView {
         };
         if let Some(row) = hit {
             let loaded = self.loaded_rows();
-            self.set_notice(format!("跳转 {query} → 行 {}（已加载窗口内，共 {loaded} 行）", row + 1));
+            self.set_notice(format!(
+                "跳转 {query} → 行 {}（已加载窗口内，共 {loaded} 行）",
+                row + 1
+            ));
             self.jump_to_row(row, cx);
             return;
         }
@@ -1345,7 +1347,11 @@ impl CommitGraphView {
             )
             .child(
                 // 有约束高度：虚拟化裁剪的前提（§8 R3）。
-                div().flex_1().min_h_0().min_w_0().child(List::new(&self.list)),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(List::new(&self.list)),
             )
     }
 }
@@ -1586,7 +1592,8 @@ fn bench_frame_tick(panel: WeakEntity<CommitListPanel>, window: &mut Window, cx:
                     })
                 })
                 .unwrap_or(None);
-            if has_rows == Some(true) {                let _ = panel.update(cx, |this, _cx| {
+            if has_rows == Some(true) {
+                let _ = panel.update(cx, |this, _cx| {
                     if let Some(view) = this.graph_view_mut()
                         && let Some(bench) = view.bench.as_mut()
                         && bench.phase == BenchPhase::WaitFirstPaint
@@ -1638,7 +1645,10 @@ fn bench_frame_tick(panel: WeakEntity<CommitListPanel>, window: &mut Window, cx:
                 .read_with(cx, |this, cx| {
                     this.graph_view().map(|view| {
                         let handle = view.list.read(cx).scroll_handle().base_handle();
-                        (f32::from(handle.max_offset().y), -f32::from(handle.offset().y))
+                        (
+                            f32::from(handle.max_offset().y),
+                            -f32::from(handle.offset().y),
+                        )
                     })
                 })
                 .unwrap_or(None);
@@ -1690,14 +1700,8 @@ fn bench_frame_tick(panel: WeakEntity<CommitListPanel>, window: &mut Window, cx:
             if let Some((row, t0, pre_y)) = pending {
                 let now_y = panel
                     .read_with(cx, |this, cx| {
-                        this.graph_view().map(|view| {
-                            view.list
-                                .read(cx)
-                                .scroll_handle()
-                                .base_handle()
-                                .offset()
-                                .y
-                        })
+                        this.graph_view()
+                            .map(|view| view.list.read(cx).scroll_handle().base_handle().offset().y)
                     })
                     .unwrap_or(Some(pre_y))
                     .unwrap_or(pre_y);
@@ -1720,9 +1724,12 @@ fn bench_frame_tick(panel: WeakEntity<CommitListPanel>, window: &mut Window, cx:
             let next = panel
                 .read_with(cx, |this, _| {
                     this.graph_view().and_then(|view| {
-                        view.bench
-                            .as_ref()
-                            .map(|bench| (bench.jump_queue.first().copied(), bench.jump_pending.is_some()))
+                        view.bench.as_ref().map(|bench| {
+                            (
+                                bench.jump_queue.first().copied(),
+                                bench.jump_pending.is_some(),
+                            )
+                        })
                     })
                 })
                 .unwrap_or(None);
@@ -1735,13 +1742,7 @@ fn bench_frame_tick(panel: WeakEntity<CommitListPanel>, window: &mut Window, cx:
                     if let Some(bench) = view.bench.as_mut() {
                         bench.jump_queue.remove(0);
                     }
-                    let pre_y = view
-                        .list
-                        .read(cx)
-                        .scroll_handle()
-                        .base_handle()
-                        .offset()
-                        .y;
+                    let pre_y = view.list.read(cx).scroll_handle().base_handle().offset().y;
                     if let Some(bench) = view.bench.as_mut() {
                         bench.jump_pending = Some((row, Instant::now(), pre_y));
                     }

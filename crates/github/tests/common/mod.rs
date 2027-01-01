@@ -211,9 +211,10 @@ fn handle_connection(
         let available = buffer.len().saturating_sub(body_start).min(content_length);
         let body = buffer[body_start..body_start + available].to_vec();
         buffer.drain(..body_start + available);
-        let close = headers.iter().any(|(name, value)| {
-            name == "connection" && value.eq_ignore_ascii_case("close")
-        }) || version == "HTTP/1.0";
+        let close = headers
+            .iter()
+            .any(|(name, value)| name == "connection" && value.eq_ignore_ascii_case("close"))
+            || version == "HTTP/1.0";
         let request = RecordedRequest {
             method,
             target,
@@ -279,5 +280,7 @@ fn write_response(stream: &mut TcpStream, response: &MockResponse, close: bool) 
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }

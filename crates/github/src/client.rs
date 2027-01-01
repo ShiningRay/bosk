@@ -48,7 +48,10 @@ pub(crate) fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn json_parse_error(err: &serde_json::Error, secret: Option<&SecretToken>) -> GitHubError {
+pub(crate) fn json_parse_error(
+    err: &serde_json::Error,
+    secret: Option<&SecretToken>,
+) -> GitHubError {
     GitHubError::Json(truncate_chars(&redact_text(&err.to_string(), secret), 300))
 }
 
@@ -209,13 +212,16 @@ impl GitHubClient {
 
     /// 清空 ETag 缓存（任何写操作后调用，避免陈旧读）。
     pub fn clear_cache(&self) {
-        self.cache.lock().expect("etag cache mutex poisoned").clear();
+        self.cache
+            .lock()
+            .expect("etag cache mutex poisoned")
+            .clear();
     }
 
     fn send_raw(&self, req: RequestBuilder) -> Result<RawResponse, GitHubError> {
-        let response = req
-            .send()
-            .map_err(|err| GitHubError::Network(describe_reqwest_error(&err, self.token.as_ref())))?;
+        let response = req.send().map_err(|err| {
+            GitHubError::Network(describe_reqwest_error(&err, self.token.as_ref()))
+        })?;
         let status = response.status().as_u16();
         let rate = RateLimit::from_headers(response.headers());
         let etag = response
@@ -321,20 +327,15 @@ impl GitHubClient {
         self.get_json_with_meta(path).map(|response| response.value)
     }
 
-    fn write_json<B, T>(
-        &self,
-        method: Method,
-        path: &str,
-        body: &B,
-    ) -> Result<T, GitHubError>
+    fn write_json<B, T>(&self, method: Method, path: &str, body: &B) -> Result<T, GitHubError>
     where
         B: Serialize + ?Sized,
         T: DeserializeOwned,
     {
         let url = self.host.rest_url(path);
         self.clear_cache();
-        let payload = serde_json::to_vec(body)
-            .map_err(|err| json_parse_error(&err, self.token.as_ref()))?;
+        let payload =
+            serde_json::to_vec(body).map_err(|err| json_parse_error(&err, self.token.as_ref()))?;
         let req = self
             .apply_api_headers(self.http.request(method, &url))
             .header("Content-Type", "application/json")
@@ -494,7 +495,11 @@ fn body_error_message(body: &[u8], secret: Option<&SecretToken>, status: u16) ->
         value
             .get("message")
             .and_then(|message| message.as_str())
-            .or_else(|| value.get("error_description").and_then(|value| value.as_str()))
+            .or_else(|| {
+                value
+                    .get("error_description")
+                    .and_then(|value| value.as_str())
+            })
             .map(str::to_string)
             .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_string())
     } else {

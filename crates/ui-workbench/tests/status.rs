@@ -21,8 +21,7 @@ use gpui_kit::{AppContext as _, ElementId, SharedString, TestAppContext};
 use ui_workbench::commit_graph::{CommitGraphSession, SessionRegistry};
 use ui_workbench::panels::StatusPanel;
 use ui_workbench::{
-    FlatRow, LayoutStore, SettingsGlobal, SettingsStore, StatusGroup, StatusViewData,
-    WorkbenchView,
+    FlatRow, LayoutStore, SettingsGlobal, SettingsStore, StatusGroup, StatusViewData, WorkbenchView,
 };
 
 // ---------------------------------------------------------------------------
@@ -191,10 +190,7 @@ fn status_entries_match_porcelain_v2_and_grouping() {
     );
 
     let engine = open(&repo.path).expect("open engine");
-    for (label, backend) in [
-        ("gix", StatusImpl::Gix),
-        ("git-cli", StatusImpl::GitCli),
-    ] {
+    for (label, backend) in [("gix", StatusImpl::Gix), ("git-cli", StatusImpl::GitCli)] {
         let entries = engine
             .status_with(backend)
             .unwrap_or_else(|err| panic!("{label} status: {err}"));
@@ -257,9 +253,21 @@ fn status_entries_match_porcelain_v2_and_grouping() {
         assert_eq!(counts.untracked, 2, "{label}: untracked file + folded dir");
         assert_eq!(counts.unmerged, 0);
         assert_eq!(counts.total_entries, reference.len());
-        assert!(data.staged.iter().any(|r| r.path == "base.txt" && r.letter == "M"));
-        assert!(data.staged.iter().any(|r| r.path == "staged-new.txt" && r.letter == "A"));
-        assert!(data.staged.iter().any(|r| r.path == "kill.txt" && r.letter == "D"));
+        assert!(
+            data.staged
+                .iter()
+                .any(|r| r.path == "base.txt" && r.letter == "M")
+        );
+        assert!(
+            data.staged
+                .iter()
+                .any(|r| r.path == "staged-new.txt" && r.letter == "A")
+        );
+        assert!(
+            data.staged
+                .iter()
+                .any(|r| r.path == "kill.txt" && r.letter == "D")
+        );
         let rename_row = data
             .staged
             .iter()
@@ -267,10 +275,26 @@ fn status_entries_match_porcelain_v2_and_grouping() {
             .expect("rename row");
         assert_eq!(rename_row.letter, "R");
         assert_eq!(rename_row.display, "ren-old.txt → ren-new.txt");
-        assert!(data.unstaged.iter().any(|r| r.path == "mod.txt" && r.letter == "M"));
-        assert!(data.unstaged.iter().any(|r| r.path == "sub/deep.txt" && r.letter == "D"));
-        assert!(data.untracked.iter().any(|r| r.path == "untracked file.txt" && r.letter == "?"));
-        assert!(data.untracked.iter().any(|r| r.path == "newdir/" && r.letter == "?"));
+        assert!(
+            data.unstaged
+                .iter()
+                .any(|r| r.path == "mod.txt" && r.letter == "M")
+        );
+        assert!(
+            data.unstaged
+                .iter()
+                .any(|r| r.path == "sub/deep.txt" && r.letter == "D")
+        );
+        assert!(
+            data.untracked
+                .iter()
+                .any(|r| r.path == "untracked file.txt" && r.letter == "?")
+        );
+        assert!(
+            data.untracked
+                .iter()
+                .any(|r| r.path == "newdir/" && r.letter == "?")
+        );
         let flat = data.flatten();
         assert!(matches!(
             flat.first(),
@@ -361,7 +385,10 @@ fn status_panel_loads_groups_renders_and_refresh_button_works(cx: &mut TestAppCo
         assert_eq!(counts.unmerged, 0);
         assert_eq!(counts.total_entries, 8);
         assert_eq!(view.backend(), StatusImpl::Gix, "默认后端 Gix");
-        assert!(!view.is_watching(), "面板自身不启动 watcher（由活动标签控制）");
+        assert!(
+            !view.is_watching(),
+            "面板自身不启动 watcher（由活动标签控制）"
+        );
         let status = view.status().to_string();
         assert!(status.contains("已暂存 4"), "status: {status}");
         assert!(status.contains("未暂存 2"), "status: {status}");
@@ -407,9 +434,10 @@ fn status_panel_loads_groups_renders_and_refresh_button_works(cx: &mut TestAppCo
         let snap = session.status_snapshot();
         snap.revision > before
             && !snap.loading
-            && snap.entries.as_ref().is_some_and(|entries| {
-                entries.iter().any(|e| e.path == "manual-refresh.txt")
-            })
+            && snap
+                .entries
+                .as_ref()
+                .is_some_and(|entries| entries.iter().any(|e| e.path == "manual-refresh.txt"))
     });
     cx.update_entity(&panel, |panel, cx| {
         panel
@@ -431,10 +459,12 @@ fn status_panel_loads_groups_renders_and_refresh_button_works(cx: &mut TestAppCo
     // 后端切换 API（可配 StatusImpl 留后续）：切到 GitCli 后重扫且字段一致。
     let rev = session.status_snapshot().revision;
     cx.update_entity(&panel, |panel, cx| {
-        assert!(panel
-            .status_view_mut()
-            .expect("status view")
-            .set_status_impl(StatusImpl::GitCli, cx));
+        assert!(
+            panel
+                .status_view_mut()
+                .expect("status view")
+                .set_status_impl(StatusImpl::GitCli, cx)
+        );
     });
     wait_until("git-cli backend refresh", Duration::from_secs(10), || {
         let snap = session.status_snapshot();
@@ -492,13 +522,18 @@ fn watcher_batch_refreshes_status_list(cx: &mut TestAppContext) {
     // 1) 新建未跟踪文件 → watcher 800ms 防抖批次 → 后台重扫。
     write(&repo.path, "watch-new.txt", "hello\n");
     let t0 = Instant::now();
-    wait_until("watcher batch -> untracked status", Duration::from_secs(10), || {
-        let snap = session.status_snapshot();
-        !snap.loading
-            && snap.entries.as_ref().is_some_and(|entries| {
-                entries.iter().any(|e| e.path == "watch-new.txt")
-            })
-    });
+    wait_until(
+        "watcher batch -> untracked status",
+        Duration::from_secs(10),
+        || {
+            let snap = session.status_snapshot();
+            !snap.loading
+                && snap
+                    .entries
+                    .as_ref()
+                    .is_some_and(|entries| entries.iter().any(|e| e.path == "watch-new.txt"))
+        },
+    );
     let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
     cx.update_entity(&panel, |panel, cx| {
         panel
@@ -520,16 +555,20 @@ fn watcher_batch_refreshes_status_list(cx: &mut TestAppContext) {
     let revision_before = session.status_snapshot().revision;
     write(&repo.path, "tracked.txt", "v2\n");
     let t1 = Instant::now();
-    wait_until("watcher batch -> unstaged modified", Duration::from_secs(10), || {
-        let snap = session.status_snapshot();
-        !snap.loading
-            && snap.revision > revision_before
-            && snap.entries.as_ref().is_some_and(|entries| {
-                entries.iter().any(|e| {
-                    e.path == "tracked.txt" && e.worktree == Some(StatusState::Modified)
+    wait_until(
+        "watcher batch -> unstaged modified",
+        Duration::from_secs(10),
+        || {
+            let snap = session.status_snapshot();
+            !snap.loading
+                && snap.revision > revision_before
+                && snap.entries.as_ref().is_some_and(|entries| {
+                    entries.iter().any(|e| {
+                        e.path == "tracked.txt" && e.worktree == Some(StatusState::Modified)
+                    })
                 })
-            })
-    });
+        },
+    );
     let second_ms = t1.elapsed().as_secs_f64() * 1000.0;
     cx.update_entity(&panel, |panel, cx| {
         panel
@@ -551,7 +590,11 @@ fn watcher_batch_refreshes_status_list(cx: &mut TestAppContext) {
     });
     eprintln!(
         "WATCHER_REFRESH_TEST untracked_latency_ms={first_ms:.1} modified_latency_ms={second_ms:.1} entries={}",
-        session.status_snapshot().entries.map(|e| e.len()).unwrap_or(0)
+        session
+            .status_snapshot()
+            .entries
+            .map(|e| e.len())
+            .unwrap_or(0)
     );
 
     // 3) 停止监听后，再改文件不应触发刷新（无后台批次）。
@@ -600,9 +643,7 @@ fn status_watcher_follows_active_tab_and_stops_on_switch_and_close(cx: &mut Test
 
     let (view, cx) = cx.add_window_view(|window, cx| {
         WorkbenchView::new(
-            LayoutStore::new(std::env::temp_dir().join(format!(
-                "bosk-status-it-layout-{stamp}"
-            ))),
+            LayoutStore::new(std::env::temp_dir().join(format!("bosk-status-it-layout-{stamp}"))),
             vec![repo_a.path.clone(), repo_b.path.clone()],
             None,
             window,
@@ -629,21 +670,32 @@ fn status_watcher_follows_active_tab_and_stops_on_switch_and_close(cx: &mut Test
     // 切到标签 2（Ctrl+2）：旧标签停 watcher，新标签刷新并启动 watcher。
     let rev_b_before = session_b.status_snapshot().revision;
     cx.simulate_keystrokes("ctrl-2");
-    wait_until("tab b status refreshed on switch", Duration::from_secs(10), || {
-        let snap = session_b.status_snapshot();
-        snap.revision > rev_b_before && !snap.loading && snap.entries.is_some()
-    });
-    assert!(!session_a.is_status_watching(), "切走标签的 watcher 必须停止");
-    assert!(session_b.is_status_watching(), "切到的活动标签应启动 watcher");
+    wait_until(
+        "tab b status refreshed on switch",
+        Duration::from_secs(10),
+        || {
+            let snap = session_b.status_snapshot();
+            snap.revision > rev_b_before && !snap.loading && snap.entries.is_some()
+        },
+    );
+    assert!(
+        !session_a.is_status_watching(),
+        "切走标签的 watcher 必须停止"
+    );
+    assert!(
+        session_b.is_status_watching(),
+        "切到的活动标签应启动 watcher"
+    );
 
     // 活动标签 b 的 watcher 链路生效：新增文件 → 列表快照更新。
     write(&repo_b.path, "watch-b.txt", "watched b\n");
     wait_until("tab b watcher refresh", Duration::from_secs(10), || {
         let snap = session_b.status_snapshot();
         !snap.loading
-            && snap.entries.as_ref().is_some_and(|entries| {
-                entries.iter().any(|e| e.path == "watch-b.txt")
-            })
+            && snap
+                .entries
+                .as_ref()
+                .is_some_and(|entries| entries.iter().any(|e| e.path == "watch-b.txt"))
     });
 
     // 非活动标签 a 已停监听：改文件不应触发刷新。
@@ -659,23 +711,37 @@ fn status_watcher_follows_active_tab_and_stops_on_switch_and_close(cx: &mut Test
     // 切回标签 1（Ctrl+1）：a 刷新并重新监听（应看到停监听期间的修改），
     // b 的 watcher 停止。
     cx.simulate_keystrokes("ctrl-1");
-    wait_until("tab a refreshed on switch back", Duration::from_secs(10), || {
-        let snap = session_a.status_snapshot();
-        snap.revision > rev_a_frozen
-            && !snap.loading
-            && snap.entries.as_ref().is_some_and(|entries| {
-                entries.iter().any(|e| e.path == "inactive-a.txt")
-            })
-    });
+    wait_until(
+        "tab a refreshed on switch back",
+        Duration::from_secs(10),
+        || {
+            let snap = session_a.status_snapshot();
+            snap.revision > rev_a_frozen
+                && !snap.loading
+                && snap
+                    .entries
+                    .as_ref()
+                    .is_some_and(|entries| entries.iter().any(|e| e.path == "inactive-a.txt"))
+        },
+    );
     assert!(session_a.is_status_watching(), "切回活动标签应重新监听");
-    assert!(!session_b.is_status_watching(), "被切走的标签 watcher 必须停止");
+    assert!(
+        !session_b.is_status_watching(),
+        "被切走的标签 watcher 必须停止"
+    );
 
     // 关闭窗口：on_release 停止全部 watcher + detach 会话注册表。
     drop(view);
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();
-    assert!(!session_a.is_status_watching(), "窗口关闭后 watcher a 必须停止");
-    assert!(!session_b.is_status_watching(), "窗口关闭后 watcher b 必须停止");
+    assert!(
+        !session_a.is_status_watching(),
+        "窗口关闭后 watcher a 必须停止"
+    );
+    assert!(
+        !session_b.is_status_watching(),
+        "窗口关闭后 watcher b 必须停止"
+    );
     let base_cx = cx.cx.clone();
     base_cx.update(|cx| {
         assert!(SessionRegistry::is_empty(cx), "关闭后会话注册表应清空");

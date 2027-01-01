@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use task_scheduler::{Outcome, Priority, Scheduler, TaskStatus};
 use task_scheduler::Outcome::Completed;
+use task_scheduler::{Outcome, Priority, Scheduler, TaskStatus};
 
 use common::{Gate, wait_until};
 
@@ -68,7 +68,10 @@ fn interactive_beats_normal_beats_background() {
     gate.open();
     let mut order = Vec::new();
     for _ in 0..6 {
-        order.push(rx.recv_timeout(Duration::from_secs(5)).expect("所有任务都应完成"));
+        order.push(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("所有任务都应完成"),
+        );
     }
     drop(handles);
     assert_eq!(order[0], 100);
@@ -144,7 +147,10 @@ fn join_timeout_times_out_then_completes() {
         "任务应在运行中"
     );
     assert!(
-        matches!(handle.join_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout)),
+        matches!(
+            handle.join_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        ),
         "任务未放行时 join_timeout 应超时"
     );
     gate.open();

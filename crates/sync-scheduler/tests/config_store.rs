@@ -7,9 +7,9 @@ use std::path::Path;
 
 use common::TempRoot;
 use sync_scheduler::{
-    CONFIG_VERSION, ConfigLoadIssue, FailureKind, FailureReason, FetchOutcome, FetchStatus,
-    FetchScheduleConfig, GlobalSchedule, Interval, RepoOverride, SCHEDULE_FILE_NAME,
-    STATUS_FILE_NAME, ScheduleStore, SkipReason,
+    CONFIG_VERSION, ConfigLoadIssue, FailureKind, FailureReason, FetchOutcome, FetchScheduleConfig,
+    FetchStatus, GlobalSchedule, Interval, RepoOverride, SCHEDULE_FILE_NAME, STATUS_FILE_NAME,
+    ScheduleStore, SkipReason,
 };
 
 #[test]
@@ -35,8 +35,14 @@ fn interval_presets_and_custom_values() {
 fn config_roundtrip_through_store() {
     let root = TempRoot::new("config-roundtrip");
     let store = ScheduleStore::new(root.join("state"));
-    assert_eq!(store.config_path(), root.join("state").join(SCHEDULE_FILE_NAME));
-    assert_eq!(store.status_path(), root.join("state").join(STATUS_FILE_NAME));
+    assert_eq!(
+        store.config_path(),
+        root.join("state").join(SCHEDULE_FILE_NAME)
+    );
+    assert_eq!(
+        store.status_path(),
+        root.join("state").join(STATUS_FILE_NAME)
+    );
 
     let mut config = FetchScheduleConfig::new(GlobalSchedule {
         enabled: true,
@@ -79,7 +85,10 @@ fn config_roundtrip_through_store() {
     assert_eq!(loaded.config.resolve(&repo_a).interval.seconds(), 120);
     assert!(!loaded.config.resolve(&repo_a).enabled);
     assert_eq!(loaded.config.resolve(&repo_b).interval, Interval::MIN_5);
-    assert_eq!(loaded.config.resolve(&repo_b).remotes, vec!["origin".to_string()]);
+    assert_eq!(
+        loaded.config.resolve(&repo_b).remotes,
+        vec!["origin".to_string()]
+    );
 }
 
 #[test]
@@ -183,7 +192,10 @@ fn repo_overrides_merge_with_global_defaults() {
     assert!(resolved_custom.auto_prune);
     assert_eq!(resolved_custom.remotes, vec!["origin".to_string()]);
 
-    assert_eq!(config.resolve(remotes).remotes, vec!["upstream".to_string()]);
+    assert_eq!(
+        config.resolve(remotes).remotes,
+        vec!["upstream".to_string()]
+    );
     let resolved_plain = config.resolve(plain);
     assert!(resolved_plain.enabled);
     assert_eq!(resolved_plain.interval, Interval::MIN_30);
@@ -206,8 +218,16 @@ fn repo_overrides_merge_with_global_defaults() {
     assert!(config.clear_repo_override(disabled).is_some());
     assert!(config.resolve(disabled).enabled);
     // 空覆盖等价于删除。
-    assert!(config.set_repo_override(plain, RepoOverride::default()).is_some());
-    assert!(!config.repos.contains_key(&sync_scheduler::config::repo_key(plain)));
+    assert!(
+        config
+            .set_repo_override(plain, RepoOverride::default())
+            .is_some()
+    );
+    assert!(
+        !config
+            .repos
+            .contains_key(&sync_scheduler::config::repo_key(plain))
+    );
 }
 
 #[test]
@@ -247,10 +267,18 @@ fn status_file_roundtrip_is_redacted() {
             consecutive_failures: 1,
         },
     ];
-    store.save_status(&statuses, Some(3_000)).expect("save status");
+    store
+        .save_status(&statuses, Some(3_000))
+        .expect("save status");
     let raw = fs::read_to_string(store.status_path()).expect("read status json");
-    assert!(!raw.contains("hunter2"), "credential leaked into status json: {raw}");
-    assert!(!raw.contains("alice:"), "username leaked into status json: {raw}");
+    assert!(
+        !raw.contains("hunter2"),
+        "credential leaked into status json: {raw}"
+    );
+    assert!(
+        !raw.contains("alice:"),
+        "username leaked into status json: {raw}"
+    );
     assert!(raw.contains("***@example.com"), "{raw}");
 
     let loaded = store
@@ -260,7 +288,10 @@ fn status_file_roundtrip_is_redacted() {
     assert_eq!(loaded.version, sync_scheduler::status::STATUS_VERSION);
     assert_eq!(loaded.saved_at_ms, Some(3_000));
     assert_eq!(loaded.repos[0].outcome, Some(FetchOutcome::Updated));
-    assert_eq!(loaded.repos[1].outcome, Some(FetchOutcome::Skipped(SkipReason::NoRemote)));
+    assert_eq!(
+        loaded.repos[1].outcome,
+        Some(FetchOutcome::Skipped(SkipReason::NoRemote))
+    );
     match loaded.repos[2].outcome.as_ref().expect("outcome") {
         FetchOutcome::Failed(reason) => {
             assert_eq!(reason.kind(), FailureKind::Network);

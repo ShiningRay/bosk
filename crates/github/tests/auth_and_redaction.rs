@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::{MockResponse, MockServer};
 use github::{
-    GitHubClient, GitHubError, GhCli, MemoryTokenStore, SecretToken, TokenStore,
+    GhCli, GitHubClient, GitHubError, MemoryTokenStore, SecretToken, TokenStore,
     connect_with_gh_cli, connect_with_pat, load_host_token, validate_token,
 };
 use serde_json::Value;
@@ -48,10 +48,7 @@ fn pat_validation_saves_only_to_token_store_and_never_logs() {
     let server = MockServer::start(|req, _ix| match (req.method.as_str(), req.path()) {
         ("GET", "/user") => {
             if req.header("authorization") == Some("Bearer ghp_pat_secret_123") {
-                MockResponse::json(
-                    200,
-                    r#"{"id":42,"login":"octocat","name":"The Octocat"}"#,
-                )
+                MockResponse::json(200, r#"{"id":42,"login":"octocat","name":"The Octocat"}"#)
             } else {
                 MockResponse::json(401, r#"{"message":"Bad credentials"}"#)
             }
@@ -159,7 +156,9 @@ fn gh_cli_failures_do_not_echo_output() {
     cleanup(&dir);
 
     // 不存在的程序。
-    let err = GhCli::with_program("bosk-definitely-missing-gh-binary").auth_token().unwrap_err();
+    let err = GhCli::with_program("bosk-definitely-missing-gh-binary")
+        .auth_token()
+        .unwrap_err();
     assert!(matches!(err, GitHubError::GhCli(_)), "{err:?}");
 }
 
@@ -180,10 +179,9 @@ fn token_redaction_across_debug_display_and_errors() {
             200,
             r#"{"data":null,"errors":[{"message":"invalid header Bearer ghp_echo_token_abc"}]}"#,
         ),
-        ("GET", "/echo-403") => MockResponse::json(
-            403,
-            r#"{"message":"forbidden for ghp_echo_token_abc"}"#,
-        ),
+        ("GET", "/echo-403") => {
+            MockResponse::json(403, r#"{"message":"forbidden for ghp_echo_token_abc"}"#)
+        }
         (method, path) => panic!("unexpected request {method} {path}"),
     });
     let client = GitHubClient::with_token(server.host(), SecretToken::new(secret)).unwrap();

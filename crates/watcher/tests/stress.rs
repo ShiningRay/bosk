@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use watcher::{RepoWatcher, DEFAULT_MAX_PATHS};
+use watcher::{DEFAULT_MAX_PATHS, RepoWatcher};
 
 const TOTAL_FILES: u64 = 50_000;
 const FILES_PER_DIR: u64 = 250;
@@ -47,7 +47,8 @@ fn git_ok(root: &std::path::Path, args: &[&str]) -> bool {
 
 /// 首跑生成夹具：git init + 50k 文件 + 基线提交（此后每轮只改文件 → 真脏区）。
 fn ensure_fixture(root: &std::path::Path) {
-    let has_baseline = root.join(".git").is_dir() && git_ok(root, &["rev-parse", "--verify", "HEAD"]);
+    let has_baseline =
+        root.join(".git").is_dir() && git_ok(root, &["rev-parse", "--verify", "HEAD"]);
     if has_baseline {
         return;
     }
@@ -58,7 +59,10 @@ fn ensure_fixture(root: &std::path::Path) {
             && git_ok(root, &["config", "user.name", "bosk bench"]),
         "git config fixture"
     );
-    println!("generating {TOTAL_FILES} fixture files at {} ...", root.display());
+    println!(
+        "generating {TOTAL_FILES} fixture files at {} ...",
+        root.display()
+    );
     for idx in 0..TOTAL_FILES {
         let path = root.join(rel_path(idx));
         if let Some(parent) = path.parent() {
@@ -126,12 +130,21 @@ fn stress_50k_dirty_area_batching() {
     let writes = writer.join().expect("writer thread");
     watcher.stop();
 
-    assert!(!batches.is_empty(), "stress must produce at least one batch");
-    let gaps: Vec<Duration> = batches.windows(2).map(|pair| pair[1].0 - pair[0].0).collect();
+    assert!(
+        !batches.is_empty(),
+        "stress must produce at least one batch"
+    );
+    let gaps: Vec<Duration> = batches
+        .windows(2)
+        .map(|pair| pair[1].0 - pair[0].0)
+        .collect();
     let min_gap = gaps.iter().min().copied();
     // plan §6.4：合并刷新间隔 >= 500ms（800ms 固定窗口实际保证 >= 800ms）。
     if let Some(min_gap) = min_gap {
-        assert!(min_gap >= Duration::from_millis(500), "min refresh gap {min_gap:?} < 500ms");
+        assert!(
+            min_gap >= Duration::from_millis(500),
+            "min refresh gap {min_gap:?} < 500ms"
+        );
     }
     // 不爆炸：窗口 800ms → 理论 ~7.5 批/6s；放宽到 2 批/s 上限（=14）。
     let max_allowed = 2 * WRITE_SECONDS + 2;
@@ -151,7 +164,10 @@ fn stress_50k_dirty_area_batching() {
     } else {
         gaps.iter().map(|g| g.as_millis()).sum::<u128>() / gaps.len() as u128
     };
-    let truncated_batches = batches.iter().filter(|(_, _, truncated)| *truncated).count();
+    let truncated_batches = batches
+        .iter()
+        .filter(|(_, _, truncated)| *truncated)
+        .count();
     let paths_per_batch: Vec<usize> = batches.iter().map(|(_, paths, _)| *paths).collect();
     println!(
         "STRESS RESULT: writes={writes} batches={} min_gap_ms={min_gap_ms} \

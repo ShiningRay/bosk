@@ -51,7 +51,11 @@ impl fmt::Display for ScanError {
                 "unsupported scan cache version {found} (expected {expected})"
             ),
             Self::GitVerify { path, message } => {
-                write!(f, "git toplevel verification failed at {}: {message}", path.display())
+                write!(
+                    f,
+                    "git toplevel verification failed at {}: {message}",
+                    path.display()
+                )
             }
         }
     }

@@ -269,11 +269,14 @@ pub fn plan_repo_binding(
             }
         }
     }
-    let preserved_keys: Vec<String> = map
+    let mut preserved_keys: Vec<String> = map
         .keys()
         .filter(|key| key.as_str() != REPO_IDENTITY_KEY)
         .cloned()
         .collect();
+    // 与 `RepoBindingPlan` 文档一致：预览键顺序固定（不依赖 serde_json
+    // 是否启用 preserve_order 特性）。
+    preserved_keys.sort();
     let next_contents = format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(map))

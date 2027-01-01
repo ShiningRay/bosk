@@ -51,11 +51,7 @@ impl DebounceBuffer {
         let mut batch = std::mem::replace(&mut self.batch, ChangeBatch::new(self.max_paths));
         batch.mark_flushed(now);
         self.deadline = None;
-        if batch.is_empty() {
-            None
-        } else {
-            Some(batch)
-        }
+        if batch.is_empty() { None } else { Some(batch) }
     }
 }
 
@@ -89,9 +85,15 @@ mod tests {
 
         assert!(!buf.should_flush(t0 + Duration::from_millis(499)));
         assert!(buf.should_flush(t0 + Duration::from_millis(500)));
-        let batch = buf.flush(t0 + Duration::from_millis(500)).expect("one batch");
+        let batch = buf
+            .flush(t0 + Duration::from_millis(500))
+            .expect("one batch");
         let paths: Vec<&str> = batch.worktree_paths().iter().collect();
-        assert_eq!(paths, ["a.rs", "b.rs", "c.rs", "d.rs"], "dedup + insertion order");
+        assert_eq!(
+            paths,
+            ["a.rs", "b.rs", "c.rs", "d.rs"],
+            "dedup + insertion order"
+        );
         assert!(batch.refs_changed());
         assert_eq!(batch.raw_event_count(), 6);
         let spanned = batch.flushed_at().unwrap() - batch.first_event_at().unwrap();
@@ -117,7 +119,10 @@ mod tests {
         buf.ingest(&[wt("a")], t0);
         assert!(buf.flush(t0 + Duration::from_millis(500)).is_some());
         assert!(buf.deadline().is_none());
-        assert!(buf.flush(t0 + Duration::from_millis(600)).is_none(), "no pending batch");
+        assert!(
+            buf.flush(t0 + Duration::from_millis(600)).is_none(),
+            "no pending batch"
+        );
         // 新窗口从新事件重新起算。
         buf.ingest(&[wt("z")], t0 + Duration::from_millis(700));
         assert_eq!(buf.deadline(), Some(t0 + Duration::from_millis(1200)));

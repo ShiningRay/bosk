@@ -61,9 +61,11 @@ pub mod session;
 #[cfg(test)]
 pub(crate) mod testutil;
 
-pub use commit_list::{CommitListModel, CommitListSnapshot, CommitListStatus, DEFAULT_COMMIT_WINDOW};
+pub use commit_list::{
+    CommitListModel, CommitListSnapshot, CommitListStatus, DEFAULT_COMMIT_WINDOW,
+};
 pub use diff::{DiffModel, DiffSnapshot, DiffState, DiffTarget};
 pub use session::{
-    merge_revision, ChangeCallback, ChangeNotice, DiffRequestHandle, DiffRequestOutcome,
-    RepoSession, RepoSessionConfig, Subscription, DEFAULT_NOTIFY_WINDOW,
+    ChangeCallback, ChangeNotice, DEFAULT_NOTIFY_WINDOW, DiffRequestHandle, DiffRequestOutcome,
+    RepoSession, RepoSessionConfig, Subscription, merge_revision,
 };

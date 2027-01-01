@@ -38,7 +38,7 @@ use crate::credentials::HostCredentialBroker;
 use crate::layout::{RepoLayout, resolve_repo_layout};
 use crate::local::{LocalOutcome, LocalRunOptions, run_git_local};
 use crate::operation::{
-    DEFAULT_REMOTE, GitCommand, PUSH_REFSPEC, SYNC_STASH_MESSAGE_PREFIX, PullStrategy,
+    DEFAULT_REMOTE, GitCommand, PUSH_REFSPEC, PullStrategy, SYNC_STASH_MESSAGE_PREFIX,
 };
 use crate::precheck::{
     DirtyPolicy, InProgress, Precheck, PrecheckIssue, PrecheckOutcome, classify_repo,
@@ -265,11 +265,7 @@ impl SyncOptions {
     }
 
     /// 追加 `-c key=value`。
-    pub fn extra_git_config(
-        mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
+    pub fn extra_git_config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_config.push((key.into(), value.into()));
         self
     }
@@ -456,11 +452,13 @@ fn parse_sync_state(text: &str) -> SyncState {
             _ => {}
         }
     }
-    let stash = stash_oid.filter(|oid| !oid.is_empty()).map(|oid| SyncStash {
-        oid,
-        message: stash_message.unwrap_or_default(),
-        ref_name: stash_ref.filter(|name| !name.is_empty()),
-    });
+    let stash = stash_oid
+        .filter(|oid| !oid.is_empty())
+        .map(|oid| SyncStash {
+            oid,
+            message: stash_message.unwrap_or_default(),
+            ref_name: stash_ref.filter(|name| !name.is_empty()),
+        });
     match state_name.as_deref() {
         Some("in_progress") => SyncState::InProgress { stash },
         Some("conflict") => {
@@ -602,8 +600,7 @@ impl<'a> Runner<'a> {
 
     /// 状态机本地命令（记录命令与输出到日志）。
     fn run_step(&mut self, args: &[String]) -> LocalOutcome {
-        let command =
-            GitCommand::new(args.to_vec()).with_extra_config(&self.options.extra_config);
+        let command = GitCommand::new(args.to_vec()).with_extra_config(&self.options.extra_config);
         self.commands.push(command.clone());
         self.push_log(&format!("$ {command}"));
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -654,7 +651,8 @@ impl<'a> Runner<'a> {
             remote = remote.with_extra_config(key.clone(), value.clone());
         }
         if let Some(broker) = &self.broker {
-            remote = remote.with_credential_provider(Arc::clone(broker) as Arc<dyn CredentialProvider>);
+            remote =
+                remote.with_credential_provider(Arc::clone(broker) as Arc<dyn CredentialProvider>);
         }
         remote
     }
@@ -775,12 +773,15 @@ impl<'a> Runner<'a> {
         for line in stdout.lines() {
             let mut fields = line.splitn(3, ' ');
             let Some(oid) = fields.next() else { continue };
-            let Some(ref_name) = fields.next() else { continue };
+            let Some(ref_name) = fields.next() else {
+                continue;
+            };
             let subject = fields.next().unwrap_or("");
             if oid == stash.oid {
                 return Some(ref_name.to_string());
             }
-            if by_message.is_none() && !stash.message.is_empty() && subject.contains(&stash.message) {
+            if by_message.is_none() && !stash.message.is_empty() && subject.contains(&stash.message)
+            {
                 by_message = Some(ref_name.to_string());
             }
         }
@@ -856,9 +857,7 @@ impl<'a> Runner<'a> {
     fn finish_retained(mut self, classification: SyncClassification) -> SyncOutcome {
         let state = if let Some(stash) = self.stash.clone() {
             self.stash_retained = true;
-            let state = SyncState::InProgress {
-                stash: Some(stash),
-            };
+            let state = SyncState::InProgress { stash: Some(stash) };
             self.persist(&state);
             state
         } else {
@@ -1055,13 +1054,15 @@ impl<'a> Runner<'a> {
                 ));
             }
             Some(_) => {
-                self.notes
-                    .push(format!("no local commits ahead of {upstream}: skipped push"));
+                self.notes.push(format!(
+                    "no local commits ahead of {upstream}: skipped push"
+                ));
                 return base;
             }
             None => {
-                self.notes
-                    .push(format!("could not determine ahead count vs {upstream}: skipped push"));
+                self.notes.push(format!(
+                    "could not determine ahead count vs {upstream}: skipped push"
+                ));
                 return base;
             }
         }
@@ -1097,10 +1098,7 @@ impl<'a> Runner<'a> {
                         "push rejected (attempt {}): {message}",
                         self.push_attempts
                     ));
-                    let max_retries = self
-                        .options
-                        .max_push_retries
-                        .min(DEFAULT_MAX_PUSH_RETRIES);
+                    let max_retries = self.options.max_push_retries.min(DEFAULT_MAX_PUSH_RETRIES);
                     if retries_done >= max_retries {
                         self.notes.push(format!(
                             "push still rejected after {} retries; stopping for manual resolution (never force)",
@@ -1139,10 +1137,7 @@ impl<'a> Runner<'a> {
                         }
                         LocalOutcome::Exited { success: false, .. } => {
                             if let Some(kind) = detect_in_progress(&self.layout.gitdir)
-                                && matches!(
-                                    kind,
-                                    InProgress::RebaseMerge | InProgress::RebaseApply
-                                )
+                                && matches!(kind, InProgress::RebaseMerge | InProgress::RebaseApply)
                             {
                                 self.notes.push(format!(
                                     "rebase stopped on conflict during push retry ({}); stash kept and NOT popped",
@@ -1161,13 +1156,15 @@ impl<'a> Runner<'a> {
                         }
                         LocalOutcome::Cancelled => return SyncClassification::Cancelled,
                         LocalOutcome::TimedOut { timeout } => {
-                            self.notes
-                                .push(format!("rebase after rejected push timed out after {timeout:?}"));
+                            self.notes.push(format!(
+                                "rebase after rejected push timed out after {timeout:?}"
+                            ));
                             return SyncClassification::Failed;
                         }
                         LocalOutcome::SpawnError(message) => {
-                            self.notes
-                                .push(format!("rebase after rejected push spawn failed: {message}"));
+                            self.notes.push(format!(
+                                "rebase after rejected push spawn failed: {message}"
+                            ));
                             return SyncClassification::Failed;
                         }
                     }
@@ -1210,14 +1207,14 @@ impl<'a> Runner<'a> {
         let persisted = read_sync_state(&self.layout.gitdir);
 
         if let Some(kind) = precheck.in_progress {
-            if matches!(
-                kind,
-                InProgress::RebaseMerge | InProgress::RebaseApply
-            ) {
+            if matches!(kind, InProgress::RebaseMerge | InProgress::RebaseApply) {
                 let stash = persisted.stash().cloned();
                 self.stash = stash.clone();
                 self.stash_retained = stash.is_some();
-                let state = SyncState::Conflict { stash, rebase: kind };
+                let state = SyncState::Conflict {
+                    stash,
+                    rebase: kind,
+                };
                 self.notes.push(format!(
                     "repository already has {} in progress; use continue_sync or abort_sync (stash kept)",
                     kind.code()
@@ -1307,9 +1304,7 @@ impl<'a> Runner<'a> {
                         };
                         self.stash = Some(stash.clone());
                         self.stash_retained = true;
-                        self.persist(&SyncState::InProgress {
-                            stash: Some(stash),
-                        });
+                        self.persist(&SyncState::InProgress { stash: Some(stash) });
                     }
                 }
                 LocalOutcome::Exited { success: false, .. } => {
@@ -1320,9 +1315,8 @@ impl<'a> Runner<'a> {
                     return self.finish(SyncClassification::Cancelled, SyncState::Idle, None);
                 }
                 LocalOutcome::TimedOut { timeout } => {
-                    self.notes.push(format!(
-                        "stash push timed out after {timeout:?}; stopping"
-                    ));
+                    self.notes
+                        .push(format!("stash push timed out after {timeout:?}; stopping"));
                     return self.finish(SyncClassification::Failed, SyncState::Idle, None);
                 }
                 LocalOutcome::SpawnError(message) => {
@@ -1347,7 +1341,8 @@ impl<'a> Runner<'a> {
             Ok(RemoteOutcome::Conflict { message }) => {
                 let kind =
                     detect_in_progress(&self.layout.gitdir).unwrap_or(InProgress::RebaseMerge);
-                self.notes.push(format!("pull --rebase conflict: {message}"));
+                self.notes
+                    .push(format!("pull --rebase conflict: {message}"));
                 return self.conflict_outcome(kind);
             }
             Ok(RemoteOutcome::AuthFailed { message }) => {
@@ -1365,10 +1360,7 @@ impl<'a> Runner<'a> {
             }
             Err(err) => {
                 if let Some(kind) = detect_in_progress(&self.layout.gitdir)
-                    && matches!(
-                        kind,
-                        InProgress::RebaseMerge | InProgress::RebaseApply
-                    )
+                    && matches!(kind, InProgress::RebaseMerge | InProgress::RebaseApply)
                 {
                     self.notes.push(format!("pull --rebase stopped: {err}"));
                     return self.conflict_outcome(kind);
@@ -1440,10 +1432,7 @@ impl<'a> Runner<'a> {
             }
             LocalOutcome::Exited { success: false, .. } => {
                 if let Some(still) = detect_in_progress(&self.layout.gitdir)
-                    && matches!(
-                        still,
-                        InProgress::RebaseMerge | InProgress::RebaseApply
-                    )
+                    && matches!(still, InProgress::RebaseMerge | InProgress::RebaseApply)
                 {
                     let state = SyncState::Conflict {
                         stash: stash.clone(),
@@ -1496,9 +1485,7 @@ impl<'a> Runner<'a> {
             }
         };
         if let Some(stash) = stash.clone() {
-            self.persist(&SyncState::InProgress {
-                stash: Some(stash),
-            });
+            self.persist(&SyncState::InProgress { stash: Some(stash) });
         }
         let classification = self.push_phase(SyncClassification::Rebased, upstream);
         if classification == SyncClassification::Conflict {
@@ -1533,9 +1520,7 @@ impl<'a> Runner<'a> {
                         self.notes.push("rebase --abort failed".into());
                         self.finish(SyncClassification::Failed, persisted, Some(kind))
                     }
-                    LocalOutcome::Cancelled => {
-                        self.finish_retained(SyncClassification::Cancelled)
-                    }
+                    LocalOutcome::Cancelled => self.finish_retained(SyncClassification::Cancelled),
                     LocalOutcome::TimedOut { timeout } => {
                         self.notes
                             .push(format!("rebase --abort timed out after {timeout:?}"));

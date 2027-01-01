@@ -70,7 +70,8 @@ pub use core::{
     backoff_ms_for_failures, resolve_repo_layout,
 };
 pub use driver::{
-    AlwaysOnline, Connectivity, FetchDriver, FetchRequest, GitFetchDriver, failure_from_remote_error,
+    AlwaysOnline, Connectivity, FetchDriver, FetchRequest, GitFetchDriver,
+    failure_from_remote_error,
 };
 pub use runtime::{StatusCallback, SyncScheduler, SyncSchedulerBuilder};
 pub use status::{

@@ -93,12 +93,24 @@ fn continue_and_abort_validate_operation_kind() {
 
     let err = continue_operation(repo.path(), OperationKind::Merge).unwrap_err();
     assert!(
-        matches!(err, ConflictError::NoOperationInProgress { requested: OperationKind::Merge, .. }),
+        matches!(
+            err,
+            ConflictError::NoOperationInProgress {
+                requested: OperationKind::Merge,
+                ..
+            }
+        ),
         "unexpected error: {err:?}"
     );
     let err = abort_operation(repo.path(), OperationKind::Rebase).unwrap_err();
     assert!(
-        matches!(err, ConflictError::NoOperationInProgress { requested: OperationKind::Rebase, .. }),
+        matches!(
+            err,
+            ConflictError::NoOperationInProgress {
+                requested: OperationKind::Rebase,
+                ..
+            }
+        ),
         "unexpected error: {err:?}"
     );
 
@@ -126,10 +138,7 @@ fn continue_and_abort_validate_operation_kind() {
 
 #[test]
 fn non_repository_paths_report_not_a_repository() {
-    let dir = std::env::temp_dir().join(format!(
-        "bosk-conflict-not-a-repo-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("bosk-conflict-not-a-repo-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let err = detect_conflict_state(&dir).unwrap_err();
     assert!(

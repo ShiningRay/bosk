@@ -31,7 +31,10 @@ pub enum WriteOp {
     Unstage { paths: Vec<PathBuf> },
     /// `git commit -F <message_file>`（-F 传参保证钩子/模板语义一致，
     /// 见 docs/plan.md §10.7）；`allow_empty` → `--allow-empty`。
-    Commit { message_file: PathBuf, allow_empty: bool },
+    Commit {
+        message_file: PathBuf,
+        allow_empty: bool,
+    },
     /// `git checkout <name>`（分支/起始点分离表达）。
     CheckoutBranch { name: String },
     /// `git branch <name> [start]`。
@@ -39,7 +42,10 @@ pub enum WriteOp {
     /// `git branch -d/-D <name>`。
     DeleteBranch { name: String, force: bool },
     /// `git stash push [-u] [-m <message>]`（命名 stash 便于寻回）。
-    Stash { include_untracked: bool, message: Option<String> },
+    Stash {
+        include_untracked: bool,
+        message: Option<String>,
+    },
     /// `git stash pop [stash@{n}]`（冲突时 stash 保留不丢）。
     StashPop { stash_ref: Option<String> },
     /// `git tag [-a] <name> [oid] [-F <message_file>]`。
@@ -109,7 +115,11 @@ pub enum WriteErrorKind {
 
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "git-engine write {}: {} ({:?})", self.context, self.message, self.kind)
+        write!(
+            f,
+            "git-engine write {}: {} ({:?})",
+            self.context, self.message, self.kind
+        )
     }
 }
 

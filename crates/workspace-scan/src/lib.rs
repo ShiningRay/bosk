@@ -31,13 +31,9 @@ mod path_util;
 mod scan;
 
 pub use cache::{CACHE_VERSION, ScanCache};
-pub use config::{
-    DEFAULT_PRUNE_DIRS, DEFAULT_RESCAN_DEBOUNCE, ScanConfig, default_concurrency,
-};
+pub use config::{DEFAULT_PRUNE_DIRS, DEFAULT_RESCAN_DEBOUNCE, ScanConfig, default_concurrency};
 pub use debounce::RescanDebouncer;
-pub use detect::{
-    GitFileError, GitFileKind, parse_gitdir_contents, verify_toplevel_with_git,
-};
+pub use detect::{GitFileError, GitFileKind, parse_gitdir_contents, verify_toplevel_with_git};
 pub use error::{ScanError, ScanResult};
 pub use model::{
     DiscoveredRepo, IncrementalScan, RepoChange, RepoGroup, RepoKind, ScanDiff, ScanReport,

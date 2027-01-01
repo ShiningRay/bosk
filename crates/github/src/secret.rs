@@ -51,9 +51,7 @@ impl fmt::Display for SecretToken {
 /// 把文本中出现的秘密值替换为 `<redacted>`（错误消息 / 服务端回显兜底）。
 pub fn redact_text(text: &str, secret: Option<&SecretToken>) -> String {
     match secret {
-        Some(secret) if !secret.expose().is_empty() => {
-            text.replace(secret.expose(), "<redacted>")
-        }
+        Some(secret) if !secret.expose().is_empty() => text.replace(secret.expose(), "<redacted>"),
         _ => text.to_string(),
     }
 }
