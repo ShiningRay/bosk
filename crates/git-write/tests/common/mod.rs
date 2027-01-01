@@ -30,7 +30,12 @@ impl TestRepo {
         let tmp = root.join("tmp");
         fs::create_dir_all(&path).expect("create repo dir");
         fs::create_dir_all(&tmp).expect("create tmp dir");
-        let repo = Self { root, path, hooks, tmp };
+        let repo = Self {
+            root,
+            path,
+            hooks,
+            tmp,
+        };
         repo.git(&["init", "-q"]);
         repo.git(&["config", "user.name", "Bosk Tester"]);
         repo.git(&["config", "user.email", "tester@example.com"]);
@@ -55,7 +60,10 @@ impl TestRepo {
     }
 
     pub fn tmp_is_empty(&self) -> bool {
-        fs::read_dir(&self.tmp).expect("read tmp dir").next().is_none()
+        fs::read_dir(&self.tmp)
+            .expect("read tmp dir")
+            .next()
+            .is_none()
     }
 
     pub fn git_output(&self, args: &[&str]) -> Output {

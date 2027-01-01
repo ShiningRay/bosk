@@ -17,7 +17,10 @@ fn unique_path(dir: &Path, tag: &str, suffix: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    dir.join(format!("bosk-{tag}-{}-{id}-{nanos}{suffix}", std::process::id()))
+    dir.join(format!(
+        "bosk-{tag}-{}-{id}-{nanos}{suffix}",
+        std::process::id()
+    ))
 }
 
 /// 临时提交消息文件；Drop 时删除（成功或失败都不遗留）。
@@ -42,7 +45,9 @@ impl TempMessageFile {
             match options.open(&path) {
                 Ok(mut file) => {
                     let guard = Self { path };
-                    if let Err(error) = file.write_all(message.as_bytes()).and_then(|()| file.flush())
+                    if let Err(error) = file
+                        .write_all(message.as_bytes())
+                        .and_then(|()| file.flush())
                     {
                         return Err(temp_file_error(&guard.path, &error));
                     }
@@ -75,7 +80,10 @@ fn temp_file_error(path: &Path, error: &io::Error) -> WriteError {
     WriteError {
         kind: WriteErrorKind::Other,
         context: "commit temp file",
-        message: format!("failed to write temp message file under {}: {error}", path.display()),
+        message: format!(
+            "failed to write temp message file under {}: {error}",
+            path.display()
+        ),
         lock_conflict: false,
         hook_rejected: None,
         exit_code: None,
@@ -94,7 +102,9 @@ impl TraceRecorder {
         if fs::create_dir_all(dir).is_err() {
             return Self { path: None };
         }
-        Self { path: Some(unique_path(dir, "trace2", ".json")) }
+        Self {
+            path: Some(unique_path(dir, "trace2", ".json")),
+        }
     }
 
     pub(crate) fn path(&self) -> Option<&Path> {
@@ -144,7 +154,12 @@ pub(crate) fn run_git_with_trace(
     let output = command.output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    Ok((stdout, stderr, output.status.code(), output.status.success()))
+    Ok((
+        stdout,
+        stderr,
+        output.status.code(),
+        output.status.success(),
+    ))
 }
 
 fn run_git_read_only(repo: &Path, args: &[&str]) -> io::Result<String> {
@@ -184,7 +199,9 @@ pub(crate) fn read_head_message(repo: &Path) -> io::Result<String> {
 
 /// 从 `git cat-file commit` 输出提取消息：首个空行（`\n\n`）之后全部字节。
 pub(crate) fn message_from_commit_object(raw: &str) -> &str {
-    raw.find("\n\n").map(|index| &raw[index + 2..]).unwrap_or(raw)
+    raw.find("\n\n")
+        .map(|index| &raw[index + 2..])
+        .unwrap_or(raw)
 }
 
 /// 合并 stdout / stderr 作为钩子输出（不丢任何一路）。
@@ -278,7 +295,9 @@ pub(crate) fn classify_commit_failure(
         .unwrap_or("no output");
     let message = format!(
         "git commit failed{}: {}",
-        exit_code.map(|code| format!(" (exit {code})")).unwrap_or_default(),
+        exit_code
+            .map(|code| format!(" (exit {code})"))
+            .unwrap_or_default(),
         summary
     );
     if is_lock_conflict(&combined_lower) {
@@ -355,7 +374,10 @@ mod tests {
             r#"{"event":"child_exit","child_id":2,"code":0}"#,
             "\n",
         );
-        assert_eq!(parse_failed_hooks(trace), vec![("commit-msg".to_owned(), 7)]);
+        assert_eq!(
+            parse_failed_hooks(trace),
+            vec![("commit-msg".to_owned(), 7)]
+        );
     }
 
     #[test]

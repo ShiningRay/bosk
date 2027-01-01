@@ -8,9 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::TestRepo;
-use git_engine::{
-    GitWriteEngine, Oid, WriteError, WriteErrorKind, WriteEvent, WriteOp,
-};
+use git_engine::{GitWriteEngine, Oid, WriteError, WriteErrorKind, WriteEvent, WriteOp};
 use git_write::{CommitError, CommitRequest, GitCliWriteEngine};
 
 fn engine_for(repo: &TestRepo) -> GitCliWriteEngine {
@@ -19,7 +17,9 @@ fn engine_for(repo: &TestRepo) -> GitCliWriteEngine {
 
 fn assert_no_forbidden_args(argv: &[String]) {
     assert!(
-        !argv.iter().any(|arg| arg == "--no-verify" || arg.starts_with("--no-verify=")),
+        !argv
+            .iter()
+            .any(|arg| arg == "--no-verify" || arg.starts_with("--no-verify=")),
         "argv must never contain --no-verify: {argv:?}"
     );
     assert!(
@@ -35,19 +35,30 @@ fn ordinary_commit_preserves_multiline_unicode_and_reads_back_from_git() {
     let engine = engine_for(&repo);
     let draft = "feat: 支持 -F 多行提交\n\n正文第一行\n正文第二行\n";
 
-    let outcome = engine.commit(CommitRequest::new(draft)).expect("commit should succeed");
+    let outcome = engine
+        .commit(CommitRequest::new(draft))
+        .expect("commit should succeed");
 
     assert_eq!(outcome.oid, repo.head());
     assert_eq!(outcome.final_message, repo.head_message());
     assert_eq!(outcome.final_message, draft);
-    assert_eq!(repo.git(&["log", "-1", "--format=%s"]).trim(), "feat: 支持 -F 多行提交");
+    assert_eq!(
+        repo.git(&["log", "-1", "--format=%s"]).trim(),
+        "feat: 支持 -F 多行提交"
+    );
     assert_eq!(
         repo.git(&["log", "-1", "--format=%an|%ae"]).trim(),
         "Bosk Tester|tester@example.com"
     );
     assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "hello\n");
-    assert!(repo.status_porcelain().is_empty(), "worktree should be clean");
-    assert!(repo.tmp_is_empty(), "temp message/trace files must be cleaned");
+    assert!(
+        repo.status_porcelain().is_empty(),
+        "worktree should be clean"
+    );
+    assert!(
+        repo.tmp_is_empty(),
+        "temp message/trace files must be cleaned"
+    );
 }
 
 #[test]
@@ -58,7 +69,10 @@ fn write_op_commit_plan_matches_events_and_preserves_caller_file() {
     let message_file = repo.path().join(".git").join("write op message.txt");
     fs::write(&message_file, "feat: via WriteOp\n\nbody\n").unwrap();
 
-    let op = WriteOp::Commit { message_file: message_file.clone(), allow_empty: false };
+    let op = WriteOp::Commit {
+        message_file: message_file.clone(),
+        allow_empty: false,
+    };
     let plan = engine.plan(&op);
     let expected = engine.commit_argv(&message_file, false, false);
     assert_eq!(plan, vec![expected.clone()]);
@@ -93,7 +107,10 @@ fn write_op_commit_plan_matches_events_and_preserves_caller_file() {
     assert_eq!(outcome.new_head, Some(Oid::from_hex(&repo.head()).unwrap()));
     assert_eq!(repo.head_message(), "feat: via WriteOp\n\nbody\n");
     assert!(outcome.stdout.contains("via WriteOp"));
-    assert!(message_file.exists(), "caller-provided message file must not be deleted");
+    assert!(
+        message_file.exists(),
+        "caller-provided message file must not be deleted"
+    );
 
     // 无暂存改动 → Precondition；只发出 Command，不发出 CommandDone。
     let mut failed_events: Vec<WriteEvent> = Vec::new();
@@ -103,13 +120,25 @@ fn write_op_commit_plan_matches_events_and_preserves_caller_file() {
     assert_eq!(err.kind, WriteErrorKind::Precondition);
     assert!(!err.lock_conflict);
     assert!(err.hook_rejected.is_none());
-    assert!(matches!(failed_events.as_slice(), [WriteEvent::Command { .. }]));
+    assert!(matches!(
+        failed_events.as_slice(),
+        [WriteEvent::Command { .. }]
+    ));
 
     // allow_empty → --allow-empty 成功。
     let old_head = repo.head();
-    let empty_op = WriteOp::Commit { message_file: message_file.clone(), allow_empty: true };
-    assert!(engine.plan(&empty_op)[0].iter().any(|arg| arg == "--allow-empty"));
-    let empty_outcome = engine.run(empty_op, &mut |_| {}).expect("--allow-empty should succeed");
+    let empty_op = WriteOp::Commit {
+        message_file: message_file.clone(),
+        allow_empty: true,
+    };
+    assert!(
+        engine.plan(&empty_op)[0]
+            .iter()
+            .any(|arg| arg == "--allow-empty")
+    );
+    let empty_outcome = engine
+        .run(empty_op, &mut |_| {})
+        .expect("--allow-empty should succeed");
     assert_eq!(empty_outcome.new_head.unwrap().to_string(), repo.head());
     assert_ne!(repo.head(), old_head);
     assert_eq!(repo.rev_count(), "2");
@@ -122,7 +151,9 @@ fn amend_replaces_commit_preserves_author_and_adds_staged_changes() {
     repo.add_file("a.txt", "one\n");
     let engine = engine_for(&repo);
 
-    let first = engine.commit(CommitRequest::new("feat: initial\n\nbody\n")).expect("initial");
+    let first = engine
+        .commit(CommitRequest::new("feat: initial\n\nbody\n"))
+        .expect("initial");
     let original_author = repo.git(&["log", "-1", "--format=%an|%ae|%at"]);
 
     // 仅改消息的 amend（无暂存改动也允许）。
@@ -133,7 +164,10 @@ fn amend_replaces_commit_preserves_author_and_adds_staged_changes() {
     assert_eq!(second.oid, repo.head());
     assert_eq!(repo.rev_count(), "1");
     assert_eq!(repo.head_message(), "feat: amended message\n\nnew body\n");
-    assert_eq!(repo.git(&["log", "-1", "--format=%an|%ae|%at"]), original_author);
+    assert_eq!(
+        repo.git(&["log", "-1", "--format=%an|%ae|%at"]),
+        original_author
+    );
     assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "one\n");
 
     // 追加暂存改动的 amend。
@@ -146,7 +180,10 @@ fn amend_replaces_commit_preserves_author_and_adds_staged_changes() {
     assert_eq!(repo.rev_count(), "1");
     assert_eq!(repo.head_message(), "feat: amended with b\n");
     assert_eq!(repo.git(&["show", "HEAD:b.txt"]), "two\n");
-    assert_eq!(repo.git(&["log", "-1", "--format=%an|%ae|%at"]), original_author);
+    assert_eq!(
+        repo.git(&["log", "-1", "--format=%an|%ae|%at"]),
+        original_author
+    );
     assert!(repo.status_porcelain().is_empty());
     assert!(repo.tmp_is_empty());
 }
@@ -156,11 +193,15 @@ fn commit_without_changes_fails_with_draft_and_allow_empty_succeeds() {
     let repo = TestRepo::new();
     repo.add_file("a.txt", "one\n");
     let engine = engine_for(&repo);
-    let initial = engine.commit(CommitRequest::new("chore: base\n")).expect("base commit");
+    let initial = engine
+        .commit(CommitRequest::new("chore: base\n"))
+        .expect("base commit");
     let head_before = repo.head();
 
     let draft = "draft: nothing staged\n\nkeep me exactly\n";
-    let err = engine.commit(CommitRequest::new(draft)).expect_err("nothing to commit");
+    let err = engine
+        .commit(CommitRequest::new(draft))
+        .expect_err("nothing to commit");
     match &err {
         CommitError::Failed { error, draft: kept } => {
             assert_eq!(error.kind, WriteErrorKind::Precondition);
@@ -201,12 +242,22 @@ printf '\n[prepared]\n' >> "$1"
     let engine = engine_for(&repo);
     let draft = "feat: draft subject\n\nbody\n";
 
-    let outcome = engine.commit(CommitRequest::new(draft)).expect("commit with prepare hook");
-    assert_eq!(repo.head_message(), "feat: draft subject\n\nbody\n\n[prepared]\n");
+    let outcome = engine
+        .commit(CommitRequest::new(draft))
+        .expect("commit with prepare hook");
+    assert_eq!(
+        repo.head_message(),
+        "feat: draft subject\n\nbody\n\n[prepared]\n"
+    );
     assert_eq!(outcome.final_message, repo.head_message());
     assert_ne!(outcome.final_message, draft);
     let log = repo.read_git_file("prepare-args.log");
-    let parts: Vec<&str> = log.lines().next().expect("prepare hook ran").split('|').collect();
+    let parts: Vec<&str> = log
+        .lines()
+        .next()
+        .expect("prepare hook ran")
+        .split('|')
+        .collect();
     assert_eq!(parts.len(), 3);
     assert!(parts[0].ends_with("COMMIT_EDITMSG"), "arg1 = {}", parts[0]);
     assert_eq!(parts[1], "message");
@@ -229,8 +280,14 @@ printf 'hook: rewritten on amend\n' > "$1"
     let amended = engine
         .commit(CommitRequest::new("ignored amend draft\n").with_amend(true))
         .expect("amend with prepare hook");
-    assert_eq!(amended.final_message, "hook: rewritten on amend\n\n[commit-msg-amend]\n");
-    assert_eq!(repo.head_message(), "hook: rewritten on amend\n\n[commit-msg-amend]\n");
+    assert_eq!(
+        amended.final_message,
+        "hook: rewritten on amend\n\n[commit-msg-amend]\n"
+    );
+    assert_eq!(
+        repo.head_message(),
+        "hook: rewritten on amend\n\n[commit-msg-amend]\n"
+    );
     let log = repo.read_git_file("prepare-args.log");
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines.len(), 2);
@@ -247,7 +304,9 @@ fn commit_msg_rejection_returns_rejected_with_output_draft_and_unchanged_head() 
     let repo = TestRepo::new();
     repo.add_file("a.txt", "one\n");
     let engine = engine_for(&repo);
-    let initial = engine.commit(CommitRequest::new("chore: base\n")).expect("base");
+    let initial = engine
+        .commit(CommitRequest::new("chore: base\n"))
+        .expect("base");
     repo.add_file("a.txt", "two\n");
     repo.write_hook(
         "commit-msg",
@@ -260,15 +319,29 @@ exit 7
     let head_before = repo.head();
     let draft = "draft: keep this exact text\n\nbody line\n";
 
-    let err = engine.commit(CommitRequest::new(draft)).expect_err("commit-msg must reject");
+    let err = engine
+        .commit(CommitRequest::new(draft))
+        .expect_err("commit-msg must reject");
     assert!(err.is_hook_rejected());
     assert_eq!(err.kind(), WriteErrorKind::HookRejected);
     assert_eq!(err.draft(), draft);
-    let hook_output = err.hook_output().expect("hook output must be captured").to_owned();
-    assert!(hook_output.contains("HOOK-STDOUT: policy rejected subject"), "{hook_output}");
-    assert!(hook_output.contains("HOOK-STDERR: add ticket reference"), "{hook_output}");
+    let hook_output = err
+        .hook_output()
+        .expect("hook output must be captured")
+        .to_owned();
+    assert!(
+        hook_output.contains("HOOK-STDOUT: policy rejected subject"),
+        "{hook_output}"
+    );
+    assert!(
+        hook_output.contains("HOOK-STDERR: add ticket reference"),
+        "{hook_output}"
+    );
     match &err {
-        CommitError::Rejected { hook_output: raw, draft: kept } => {
+        CommitError::Rejected {
+            hook_output: raw,
+            draft: kept,
+        } => {
             assert_eq!(raw, &hook_output);
             assert_eq!(kept, draft);
         }
@@ -282,7 +355,11 @@ exit 7
 
     assert_eq!(repo.head(), head_before);
     assert_eq!(initial.oid, head_before);
-    assert_eq!(repo.git(&["show", ":a.txt"]), "two\n", "staged change must remain staged");
+    assert_eq!(
+        repo.git(&["show", ":a.txt"]),
+        "two\n",
+        "staged change must remain staged"
+    );
     assert_eq!(repo.status_porcelain(), "M  a.txt\n");
     assert!(repo.tmp_is_empty());
 
@@ -291,12 +368,20 @@ exit 7
     fs::write(&message_file, draft).unwrap();
     let err2 = engine
         .run(
-            WriteOp::Commit { message_file, allow_empty: false },
+            WriteOp::Commit {
+                message_file,
+                allow_empty: false,
+            },
             &mut |_| {},
         )
         .expect_err("WriteOp::Commit must reject");
     assert_eq!(err2.kind, WriteErrorKind::HookRejected);
-    assert!(err2.hook_rejected.as_deref().unwrap().contains("HOOK-STDERR"));
+    assert!(
+        err2.hook_rejected
+            .as_deref()
+            .unwrap()
+            .contains("HOOK-STDERR")
+    );
     assert_eq!(err2.exit_code, Some(1));
     assert_eq!(repo.head(), head_before);
 }
@@ -306,7 +391,9 @@ fn amend_commit_msg_rejection_preserves_original_commit_and_draft() {
     let repo = TestRepo::new();
     repo.add_file("a.txt", "one\n");
     let engine = engine_for(&repo);
-    let initial = engine.commit(CommitRequest::new("chore: base\n")).expect("base");
+    let initial = engine
+        .commit(CommitRequest::new("chore: base\n"))
+        .expect("base");
     repo.add_file("a.txt", "two\n");
     repo.write_hook(
         "commit-msg",
@@ -333,13 +420,17 @@ fn silent_commit_msg_rejection_is_still_detected_as_hook_rejected() {
     let repo = TestRepo::new();
     repo.add_file("a.txt", "one\n");
     let engine = engine_for(&repo);
-    engine.commit(CommitRequest::new("chore: base\n")).expect("base");
+    engine
+        .commit(CommitRequest::new("chore: base\n"))
+        .expect("base");
     repo.add_file("a.txt", "two\n");
     repo.write_hook("commit-msg", "#!/bin/sh\nexit 1\n");
     let head_before = repo.head();
     let draft = "draft: silent rejection\n";
 
-    let err = engine.commit(CommitRequest::new(draft)).expect_err("silent hook must reject");
+    let err = engine
+        .commit(CommitRequest::new(draft))
+        .expect_err("silent hook must reject");
     assert!(err.is_hook_rejected(), "got {err:?}");
     assert_eq!(err.kind(), WriteErrorKind::HookRejected);
     assert_eq!(err.draft(), draft);
@@ -359,9 +450,14 @@ fn pre_commit_hook_runs_by_default_and_rejection_maps_to_hook_rejected() {
     );
 
     // 默认运行 pre-commit 钩子 = 证明没有偷偷传 --no-verify。
-    let outcome = engine.commit(CommitRequest::new("feat: runs pre-commit\n")).expect("commit");
+    let outcome = engine
+        .commit(CommitRequest::new("feat: runs pre-commit\n"))
+        .expect("commit");
     assert_eq!(outcome.oid, repo.head());
-    assert!(repo.read_git_file("pre-commit.log").contains("pre-commit-ran"));
+    assert!(
+        repo.read_git_file("pre-commit.log")
+            .contains("pre-commit-ran")
+    );
 
     repo.add_file("a.txt", "two\n");
     repo.write_hook(
@@ -374,7 +470,9 @@ exit 1
     );
     let head_before = repo.head();
     let draft = "feat: rejected by pre-commit\n";
-    let err = engine.commit(CommitRequest::new(draft)).expect_err("pre-commit rejects");
+    let err = engine
+        .commit(CommitRequest::new(draft))
+        .expect_err("pre-commit rejects");
     assert!(err.is_hook_rejected());
     assert_eq!(err.draft(), draft);
     let output = err.hook_output().unwrap();
@@ -389,7 +487,11 @@ fn commit_template_is_ignored_under_dash_f_and_dash_m() {
     let repo = TestRepo::new();
     repo.add_file("a.txt", "one\n");
     let template = repo.path().join(".git").join("bosk-template.txt");
-    fs::write(&template, "TEMPLATE-SUBJECT\n\nTEMPLATE-BODY\n# template comment\n").unwrap();
+    fs::write(
+        &template,
+        "TEMPLATE-SUBJECT\n\nTEMPLATE-BODY\n# template comment\n",
+    )
+    .unwrap();
     repo.git(&["config", "commit.template", &template.to_string_lossy()]);
     repo.write_hook(
         "prepare-commit-msg",
@@ -426,7 +528,11 @@ fn commit_template_only_applies_when_git_opens_editor() {
     let repo = TestRepo::new();
     repo.add_file("a.txt", "one\n");
     let template = repo.path().join(".git").join("bosk-template.txt");
-    fs::write(&template, "TEMPLATE-SUBJECT\n\nTEMPLATE-BODY\n# template comment\n").unwrap();
+    fs::write(
+        &template,
+        "TEMPLATE-SUBJECT\n\nTEMPLATE-BODY\n# template comment\n",
+    )
+    .unwrap();
     repo.git(&["config", "commit.template", &template.to_string_lossy()]);
     let editor = repo.root().join("fake-editor.sh");
     fs::write(
@@ -495,8 +601,13 @@ printf '%s|%s|%s\n' "$GIT_TERMINAL_PROMPT" "$GIT_EDITOR" "$GIT_SEQUENCE_EDITOR" 
     let engine = engine_for(&repo);
 
     let started = Instant::now();
-    let outcome = engine.commit(CommitRequest::new("feat: no editor\n")).expect("commit");
-    assert!(started.elapsed() < Duration::from_secs(5), "commit must not block on editor");
+    let outcome = engine
+        .commit(CommitRequest::new("feat: no editor\n"))
+        .expect("commit");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "commit must not block on editor"
+    );
     assert_eq!(outcome.oid, repo.head());
     assert!(
         !repo.path().join(".git").join("editor-ran").exists(),
@@ -508,7 +619,11 @@ printf '%s|%s|%s\n' "$GIT_TERMINAL_PROMPT" "$GIT_EDITOR" "$GIT_SEQUENCE_EDITOR" 
     let fields: Vec<&str> = env_log.trim().split('|').collect();
     assert_eq!(fields.len(), 3, "env.log = {env_log:?}");
     assert_eq!(fields[0], "0");
-    assert!(fields[1] == "true" || fields[1] == ":", "GIT_EDITOR = {}", fields[1]);
+    assert!(
+        fields[1] == "true" || fields[1] == ":",
+        "GIT_EDITOR = {}",
+        fields[1]
+    );
     assert_eq!(fields[2], "true");
 }
 
@@ -517,18 +632,25 @@ fn index_lock_conflict_is_classified_and_preserves_draft() {
     let repo = TestRepo::new();
     repo.add_file("a.txt", "one\n");
     let engine = engine_for(&repo);
-    engine.commit(CommitRequest::new("chore: base\n")).expect("base");
+    engine
+        .commit(CommitRequest::new("chore: base\n"))
+        .expect("base");
     repo.add_file("a.txt", "two\n");
     let lock = repo.path().join(".git").join("index.lock");
     fs::write(&lock, "locked by test").unwrap();
     let draft = "feat: blocked by lock\n";
 
-    let err = engine.commit(CommitRequest::new(draft)).expect_err("index.lock blocks commit");
+    let err = engine
+        .commit(CommitRequest::new(draft))
+        .expect_err("index.lock blocks commit");
     let _ = fs::remove_file(&lock);
     match &err {
         CommitError::Failed { error, draft: kept } => {
             assert_eq!(error.kind, WriteErrorKind::LockConflict);
-            assert!(error.lock_conflict, "lock_conflict flag must be set: {error}");
+            assert!(
+                error.lock_conflict,
+                "lock_conflict flag must be set: {error}"
+            );
             assert_eq!(kept, draft);
         }
         other => panic!("expected Failed, got {other:?}"),
@@ -558,8 +680,15 @@ fn argv_never_contains_no_verify_or_dash_m_for_all_flag_combinations() {
             assert_eq!(amend_pos.is_some(), amend);
             let empty_pos = argv.iter().position(|arg| arg == "--allow-empty");
             assert_eq!(empty_pos.is_some(), allow_empty);
-            let f_pos = argv.iter().position(|arg| arg == "-F").expect("-F required");
-            assert_eq!(argv.get(f_pos + 1), Some(&rendered), "path stays one argv element");
+            let f_pos = argv
+                .iter()
+                .position(|arg| arg == "-F")
+                .expect("-F required");
+            assert_eq!(
+                argv.get(f_pos + 1),
+                Some(&rendered),
+                "path stays one argv element"
+            );
             assert_eq!(f_pos + 2, argv.len(), "-F <file> must be the tail");
         }
     }
@@ -580,12 +709,27 @@ fn other_write_ops_are_explicitly_not_implemented() {
     let repo = TestRepo::new();
     let engine = engine_for(&repo);
     let ops = vec![
-        WriteOp::Stage { paths: vec![PathBuf::from("a.txt")] },
-        WriteOp::Unstage { paths: vec![PathBuf::from("a.txt")] },
-        WriteOp::CheckoutBranch { name: "main".into() },
-        WriteOp::CreateBranch { name: "feat".into(), start: None },
-        WriteOp::DeleteBranch { name: "feat".into(), force: false },
-        WriteOp::Stash { include_untracked: false, message: None },
+        WriteOp::Stage {
+            paths: vec![PathBuf::from("a.txt")],
+        },
+        WriteOp::Unstage {
+            paths: vec![PathBuf::from("a.txt")],
+        },
+        WriteOp::CheckoutBranch {
+            name: "main".into(),
+        },
+        WriteOp::CreateBranch {
+            name: "feat".into(),
+            start: None,
+        },
+        WriteOp::DeleteBranch {
+            name: "feat".into(),
+            force: false,
+        },
+        WriteOp::Stash {
+            include_untracked: false,
+            message: None,
+        },
         WriteOp::StashPop { stash_ref: None },
         WriteOp::Tag {
             name: "v1".into(),
@@ -595,13 +739,20 @@ fn other_write_ops_are_explicitly_not_implemented() {
         },
     ];
     for op in ops {
-        assert!(engine.plan(&op).is_empty(), "plan for unsupported op should be empty");
+        assert!(
+            engine.plan(&op).is_empty(),
+            "plan for unsupported op should be empty"
+        );
         let mut called = false;
         let err = engine
             .run(op.clone(), &mut |_| called = true)
             .expect_err("unsupported op must error");
         assert_eq!(err.kind, WriteErrorKind::Other);
-        assert!(err.message.contains("not implemented"), "op {op:?}: {}", err.message);
+        assert!(
+            err.message.contains("not implemented"),
+            "op {op:?}: {}",
+            err.message
+        );
         assert!(!called, "no events for unsupported op");
     }
 }

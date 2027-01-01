@@ -164,25 +164,38 @@ fn join_timeout_times_out_then_completes() {
 fn shutdown_cancels_queued_and_is_idempotent() {
     let pool = Scheduler::builder().workers(1).build().unwrap();
     let gate = Gate::new();
-    // 保险丝：2s 后无条件放行。两种竞态分支都收敛到 Cancelled：
-    // - shutdown 时任务仍在队列 → 被排队取消，闭包不执行；
-    // - 任务恰好先被 worker 取走 → 运行中取消 + 结果抑制（finish CAS 失败）。
-    let fuse = {
-        let gate = gate.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(2));
-            gate.open();
-        })
-    };
-    let queued = pool.spawn(Priority::Normal, {
+    // 先用 holder 占满唯一 worker，确保待测任务一定还在队列里：
+    // 池关停只取消队列条目；若任务已被 worker 取走，闭包会自然跑完得到
+    // Completed（ubuntu CI 上曾因此 flaky），与「关停应取消排队任务」的语义不符。
+    let holder = pool.spawn(Priority::Background, {
         let gate = gate.clone();
         move |_| {
             gate.wait_open();
-            2usize
+            0usize
         }
     });
+    assert!(
+        wait_until(Duration::from_secs(5), || pool.stats().running == 1),
+        "holder 应已占住 worker"
+    );
+    let queued = pool.spawn(Priority::Normal, |_| 2usize);
+    assert_eq!(pool.stats().queued, 1, "queued 应仍在队列中");
 
-    let stats = pool.shutdown();
+    // shutdown 先同步取消队列条目、再 join worker（等待 holder 结束）。
+    // 在 worker 仍被 holder 占住时开始关停，等 queued 状态确认为 Cancelled
+    // 再放行 holder，两种时序不再竞争。
+    let stats = thread::scope(|scope| {
+        let shutdown = scope.spawn(|| pool.shutdown());
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                queued.status() == TaskStatus::Cancelled
+            }),
+            "关停应先取消队列中的任务"
+        );
+        gate.open();
+        shutdown.join().unwrap()
+    });
+    assert_eq!(holder.join(), Completed(0));
     assert_eq!(queued.join(), Outcome::Cancelled, "关停应取消排队任务");
     assert!(stats.cancelled >= 1);
 
@@ -191,7 +204,6 @@ fn shutdown_cancels_queued_and_is_idempotent() {
     // 关停后提交 → 立即按取消处理。
     let late = pool.spawn(Priority::Normal, |_| 3usize);
     assert_eq!(late.join(), Outcome::Cancelled);
-    fuse.join().unwrap();
 }
 
 #[test]
