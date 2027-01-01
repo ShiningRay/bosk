@@ -25,6 +25,9 @@ impl TempRoot {
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create temp root");
+        // 取规范真实路径：Windows TEMP 可能是 8.3 短名（RUNNER~1），而
+        // git 的 includeIf "gitdir:..." 按长名真实路径匹配，必须统一。
+        let path = canonicalize_root(&path);
         Self { path }
     }
 
@@ -40,6 +43,24 @@ impl TempRoot {
         fs::write(&path, content).expect("write temp file");
         path
     }
+}
+
+fn canonicalize_root(path: &Path) -> PathBuf {
+    let canonical = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) => return path.to_path_buf(),
+    };
+    #[cfg(windows)]
+    {
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    canonical
 }
 
 impl Drop for TempRoot {
