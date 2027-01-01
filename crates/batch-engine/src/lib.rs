@@ -59,6 +59,8 @@ mod locks;
 mod operation;
 mod outcome;
 mod precheck;
+mod push_sync;
+mod push_sync_config;
 mod request;
 mod sync;
 
@@ -77,7 +79,16 @@ pub use operation::{
 pub use outcome::{BatchOutcome, BatchReport, BatchStatus, BatchSummary};
 pub use precheck::{
     DirtyPolicy, InProgress, IssuePolicy, Precheck, PrecheckDecision, PrecheckError, PrecheckIssue,
-    PrecheckRow, RepoPolicy, evaluate_precheck,
+    PrecheckRow, RepoPolicy, evaluate_precheck, precheck_repo,
+};
+pub use push_sync::{
+    PUSH_SYNC_STATE_FILE, PushSyncClassification, PushSyncOptions, PushSyncOutcome, PushSyncState,
+    continue_push_with_autosync, push_sync_state, push_sync_state_path, push_with_autosync,
+};
+pub use push_sync_config::{
+    GlobalPushSync, LoadedPushSyncConfig, PUSH_SYNC_CONFIG_FILE_NAME, PUSH_SYNC_CONFIG_VERSION,
+    PushSyncConfig, PushSyncConfigIssue, PushSyncStore, PushSyncStrategy, RepoPushSyncOverride,
+    ResolvedPushSync, push_repo_key,
 };
 pub use request::{BatchRequest, BatchTask};
 pub use sync::{

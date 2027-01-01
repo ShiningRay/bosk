@@ -43,6 +43,10 @@ use crate::precheck::{
     DirtyPolicy, Precheck, PrecheckDecision, PrecheckError, PrecheckIssue, PrecheckOutcome,
     PrecheckRow, classify_repo, evaluate_precheck,
 };
+use crate::push_sync::{
+    PushSyncOptions, PushSyncOutcome, push_with_autosync as run_push_with_autosync,
+};
+use crate::push_sync_config::PushSyncConfig;
 use crate::request::{BatchRequest, BatchTask};
 use crate::sync::{SyncClassification, SyncOptions, SyncOutcome, sync_repo};
 
@@ -341,6 +345,19 @@ impl BatchEngine {
         }
         let request = BatchRequest::from_tasks(tasks);
         self.run(&request)
+    }
+
+    /// 对单个仓库执行推送自动同步（docs/plan.md §10.11 B / issue #60）。
+    ///
+    /// 策略来自 `config`（全局默认 ← 仓库级覆盖）；git 可执行入口、超时、
+    /// 额外 `-c` 配置与凭据提供者复用本引擎配置。
+    pub fn push_with_autosync(&self, repo: &Path, config: &PushSyncConfig) -> PushSyncOutcome {
+        let mut options = PushSyncOptions::from_config(config, repo);
+        options.git_binary = self.inner.config.git_binary.clone();
+        options.extra_config = self.inner.config.extra_config.clone();
+        options.timeout = self.inner.config.timeout;
+        options.credential_provider = self.inner.config.credential_provider.clone();
+        run_push_with_autosync(repo, &options)
     }
 }
 

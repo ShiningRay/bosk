@@ -1,4 +1,5 @@
-//! fetch 执行驱动（issue #61「动作 / 跳过与退避」）。
+//! fetch / Quick Sync 执行驱动（issue #61「动作 / 跳过与退避」 + issue #60
+//! 「定时更新」）。
 //!
 //! [`FetchDriver`] 是调度核与真实 git 之间的可注入边界：生产实现
 //! [`GitFetchDriver`] 走 [`git_engine::remote::GitRemote::fetch`]（系统 git
@@ -7,7 +8,12 @@
 //!
 //! 动作恒为 fetch：`git fetch --all --prune`（或按配置仅 fetch 指定
 //! remote）。只更新远端引用与远程跟踪分支，不触碰工作区与本地分支。
+//!
+//! 定时更新的 `QuickSync` 动作由 [`QuickSyncDriver`] 执行，默认实现
+//! [`BatchQuickSyncDriver`] 直接复用 `batch-engine` 的 Quick Sync 守护状态机
+//! （`sync_repo`）。测试可注入脚本化驱动模拟冲突 / 失败。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -18,7 +24,7 @@ use git_engine::remote::{
 };
 use task_scheduler::CancelToken;
 
-use crate::status::{FailureReason, FetchOutcome, SkipReason};
+use crate::status::{FailureReason, FetchOutcome, SkipReason, UpdateOutcome};
 
 /// 连接性探测（离线状态处理）。默认 [`AlwaysOnline`]；上层可接入真实探测
 /// 或测试开关。
@@ -54,6 +60,20 @@ pub struct FetchRequest {
 pub trait FetchDriver: Send + Sync {
     /// 执行 fetch；阻塞调用，调度器保证它在后台工作线程上运行。
     fn fetch(&self, request: &FetchRequest, cancel: &CancelToken) -> FetchOutcome;
+
+    /// 执行 fetch 并返回带新提交计数的定时更新结果。
+    ///
+    /// 默认实现把 [`Self::fetch`] 的四态结果映射为 [`UpdateOutcome`]（新提交
+    /// 数未知记 0），因此既有注入驱动无需改动。
+    fn update(&self, request: &FetchRequest, cancel: &CancelToken) -> UpdateOutcome {
+        UpdateOutcome::from_fetch_outcome(self.fetch(request, cancel))
+    }
+}
+
+/// Quick Sync 执行驱动（定时更新的 `QuickSync` 动作）。
+pub trait QuickSyncDriver: Send + Sync {
+    /// 对单个仓库执行一次 Quick Sync 守护状态机并返回定时更新结果。
+    fn quick_sync(&self, request: &FetchRequest, cancel: &CancelToken) -> UpdateOutcome;
 }
 
 /// 真实 git 驱动：经 `git_engine::remote::GitRemote` 执行 fetch。
@@ -104,33 +124,7 @@ impl GitFetchDriver {
 
     /// 探测仓库已配置的 remote 名（`git remote`）。
     fn list_remotes(&self, repo: &Path) -> Result<Vec<String>, String> {
-        let exe = resolve_git_exe(&self.git_binary);
-        let output = Command::new(&exe)
-            .arg("-C")
-            .arg(repo)
-            .arg("remote")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .map_err(|err| format!("failed to run git remote: {err}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let combined = format!("{}{}", stdout.trim(), stderr.trim());
-            let detail = combined.trim();
-            return Err(if detail.is_empty() {
-                format!("git remote exited with {}", output.status)
-            } else {
-                detail.to_string()
-            });
-        }
-        let mut remotes = Vec::new();
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let name = line.trim();
-            if !name.is_empty() && !remotes.iter().any(|existing| existing == name) {
-                remotes.push(name.to_string());
-            }
-        }
-        Ok(remotes)
+        list_remotes(&self.git_binary, repo)
     }
 
     fn remote(&self, repo: &Path) -> GitRemote {
@@ -228,6 +222,291 @@ impl FetchDriver for GitFetchDriver {
             FetchOutcome::UpToDate
         }
     }
+
+    fn update(&self, request: &FetchRequest, cancel: &CancelToken) -> UpdateOutcome {
+        if cancel.is_cancelled() {
+            return UpdateOutcome::Failed(FailureReason::cancelled());
+        }
+        let before = remote_tracking_snapshot(&self.git_binary, &request.repo);
+        let outcome = self.fetch(request, cancel);
+        match outcome {
+            FetchOutcome::Updated => {
+                let after = remote_tracking_snapshot(&self.git_binary, &request.repo);
+                let count = count_new_commits(&self.git_binary, &request.repo, &before, &after);
+                UpdateOutcome::Updated(count)
+            }
+            other => UpdateOutcome::from_fetch_outcome(other),
+        }
+    }
+}
+
+/// 真实 Quick Sync 驱动：复用 `batch-engine` 的 Quick Sync 守护状态机。
+///
+/// 跳过条件（docs/plan.md §10.11 A）：
+/// - 无 remote → `Skipped(NoRemote)`；
+/// - 进行中的 rebase / merge / cherry-pick 等 → `Skipped(InProgress)`（预检复用
+///   `batch_engine::precheck_repo`，不打断用户操作）；
+/// - 无 upstream → `Skipped(NoUpstream)`；
+/// - detached HEAD / submodule 脏 → `Skipped(Precheck)`；
+/// - dirty 工作区按 Quick Sync 策略走 `stash push -u -m autobak:<ts>`；
+/// - 冲突返回 [`UpdateOutcome::Conflict`]（`sync_repo` 不 pop stash 并持久化
+///   冲突状态，交冲突面板）。
+pub struct BatchQuickSyncDriver {
+    git_binary: String,
+    credential_provider: Option<Arc<dyn CredentialProvider>>,
+    timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for BatchQuickSyncDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchQuickSyncDriver")
+            .field("git_binary", &self.git_binary)
+            .field("credential_provider", &self.credential_provider.is_some())
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl BatchQuickSyncDriver {
+    /// 默认驱动：PATH 上的 `git`，5 分钟单条命令超时。
+    pub fn new() -> Self {
+        Self {
+            git_binary: "git".into(),
+            credential_provider: None,
+            timeout: Some(Duration::from_secs(300)),
+        }
+    }
+
+    /// 覆盖 git 可执行入口。
+    pub fn with_git_binary(mut self, binary: impl Into<String>) -> Self {
+        self.git_binary = binary.into();
+        self
+    }
+
+    /// 挂凭据提供者（askpass 桥）。
+    pub fn with_credential_provider(mut self, provider: Arc<dyn CredentialProvider>) -> Self {
+        self.credential_provider = Some(provider);
+        self
+    }
+
+    /// 单条命令超时（`None` = 不限时，取消令牌仍是出口）。
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+impl Default for BatchQuickSyncDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuickSyncDriver for BatchQuickSyncDriver {
+    fn quick_sync(&self, request: &FetchRequest, cancel: &CancelToken) -> UpdateOutcome {
+        if cancel.is_cancelled() {
+            return UpdateOutcome::Failed(FailureReason::cancelled());
+        }
+        match list_remotes(&self.git_binary, &request.repo) {
+            Ok(remotes) if remotes.is_empty() => {
+                return UpdateOutcome::Skipped(SkipReason::NoRemote);
+            }
+            Ok(_) => {}
+            Err(message) => return UpdateOutcome::Failed(FailureReason::other(message)),
+        }
+        let precheck = match batch_engine::precheck_repo(
+            &request.repo,
+            &self.git_binary,
+            &[],
+            self.timeout,
+            cancel,
+        ) {
+            Ok(precheck) => precheck,
+            Err(error) => {
+                return UpdateOutcome::Failed(FailureReason::other(error.message));
+            }
+        };
+        if precheck.in_progress.is_some() {
+            return UpdateOutcome::Skipped(SkipReason::InProgress);
+        }
+        if precheck.no_upstream {
+            return UpdateOutcome::Skipped(SkipReason::NoUpstream);
+        }
+        if precheck.detached_head || precheck.submodule_dirty {
+            return UpdateOutcome::Skipped(SkipReason::Precheck);
+        }
+        let mut options = batch_engine::SyncOptions::new()
+            .dirty_policy(batch_engine::DirtyPolicy::AutoStash)
+            .git_binary(self.git_binary.clone())
+            .timeout(self.timeout)
+            .cancel(cancel.clone());
+        if let Some(provider) = &self.credential_provider {
+            options = options.credential_provider(provider.clone());
+        }
+        let outcome = batch_engine::sync_repo(&request.repo, &options);
+        map_sync_outcome(&outcome)
+    }
+}
+
+fn map_sync_outcome(outcome: &batch_engine::SyncOutcome) -> UpdateOutcome {
+    use batch_engine::SyncClassification;
+    let summary = || {
+        let text = outcome.summary();
+        if text.is_empty() {
+            outcome.classification.label().to_string()
+        } else {
+            text
+        }
+    };
+    match outcome.classification {
+        SyncClassification::Synced | SyncClassification::FastForwarded => UpdateOutcome::Synced,
+        SyncClassification::Rebased => UpdateOutcome::Rebased,
+        SyncClassification::Conflict => UpdateOutcome::Conflict,
+        SyncClassification::SkippedDirty => UpdateOutcome::Skipped(SkipReason::Dirty),
+        SyncClassification::SkippedNoUpstream => UpdateOutcome::Skipped(SkipReason::NoUpstream),
+        SyncClassification::SkippedPrecheck => {
+            if outcome.rebase_in_progress.is_some()
+                || outcome
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("in-progress"))
+            {
+                UpdateOutcome::Skipped(SkipReason::InProgress)
+            } else {
+                UpdateOutcome::Skipped(SkipReason::Precheck)
+            }
+        }
+        SyncClassification::AuthFailed => UpdateOutcome::Failed(FailureReason::auth(summary())),
+        SyncClassification::Cancelled => UpdateOutcome::Failed(FailureReason::cancelled()),
+        SyncClassification::PushRejected
+        | SyncClassification::Failed
+        | SyncClassification::Aborted => {
+            let text = summary();
+            if looks_like_network_failure(&text) {
+                UpdateOutcome::Failed(FailureReason::network(text))
+            } else {
+                UpdateOutcome::Failed(FailureReason::other(text))
+            }
+        }
+    }
+}
+
+fn list_remotes(git_binary: &str, repo: &Path) -> Result<Vec<String>, String> {
+    let exe = resolve_git_exe(git_binary);
+    let output = Command::new(&exe)
+        .arg("-C")
+        .arg(repo)
+        .arg("remote")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|err| format!("failed to run git remote: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let combined = format!("{}{}", stdout.trim(), stderr.trim());
+        let detail = combined.trim();
+        return Err(if detail.is_empty() {
+            format!("git remote exited with {}", output.status)
+        } else {
+            detail.to_string()
+        });
+    }
+    let mut remotes = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let name = line.trim();
+        if !name.is_empty() && !remotes.iter().any(|existing| existing == name) {
+            remotes.push(name.to_string());
+        }
+    }
+    Ok(remotes)
+}
+
+fn remote_tracking_snapshot(git_binary: &str, repo: &Path) -> BTreeMap<String, String> {
+    let exe = resolve_git_exe(git_binary);
+    let output = Command::new(&exe)
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+            "refs/remotes",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+    let Ok(output) = output else {
+        return BTreeMap::new();
+    };
+    if !output.status.success() {
+        return BTreeMap::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?;
+            let oid = fields.next()?;
+            if fields.next().is_some() {
+                // 符号引用（如 refs/remotes/origin/HEAD）只是别名，不重复计数。
+                return None;
+            }
+            Some((name.to_string(), oid.to_string()))
+        })
+        .collect()
+}
+
+fn count_new_commits(
+    git_binary: &str,
+    repo: &Path,
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> u32 {
+    let exe = resolve_git_exe(git_binary);
+    let mut total: u64 = 0;
+    for (name, new_oid) in after {
+        let Some(old_oid) = before.get(name) else {
+            let mut cmd = Command::new(&exe);
+            cmd.arg("-C")
+                .arg(repo)
+                .arg("rev-list")
+                .arg("--count")
+                .arg(new_oid);
+            if !before.is_empty() {
+                cmd.arg("--not");
+                for oid in before.values() {
+                    cmd.arg(oid);
+                }
+            }
+            cmd.env("GIT_TERMINAL_PROMPT", "0");
+            if let Ok(output) = cmd.output()
+                && output.status.success()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Ok(count) = text.trim().parse::<u64>() {
+                    total = total.saturating_add(count);
+                }
+            }
+            continue;
+        };
+        if old_oid == new_oid {
+            continue;
+        }
+        let range = format!("{old_oid}..{new_oid}");
+        let output = Command::new(&exe)
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-list", "--count", &range])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+        if let Ok(output) = output
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Ok(count) = text.trim().parse::<u64>() {
+                total = total.saturating_add(count);
+            }
+        }
+    }
+    u32::try_from(total).unwrap_or(u32::MAX)
 }
 
 fn classify_fetch_outcome(outcome: RemoteOutcome) -> FetchOutcome {
