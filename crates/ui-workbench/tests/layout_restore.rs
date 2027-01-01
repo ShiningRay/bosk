@@ -40,7 +40,7 @@ fn default_layout_dumps_and_restores_identically(cx: &mut TestAppContext) {
         "load(json(dump)) must reproduce the same layout structure"
     );
 
-    // 默认形状：center=CommitList、left=Sidebar、bottom=Diff/Status 双签、
+    // 默认形状：center=CommitList/PR 双签、left=Sidebar、bottom=Diff/Status 双签、
     // 三个 dock 全开、版本号随布局走。
     assert_eq!(restored.version, Some(STATE_VERSION as usize));
     assert_eq!(restored.center.panel_name, "StackPanel");
@@ -52,8 +52,10 @@ fn default_layout_dumps_and_restores_identically(cx: &mut TestAppContext) {
             .iter()
             .map(|c| c.panel_name.as_str())
             .collect::<Vec<_>>(),
-        vec!["CommitListPanel"]
+        vec!["CommitListPanel", "PullRequestPanel"],
+        "center dock holds Commit Graph and GitHub PR as two tabs (#66)"
     );
+    assert_eq!(restored.center.children[0].info.active_index(), Some(0));
     let left = restored.left_dock.expect("left dock persisted");
     assert!(left.open());
     assert_eq!(left.panel().children[0].panel_name, "SidebarPanel");

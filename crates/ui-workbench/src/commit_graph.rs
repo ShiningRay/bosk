@@ -38,14 +38,16 @@ use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels,
-    ScrollStrategy, SharedString, Styled as _, Subscription, WeakEntity, Window, canvas, div, fill,
-    point, px, rgb, size,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, WeakEntity, Window, canvas, div, fill, point,
+    px, rgb, size,
 };
 use viewmodels::{ChangeNotice, CommitListSnapshot, CommitListStatus, RepoSession};
 
 use crate::diff_view::{DiffBridge, SelectionHub};
-use crate::panels::CommitListPanel;
+use crate::github_pr::{PrDisplayState, PrHub, pr_display_state};
+use crate::panels::{CommitListPanel, activate_pr_panel};
 use crate::status_view::{StatusHub, StatusSnapshot};
 use crate::virtual_list::{RowProvider, virtual_list_state};
 
@@ -493,6 +495,8 @@ pub struct CommitGraphSession {
     refs: Arc<RefsHub>,
     /// Status 工作区扫描 + watcher 监听（issue #20）。
     status: Arc<StatusHub>,
+    /// GitHub PR Hub（issue #66；面板与分支徽标共享）。
+    pr: Mutex<Option<Arc<PrHub>>>,
 }
 
 impl CommitGraphSession {
@@ -513,6 +517,7 @@ impl CommitGraphSession {
             jump: JumpHub::default(),
             refs: Arc::new(RefsHub::default()),
             status,
+            pr: Mutex::new(None),
         })
     }
 
@@ -530,6 +535,7 @@ impl CommitGraphSession {
             jump: JumpHub::default(),
             refs: Arc::new(RefsHub::default()),
             status,
+            pr: Mutex::new(None),
         }
     }
 
@@ -543,6 +549,18 @@ impl CommitGraphSession {
 
     pub fn engine(&self) -> &Arc<dyn GitEngine> {
         self.session.engine()
+    }
+
+    /// 挂载该仓库标签的 GitHub PR Hub（issue #66；面板 / 徽标共享）。
+    pub fn attach_pr_hub(&self, hub: Arc<PrHub>) {
+        if let Ok(mut guard) = self.pr.lock() {
+            *guard = Some(hub);
+        }
+    }
+
+    /// 该标签的 GitHub PR Hub（未挂载返回 None）。
+    pub fn pr_hub(&self) -> Option<Arc<PrHub>> {
+        self.pr.lock().ok().and_then(|guard| guard.clone())
     }
 
     /// 会话创建时刻（首屏预算的计时锚点：open → 首帧可见）。
@@ -751,11 +769,25 @@ pub struct CommitGraphRows {
     shared: Arc<Mutex<GraphShared>>,
     /// Diff 桥的选中广播（issue #19）；点击选中即发布。
     hub: SelectionHub,
+    /// GitHub PR Hub（issue #66）：当前分支关联 PR 徽标。
+    pr: Option<Arc<PrHub>>,
+    /// 所属 DockArea（点击 PR 徽标切换到 PR 面板）。
+    area: Option<WeakEntity<gpui_kit::component::dock::DockArea>>,
 }
 
 impl CommitGraphRows {
-    pub fn new(shared: Arc<Mutex<GraphShared>>, hub: SelectionHub) -> Self {
-        Self { shared, hub }
+    pub fn new(
+        shared: Arc<Mutex<GraphShared>>,
+        hub: SelectionHub,
+        pr: Option<Arc<PrHub>>,
+        area: Option<WeakEntity<gpui_kit::component::dock::DockArea>>,
+    ) -> Self {
+        Self {
+            shared,
+            hub,
+            pr,
+            area,
+        }
     }
 }
 
@@ -793,18 +825,42 @@ impl RowProvider for CommitGraphRows {
         let subject = SharedString::from(commit.subject.clone());
         let author = SharedString::from(commit.author.clone());
         let date = SharedString::from(format_commit_time(commit.commit_time));
-        let refs: Vec<(String, gpui_kit::Hsla)> = commit
+        type RefChip = (String, gpui_kit::Hsla, Vec<(u64, PrDisplayState)>);
+        let pr_snapshot = self.pr.as_ref().map(|hub| hub.snapshot());
+        let refs: Vec<RefChip> = commit
             .refs
             .iter()
-            .map(|r| match r.kind {
-                RefKind::LocalBranch => {
-                    let color = if r.is_head { 0x4c8bf5 } else { 0x2fbf71 };
-                    (r.name.clone(), rgb(color).into())
-                }
-                RefKind::RemoteBranch => (r.name.clone(), rgb(0x9a6ee8).into()),
-                RefKind::Tag => (r.name.clone(), rgb(0xe5b445).into()),
+            .map(|r| {
+                let color = match r.kind {
+                    RefKind::LocalBranch => {
+                        if r.is_head {
+                            0x4c8bf5
+                        } else {
+                            0x2fbf71
+                        }
+                    }
+                    RefKind::RemoteBranch => 0x9a6ee8,
+                    RefKind::Tag => 0xe5b445,
+                };
+                let badges = if r.kind == RefKind::LocalBranch {
+                    pr_snapshot
+                        .as_ref()
+                        .map(|snap| {
+                            snap.branch_prs_for(&r.name)
+                                .iter()
+                                .take(3)
+                                .map(|pr| (pr.number, pr_display_state(pr)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (r.name.clone(), rgb(color).into(), badges)
             })
             .collect();
+        let pr_hub = self.pr.clone();
+        let area = self.area.clone();
         let lane = lane.clone();
         drop(shared);
 
@@ -826,7 +882,7 @@ impl RowProvider for CommitGraphRows {
                     .child(lane_canvas(&lane)),
             )
             .child(div().w(px(64.0)).flex_none().text_color(muted).child(hash));
-        for (name, color) in refs {
+        for (name, color, badges) in refs {
             line = line.child(
                 div()
                     .flex_none()
@@ -841,6 +897,35 @@ impl RowProvider for CommitGraphRows {
                     .text_size(px(11.0))
                     .child(SharedString::from(name)),
             );
+            for (number, badge_state) in badges {
+                let badge_color: gpui_kit::Hsla = rgb(badge_state.color_u32()).into();
+                let hub = pr_hub.clone();
+                let area = area.clone();
+                line = line.child(
+                    div()
+                        .id(gpui_kit::ElementId::Name(SharedString::from(format!(
+                            "pr-badge-commit-{number}"
+                        ))))
+                        .test_support()
+                        .flex_none()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(badge_color.opacity(0.2))
+                        .text_color(badge_color)
+                        .text_size(px(10.0))
+                        .hover(|el| el.bg(badge_color.opacity(0.35)))
+                        .on_click(move |_event, window, cx: &mut App| {
+                            if let Some(hub) = &hub {
+                                hub.select_pr(number);
+                            }
+                            activate_pr_panel(area.as_ref(), window, cx);
+                        })
+                        .child(SharedString::from(format!(
+                            "{}{number}",
+                            badge_state.icon()
+                        ))),
+                );
+            }
         }
         line = line
             .child(
@@ -988,6 +1073,12 @@ pub struct CommitGraphView {
     _notice_subscription: viewmodels::Subscription,
     /// GPUI 订阅句柄（跳转输入的 PressEnter）。
     _input_subscription: Subscription,
+    /// GitHub PR Hub（issue #66；状态栏徽标）。
+    pr: Option<Arc<PrHub>>,
+    /// PR 快照 revision 已观测值（泵去重）。
+    pr_seen: u64,
+    /// 所属 DockArea（点击 PR 徽标切换标签）。
+    area: Option<WeakEntity<gpui_kit::component::dock::DockArea>>,
     bench: Option<BenchState>,
 }
 
@@ -996,12 +1087,15 @@ impl CommitGraphView {
     pub(crate) fn new(
         session: Arc<CommitGraphSession>,
         hub: SelectionHub,
+        area: Option<WeakEntity<gpui_kit::component::dock::DockArea>>,
         window: &mut Window,
         cx: &mut Context<CommitListPanel>,
     ) -> Self {
         let shared: Arc<Mutex<GraphShared>> = Arc::new(Mutex::new(GraphShared::default()));
+        let pr = session.pr_hub();
+        let pr_seen = pr.as_ref().map(|hub| hub.snapshot().revision).unwrap_or(0);
         let list = virtual_list_state(
-            CommitGraphRows::new(Arc::clone(&shared), hub.clone()),
+            CommitGraphRows::new(Arc::clone(&shared), hub.clone(), pr.clone(), area.clone()),
             window,
             cx,
         );
@@ -1036,6 +1130,9 @@ impl CommitGraphView {
             notice_rx,
             _notice_subscription: notice_subscription,
             _input_subscription: input_subscription,
+            pr,
+            pr_seen,
+            area,
             bench: None,
         };
 
@@ -1099,6 +1196,26 @@ impl CommitGraphView {
             self.list.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
+    }
+
+    /// 轮询 GitHub PR Hub 快照（分支徽标 / 状态栏）；revision 变化时刷新
+    /// 列表行与面板。通知泵每轮调用；有变化返回 true。
+    pub fn poll_pr(&mut self, cx: &mut Context<CommitListPanel>) -> bool {
+        let Some(hub) = self.pr.as_ref() else {
+            return false;
+        };
+        let revision = hub.snapshot().revision;
+        if revision == self.pr_seen {
+            return false;
+        }
+        self.pr_seen = revision;
+        self.list.update(cx, |_, cx| cx.notify());
+        cx.notify();
+        true
+    }
+
+    fn pr_busy(&self) -> bool {
+        self.pr.as_ref().is_some_and(|hub| hub.snapshot().is_busy())
     }
 
     fn record_bench_progress(&mut self) {
@@ -1310,33 +1427,77 @@ impl CommitGraphView {
         let muted = cx.theme().muted_foreground;
         let status = self.status.clone();
         let notice = self.notice.clone();
+        let branch_prs: Vec<(u64, PrDisplayState)> = self
+            .pr
+            .as_ref()
+            .map(|hub| {
+                let snapshot = hub.snapshot();
+                snapshot
+                    .current_branch
+                    .as_deref()
+                    .map(|branch| {
+                        snapshot
+                            .branch_prs_for(branch)
+                            .iter()
+                            .take(3)
+                            .map(|pr| (pr.number, pr_display_state(pr)))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let mut header = h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .border_b_1()
+            .border_color(border)
+            .text_size(px(11.0))
+            .text_color(muted)
+            .child(SharedString::from(format!("Commit Graph · {status}")));
+        for (number, state) in branch_prs {
+            let color: gpui_kit::Hsla = rgb(state.color_u32()).into();
+            let hub = self.pr.clone();
+            let area = self.area.clone();
+            header = header.child(
+                div()
+                    .id(gpui_kit::ElementId::Name(SharedString::from(format!(
+                        "pr-badge-header-{number}"
+                    ))))
+                    .test_support()
+                    .flex_none()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(color.opacity(0.2))
+                    .text_color(color)
+                    .text_size(px(10.0))
+                    .hover(|el| el.bg(color.opacity(0.35)))
+                    .on_click(cx.listener(move |_this, _event, window, cx| {
+                        if let Some(hub) = &hub {
+                            hub.select_pr(number);
+                        }
+                        activate_pr_panel(area.as_ref(), window, cx);
+                    }))
+                    .child(SharedString::from(format!("#{number} {}", state.label()))),
+            );
+        }
+        header = header.when_some(notice, |el, notice| {
+            el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(cx.theme().foreground)
+                    .child(notice),
+            )
+        });
         v_flex()
             .size_full()
             .text_color(cx.theme().foreground)
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(border)
-                    .text_size(px(11.0))
-                    .text_color(muted)
-                    .child(SharedString::from(format!("Commit Graph · {status}")))
-                    .when_some(notice, |el, notice| {
-                        el.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_color(cx.theme().foreground)
-                                .child(notice),
-                        )
-                    }),
-            )
+            .child(header)
             .child(
                 div()
                     .px_2()
@@ -1367,7 +1528,6 @@ fn spawn_notice_pump(cx: &mut Context<CommitListPanel>) {
         loop {
             let mut changed = 0usize;
             let mut disconnected = false;
-            let mut loading = true;
             // 非阻塞排空本轮积压的合并通知。
             loop {
                 let next = this.read_with(cx, |this, _| {
@@ -1385,19 +1545,28 @@ fn spawn_notice_pump(cx: &mut Context<CommitListPanel>) {
                     Ok(None) => return,
                 }
             }
-            if changed > 0 {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(view) = this.graph_view_mut() {
-                        view.refresh(cx);
-                        loading = view
-                            .shared
-                            .lock()
-                            .expect("commit graph shared mutex")
-                            .snapshot
-                            .is_loading();
-                    }
-                });
-            }
+            let result = this.update(cx, |this, cx| {
+                let view = this.graph_view_mut()?;
+                if changed > 0 {
+                    view.refresh(cx);
+                }
+                let pr_changed = view.poll_pr(cx);
+                if changed > 0 || pr_changed {
+                    cx.notify();
+                }
+                let loading = view
+                    .shared
+                    .lock()
+                    .expect("commit graph shared mutex")
+                    .snapshot
+                    .is_loading()
+                    || view.pr_busy();
+                Some(loading)
+            });
+            let loading = match result {
+                Ok(Some(loading)) => loading,
+                _ => return,
+            };
             if disconnected {
                 return;
             }

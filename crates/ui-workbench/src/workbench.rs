@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 
 use crate::commit_graph::{CommitGraphSession, SessionEntry, SessionRegistry};
+use crate::github_pr::{PrConfig, PrHub};
 use crate::panels::install_default_layout;
 use crate::preferences::{SettingsGlobal, open_preferences};
 use crate::state::{LayoutStore, TabState, WorkbenchState};
@@ -193,6 +194,7 @@ impl WorkbenchView {
                     session.stop_status_watch();
                 }
                 SessionRegistry::detach(cx, tab.area.entity_id());
+                crate::panels::PrPanelRegistry::detach(cx, tab.area.entity_id());
             }
         })
         .detach();
@@ -222,6 +224,28 @@ impl WorkbenchView {
                 session,
             )))
         });
+        // 每仓库标签一个 GitHub PR Hub（issue #66）：remote / keychain 检测
+        // 与 API 请求都在后台线程（不阻塞 UI）；无 GitHub remote 时优雅提示。
+        if let Some(session) = session.as_ref() {
+            let (configured_host, login) = if cx.has_global::<SettingsGlobal>() {
+                let settings = cx.global::<SettingsGlobal>().store.resolve();
+                (
+                    settings.accounts.github_host,
+                    settings.accounts.github_login,
+                )
+            } else {
+                ("github.com".to_string(), String::new())
+            };
+            let config = PrConfig::production(
+                std::sync::Arc::clone(session.engine()),
+                session.repo_path().to_path_buf(),
+                std::sync::Arc::new(github::KeyringTokenStore::new()),
+                configured_host,
+                login,
+            );
+            let pr_hub = PrHub::new_production(config);
+            session.attach_pr_hub(pr_hub);
+        }
         let entry = SessionEntry {
             session: session.clone(),
             error: open_error.clone(),
@@ -283,6 +307,22 @@ impl WorkbenchView {
     /// 第 `ix` 个标签的 Commit Graph 会话（测试用；None = 打开失败或越界）。
     pub fn session_at(&self, ix: usize) -> Option<&std::sync::Arc<CommitGraphSession>> {
         self.tabs.get(ix).and_then(|tab| tab.session.as_ref())
+    }
+
+    /// 活动标签的 GitHub PR Hub（issue #66；测试与集成检查用）。
+    pub fn active_pr_hub(&self) -> Option<std::sync::Arc<PrHub>> {
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.session.as_ref())
+            .and_then(|session| session.pr_hub())
+    }
+
+    /// 第 `ix` 个标签的 GitHub PR Hub（测试用）。
+    pub fn pr_hub_at(&self, ix: usize) -> Option<std::sync::Arc<PrHub>> {
+        self.tabs
+            .get(ix)
+            .and_then(|tab| tab.session.as_ref())
+            .and_then(|session| session.pr_hub())
     }
 
     /// 活动标签的 Commit Graph 流式读取（幂等；issue #18：标签切到该仓库
