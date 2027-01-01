@@ -1,0 +1,29 @@
+# Workbench 壳层（Phase 1，issue #16）：GPUI Kit Dock 布局 + 多标签仓库打开
+# + 布局持久化 + 虚拟容器封装（docs/plan.md §6.1/§7/§8 R3）。
+#
+# 依赖纪律（docs/plan.md §6.3）：gpui-kit 是唯一 UI 入口 facade
+# （`use gpui_kit::*` 即 GPUI 全量 API），不直接依赖 gpui/gpui_platform；
+# serde/serde_json 仅用于布局持久化 JSON，版本与 Cargo.lock 一致精确锁定。
+[package]
+name = "ui-workbench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ui-workbench"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = { workspace = true }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.158"
+
+# dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
+# 不影响正常构建产物。
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

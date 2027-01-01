@@ -1,0 +1,335 @@
+//! Workbench 根视图：多标签仓库（tab 条）+ 每标签一个 DockArea
+//! + 布局持久化联动（issue #16）。
+//!
+//! - 标签条显示仓库名（目录名），点击或 `Ctrl/Cmd+1..9` 切换活动标签；
+//! - 每个标签持有独立 DockArea：面板布局、标签组、活动面板全部进
+//!   gpui-base 的可序列化 [`DockAreaState`]，随 [`WorkbenchState`] 一起
+//!   落盘；布局变化经 `DockEvent::LayoutChanged` 订阅做 400ms 去抖保存；
+//! - 启动恢复语义见 [`WorkbenchView::new`] 文档。
+
+use std::{path::Path, path::PathBuf, time::Duration};
+
+use gpui_kit::component::dock::{DockArea, DockEvent, DockSkin};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _, KeyBinding,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, div, px, rgb,
+};
+
+use crate::panels::install_default_layout;
+use crate::state::{LayoutStore, TabState, WorkbenchState};
+
+pub const WINDOW_TITLE: &str = "Bosk Phase 1 Workbench";
+
+// Ctrl/Cmd+1..9 → 激活第 N 个仓库标签（rustdoc 不为宏展开生成文档，
+// 故用普通注释）。
+gpui_kit::actions!(
+    workbench,
+    [
+        ActivateRepoTab1, ActivateRepoTab2, ActivateRepoTab3, ActivateRepoTab4,
+        ActivateRepoTab5, ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8,
+        ActivateRepoTab9,
+    ]
+);
+
+/// 标签切换快捷键（Ctrl + Cmd 双绑，覆盖 Windows/macOS 语义）。
+pub fn tab_action_bindings() -> Vec<KeyBinding> {
+    macro_rules! tab_bindings {
+        ($($n:literal => $a:ident),* $(,)?) => {
+            vec![
+                $(
+                    KeyBinding::new(concat!("ctrl-", stringify!($n)), $a, None),
+                    KeyBinding::new(concat!("cmd-", stringify!($n)), $a, None),
+                )*
+            ]
+        };
+    }
+    tab_bindings! {
+        1 => ActivateRepoTab1, 2 => ActivateRepoTab2, 3 => ActivateRepoTab3,
+        4 => ActivateRepoTab4, 5 => ActivateRepoTab5, 6 => ActivateRepoTab6,
+        7 => ActivateRepoTab7, 8 => ActivateRepoTab8, 9 => ActivateRepoTab9,
+    }
+}
+
+/// 没有可用仓库时的默认打开列表（存在性过滤后取第一个）。
+pub fn default_repos() -> Vec<PathBuf> {
+    const CANDIDATES: [&str; 2] = [
+        r"C:\Users\ShiningRay\bench-fixtures\repo-1m",
+        r"C:\Users\ShiningRay\projects\bosk",
+    ];
+    CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect()
+}
+
+struct RepoTab {
+    path: PathBuf,
+    area: Entity<DockArea>,
+    _subscription: Subscription,
+}
+
+impl RepoTab {
+    fn label(&self) -> String {
+        repo_label(&self.path)
+    }
+}
+
+fn repo_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Workbench 根视图。
+pub struct WorkbenchView {
+    store: LayoutStore,
+    tabs: Vec<RepoTab>,
+    active: usize,
+    save_pending: bool,
+    /// 根视图焦点：Ctrl/Cmd+1..9 的动作从焦点沿祖先链冒泡，必须先落到
+    /// 本视图焦点（根 div track_focus 同一把手），键盘切签才能命中根容器。
+    focus: FocusHandle,
+}
+
+impl WorkbenchView {
+    /// 启动恢复语义：
+    /// - CLI 给了仓库 → 标签列表 = CLI 仓库（同名路径复用已存布局）；
+    /// - 没给且已存布局可用 → 完整恢复标签列表 + 活动标签 + 每签 Dock 布局；
+    /// - 都没有 → 默认仓库列表 + 默认布局。
+    pub fn new(
+        store: LayoutStore,
+        repo_paths: Vec<PathBuf>,
+        saved: Option<WorkbenchState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let saved = saved.filter(|s| s.usable());
+        let saved_for = |p: &Path| {
+            saved.as_ref().and_then(|s| {
+                s.tabs
+                    .iter()
+                    .find(|t| Path::new(&t.path) == p)
+                    .cloned()
+            })
+        };
+
+        let entries: Vec<(PathBuf, Option<TabState>)> = if !repo_paths.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            repo_paths
+                .into_iter()
+                .filter(|p| seen.insert(p.clone()))
+                .map(|p| {
+                    let st = saved_for(&p);
+                    (p, st)
+                })
+                .collect()
+        } else if let Some(state) = saved.as_ref() {
+            state
+                .tabs
+                .iter()
+                .map(|t| (PathBuf::from(&t.path), Some(t.clone())))
+                .collect()
+        } else {
+            default_repos()
+                .into_iter()
+                .map(|p| (p, None))
+                .collect()
+        };
+
+        let mut view = Self {
+            store,
+            tabs: Vec::new(),
+            active: 0,
+            save_pending: false,
+            focus: cx.focus_handle(),
+        };
+        for (ix, (path, tab_state)) in entries.into_iter().enumerate() {
+            view.tabs
+                .push(view.build_tab(ix, path, tab_state, window, cx));
+        }
+        if let Some(state) = saved.as_ref() {
+            view.active = state.clamped_active().min(view.tabs.len().saturating_sub(1));
+        }
+        // 首次启动即落盘：即使本次会话无任何布局改动，重启也能恢复。
+        view.save_now(cx);
+        // 键盘动作入口：初始焦点落在根视图。
+        cx.focus_self(window);
+        view
+    }
+
+    fn build_tab(
+        &self,
+        ix: usize,
+        path: PathBuf,
+        state: Option<TabState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> RepoTab {
+        let id = format!("workbench-tab-{ix}");
+        let (area, _skin) = DockSkin::dock_area(
+            id,
+            Some(crate::state::STATE_VERSION as usize),
+            window,
+            cx,
+        );
+
+        let mut restored = false;
+        if let Some(tab_state) = state {
+            let ok = area
+                .update(cx, |area, cx| area.load(tab_state.dock.clone(), window, cx))
+                .is_ok();
+            restored = ok;
+        }
+        if !restored {
+            area.update(cx, |area, cx| install_default_layout(area, window, cx));
+        }
+
+        let subscription = cx.subscribe_in(
+            &area,
+            window,
+            |this, _area, event: &DockEvent, _window, cx| {
+                if matches!(event, DockEvent::LayoutChanged) {
+                    this.request_save(cx);
+                }
+            },
+        );
+
+        RepoTab {
+            path,
+            area,
+            _subscription: subscription,
+        }
+    }
+
+    fn activate_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() && ix != self.active {
+            self.active = ix;
+            self.request_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// 去抖保存：400ms 内的连发事件（拖拽分栏的中间帧）只写盘一次。
+    fn request_save(&mut self, cx: &mut Context<Self>) {
+        if self.save_pending {
+            return;
+        }
+        self.save_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.save_pending = false;
+                view.save_now(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn save_now(&mut self, cx: &mut Context<Self>) {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| TabState {
+                path: tab.path.to_string_lossy().into_owned(),
+                dock: tab.area.read(cx).dump(cx),
+            })
+            .collect();
+        let state = WorkbenchState::new(self.active, tabs);
+        if let Err(err) = self.store.save(&state) {
+            eprintln!("ui-workbench: save layout failed: {err}");
+        }
+    }
+
+    fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let theme = cx.theme();
+        // Ctrl/Cmd+1..9 的动作处理器挂在根容器上（见 render）：动作从焦点
+        // 元素沿祖先链冒泡，tab 条不是 dock 区的祖先，挂这里收不到。
+        let mut bar = h_flex()
+            .w_full()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(rgb(0x161b22))
+            .border_b_1()
+            .border_color(theme.border);
+
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let active = ix == self.active;
+            let label = tab.label();
+            bar = bar.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("repo-tab-{ix}"))))
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .text_size(px(12.0))
+                    .when(active, |el| {
+                        el.bg(rgb(0x2b3648)).text_color(rgb(0xdde6f0))
+                    })
+                    .when(!active, |el| {
+                        el.text_color(theme.muted_foreground)
+                    })
+                    .hover(|el| el.bg(rgb(0x1f2937)))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.activate_tab(ix, cx)
+                    }))
+                    .child(SharedString::from(label)),
+            );
+        }
+        bar = bar
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px_2()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted_foreground)
+                    .child("Ctrl+1..9 切换标签"),
+            );
+        bar
+    }
+}
+
+impl Focusable for WorkbenchView {
+    fn focus_handle(&self, _cx: &gpui_kit::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl gpui_kit::Render for WorkbenchView {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let active_area = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.area.clone())
+            .map(|area| div().flex_1().min_h_0().child(area));
+
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .track_focus(&self.focus)
+            // Ctrl/Cmd+1..9：根容器是整棵树的祖先，动作冒泡必经此处。
+            .on_action(cx.listener(|this, _: &ActivateRepoTab1, _, cx| this.activate_tab(0, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab2, _, cx| this.activate_tab(1, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab3, _, cx| this.activate_tab(2, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab4, _, cx| this.activate_tab(3, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab5, _, cx| this.activate_tab(4, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab6, _, cx| this.activate_tab(5, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab7, _, cx| this.activate_tab(6, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab8, _, cx| this.activate_tab(7, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab9, _, cx| this.activate_tab(8, cx)))
+            .child(self.render_tab_bar(cx))
+            .child(active_area.unwrap_or_else(|| div().flex_1()))
+    }
+}

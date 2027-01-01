@@ -1,0 +1,32 @@
+//! ui-workbench：Bosk Phase 1 Workbench 壳层（issue #16）。
+//!
+//! 对后续 issue 的挂载点：
+//! - #17 Sidebar → 左 dock 的 [`panels::SidebarPanel`]
+//! - #18 Commit Graph → 中间 center 区（替换 [`panels::CommitListPanel`] 的占位列表）
+//! - #19 Diff → 底 dock 的 [`panels::DiffPanel`]
+//! - #20 Status → 底 dock 的 [`panels::StatusPanel`]
+//!
+//! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
+//!
+//! **超过 [`virtual_list::MAX_NON_VIRTUAL_ROWS`]（100）行的列表一律使用
+//! [`virtual_list`] 封装的虚拟容器（gpui-kit 虚拟 List），禁止把大集合
+//! 直接铺进普通 `div().children(...)`。** GPUI 的默认模型是「状态变 →
+//! notify → 重跑视图构建」，非虚拟大列表会把帧率拖到 12fps（plan.md
+//! §4.3 实测教训）。Code Review 以此为门禁。
+
+pub mod panels;
+pub mod state;
+pub mod virtual_list;
+pub mod workbench;
+
+pub use panels::{
+    install_default_layout, register_workbench_panels, CommitListPanel, DiffPanel, SidebarPanel,
+    StatusPanel,
+};
+pub use state::{LayoutStore, TabState, WorkbenchState, STATE_VERSION, default_state_dir};
+pub use virtual_list::{virtual_list_state, PlaceholderRows, RowProvider, VirtualListDelegate};
+pub use workbench::{
+    ActivateRepoTab1, ActivateRepoTab2, ActivateRepoTab3, ActivateRepoTab4, ActivateRepoTab5,
+    ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, WINDOW_TITLE,
+    WorkbenchView, default_repos, tab_action_bindings,
+};
