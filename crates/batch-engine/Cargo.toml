@@ -1,12 +1,12 @@
-# 批量操作引擎（docs/plan.md §10.4，需求④，GitHub issue #51 核心部分）：
-# Operation 精确命令计划 / 预检分类器 / 每仓库与每 gitdir 锁 + 并发上限 +
-# 可取消任务 / 受控事件批流 / 每主机凭据代理 / 结果汇总、重试失败项与 CSV。
+# 批量操作引擎（docs/plan.md §10.4 需求④ issue #51 + §10.5 需求⑤ Quick Sync issue #52）：
+# Operation 精确命令计划 / Quick Sync 守护状态机 / 预检分类器 / 每仓库与每 gitdir 锁 +
+# 并发上限 + 可取消任务 / 受控事件批流 / 每主机凭据代理 / 结果汇总、重试失败项与 CSV。
 #
 # 依赖纪律（docs/plan.md §6.3）：全部复用本仓既有 path crate，零新增第三方依赖
 #（不引入 serde/网络/异步运行时；CSV 字符串由 std 生成）。
 [package]
 name = "batch-engine"
-description = "Bosk batch operation engine (docs/plan.md §10.4, issue #51): operation plans, precheck, gitdir locks, credential broker and outcomes"
+description = "Bosk batch operation engine (docs/plan.md §10.4 #51 and §10.5 Quick Sync #52): operation plans, quick sync state machine, precheck, gitdir locks, credential broker and outcomes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

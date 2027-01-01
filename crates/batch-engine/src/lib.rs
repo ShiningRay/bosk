@@ -1,9 +1,14 @@
-//! batch-engine：Bosk 批量操作引擎（docs/plan.md §10.4，需求④，issue #51 核心部分）。
+//! batch-engine：Bosk 批量操作引擎（docs/plan.md §10.4 需求④ issue #51 +
+//! §10.5 需求⑤ Quick Sync issue #52）。
 //!
 //! 纯逻辑 / CLI 调度层（无 UI），复用本仓既有 crate（零新增第三方依赖）：
 //! - **Operation 精确命令计划**：`Fetch` / `Pull { strategy }` /
-//!   `Push { force_with_lease }` / `Sync`（#52 占位）/ `Status` / `Stash`；
+//!   `Push { force_with_lease }` / `Sync`（Quick Sync，issue #52）/ `Status` / `Stash`；
 //!   [`Operation::plan`] 返回 dry-run 同构的 argv 序列；
+//! - **Quick Sync 守护状态机**：[`sync_repo`] / [`continue_sync`] /
+//!   [`abort_sync`]——命名 stash（`autobak:<时间戳>`）→ `pull --rebase` →
+//!   仅本地领先才 push（被拒 fetch → rebase 重试 ≤2 次，绝不 force）→
+//!   `stash pop`；rebase 冲突时不 pop stash 并持久化冲突状态；
 //! - **预检分类器**：真实 git 检测 `dirty` / `detached_head` /
 //!   `in_progress`（rebase-merge、rebase-apply、MERGE_HEAD、CHERRY_PICK_HEAD、
 //!   REVERT_HEAD 等）/ `no_upstream` / `submodule_dirty`，默认跳过并标注原因，
@@ -55,6 +60,7 @@ mod operation;
 mod outcome;
 mod precheck;
 mod request;
+mod sync;
 
 pub use credentials::{CredentialBrokerStats, HostCredentialBroker, host_from_prompt};
 pub use engine::{
@@ -68,11 +74,15 @@ pub use layout::{RepoLayout, normalize_path_key, resolve_repo_layout};
 pub use locks::{RepoLockGuard, RepoLocks};
 pub use operation::{
     AUTOSTASH_MESSAGE, DEFAULT_REMOTE, GitCommand, Operation, PUSH_REFSPEC, PullStrategy,
-    STASH_MESSAGE, plan,
+    STASH_MESSAGE, SYNC_STASH_MESSAGE_PREFIX, SYNC_STASH_MESSAGE_TEMPLATE, plan,
 };
 pub use outcome::{BatchOutcome, BatchReport, BatchStatus, BatchSummary};
 pub use precheck::{
     DirtyPolicy, InProgress, IssuePolicy, Precheck, PrecheckDecision, PrecheckError,
-    PrecheckIssue, PrecheckRow, RepoPolicy, SYNC_PLACEHOLDER_REASON, evaluate_precheck,
+    PrecheckIssue, PrecheckRow, RepoPolicy, evaluate_precheck,
 };
 pub use request::{BatchRequest, BatchTask};
+pub use sync::{
+    DEFAULT_MAX_PUSH_RETRIES, SYNC_STATE_FILE, SyncClassification, SyncOptions, SyncOutcome,
+    SyncState, SyncStash, abort_sync, continue_sync, sync_repo, sync_state, sync_state_path,
+};
