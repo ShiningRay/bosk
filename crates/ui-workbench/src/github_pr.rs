@@ -1,4 +1,4 @@
-//! GitHub PR 只读面板核心（issue #66 / docs/plan.md §10.14 P1 核心）。
+//! GitHub PR 面板核心（issue #66 只读基础 + issue #67 操作）。
 //!
 //! # 范围（只读，无任何写操作）
 //! - 仓库定位：从当前仓库 `git remote -v` 解析 GitHub.com / GHE remote 的
@@ -15,6 +15,10 @@
 //! - PR 详情（只读元数据）+ checks（check-runs + combined status 合并）+
 //!   PR diff（REST files/patch → 合成 unified diff → reusable
 //!   [`crate::diff_view::ParsedPatch`]；大 patch / 文件数分页上限降级）。
+//! - PR 操作（#67）：`PrApi` 写方法 + Hub 后台执行与结果报告（创建 / 评论 /
+//!   审核 / 行内评论 + suggestion / 元数据 / 合并三策略 + 删分支 / 关闭）
+//!   以及 checkout / worktree（见 [`crate::pr_ops`]）。写操作只由 UI 显式
+//!   确认调用，成功后自动刷新列表 / 详情 / checks / diff。
 //!
 //! # 并发模型
 //! 所有网络 / git 读取都在独立后台线程执行，结果写回 [`PrShared`] 并递增
@@ -30,12 +34,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use git_engine::{GitEngine, RefKind};
 use github::{
-    BranchRef, CheckState, CheckStatus, GitHubClient, GitHubError, GitHubHost, PullRequest,
-    PullRequestDetail, PullRequestFile, PullRequestFiles, SecretToken, TokenStore,
+    BranchRef, CheckState, CheckStatus, CreatePullRequest, CreateReviewRequest, GitHubClient,
+    GitHubError, GitHubHost, InlineCommentRequest, IssueComment, MergePullRequest, MergeResult,
+    PrErrorKind, PullRequest, PullRequestDetail, PullRequestFile, PullRequestFiles, ReviewComment,
+    ReviewResponse, SecretToken, TokenStore, UpdatePullRequestMetadata, classify_pr_error,
+    describe_pr_error,
 };
 use task_scheduler::CancelToken;
 
 use crate::diff_view::{ParsedPatch, run_git_bounded};
+use crate::pr_ops::{PrCheckoutOptions, PrCheckoutOutcome, perform_pr_checkout};
 
 pub use github::PrFilter;
 
@@ -602,13 +610,70 @@ fn build_pr_diff_data(files_result: PullRequestFiles, max_patch_bytes: usize) ->
 // API 抽象（生产：GitHubPrApi；测试：fake client）
 // ---------------------------------------------------------------------------
 
-/// PR 面板数据访问抽象（只读）。
+/// PR 面板数据访问抽象。
+///
+/// 读方法为 #66 只读面板实现；写方法（#67）必须由 UI 显式确认后调用，
+/// 默认实现返回「不支持写操作」（旧 fake 实现无需改动；调用日志仍只有
+/// 读操作路径）。
 pub trait PrApi: Send + Sync {
     fn list_pull_requests(&self, filter: PrFilter) -> Result<Vec<PullRequest>, GitHubError>;
     fn pull_requests_for_branch(&self, branch: &str) -> Result<Vec<PullRequest>, GitHubError>;
     fn pull_request_detail(&self, number: u64) -> Result<PullRequestDetail, GitHubError>;
     fn pull_request_checks(&self, head_sha: &str) -> Result<CheckStatus, GitHubError>;
     fn pull_request_files(&self, number: u64) -> Result<PullRequestFiles, GitHubError>;
+
+    // ----- 写操作（#67；全部需要用户显式确认，不自动执行） ----------------
+
+    fn create_pull_request(
+        &self,
+        _request: CreatePullRequest,
+    ) -> Result<PullRequestDetail, GitHubError> {
+        Err(GitHubError::Config("当前 PR API 不支持创建 PR".into()))
+    }
+
+    fn create_comment(&self, _number: u64, _body: &str) -> Result<IssueComment, GitHubError> {
+        Err(GitHubError::Config("当前 PR API 不支持评论".into()))
+    }
+
+    fn create_review(
+        &self,
+        _number: u64,
+        _request: CreateReviewRequest,
+    ) -> Result<ReviewResponse, GitHubError> {
+        Err(GitHubError::Config("当前 PR API 不支持审核".into()))
+    }
+
+    fn create_review_comment(
+        &self,
+        _number: u64,
+        _request: InlineCommentRequest,
+    ) -> Result<ReviewComment, GitHubError> {
+        Err(GitHubError::Config("当前 PR API 不支持行内评论".into()))
+    }
+
+    fn update_metadata(
+        &self,
+        _number: u64,
+        _request: UpdatePullRequestMetadata,
+    ) -> Result<PullRequestDetail, GitHubError> {
+        Err(GitHubError::Config("当前 PR API 不支持更新元数据".into()))
+    }
+
+    fn merge_pull_request(
+        &self,
+        _number: u64,
+        _request: MergePullRequest,
+    ) -> Result<MergeResult, GitHubError> {
+        Err(GitHubError::Config("当前 PR API 不支持合并".into()))
+    }
+
+    fn delete_branch(&self, _branch: &str) -> Result<(), GitHubError> {
+        Err(GitHubError::Config("当前 PR API 不支持删除分支".into()))
+    }
+
+    fn close_pull_request(&self, _number: u64) -> Result<PullRequestDetail, GitHubError> {
+        Err(GitHubError::Config("当前 PR API 不支持关闭 PR".into()))
+    }
 }
 
 /// 生产实现：包装 `github::GitHubClient`（REST + GraphQL）。
@@ -668,6 +733,64 @@ impl PrApi for GitHubPrApi {
     fn pull_request_files(&self, number: u64) -> Result<PullRequestFiles, GitHubError> {
         self.client
             .get_pull_request_files(&self.owner, &self.repo, number, self.files_max_pages)
+    }
+
+    fn create_pull_request(
+        &self,
+        request: CreatePullRequest,
+    ) -> Result<PullRequestDetail, GitHubError> {
+        self.client
+            .create_pull_request(&self.owner, &self.repo, &request)
+    }
+
+    fn create_comment(&self, number: u64, body: &str) -> Result<IssueComment, GitHubError> {
+        self.client
+            .create_issue_comment(&self.owner, &self.repo, number, body)
+    }
+
+    fn create_review(
+        &self,
+        number: u64,
+        request: CreateReviewRequest,
+    ) -> Result<ReviewResponse, GitHubError> {
+        self.client
+            .create_review(&self.owner, &self.repo, number, &request)
+    }
+
+    fn create_review_comment(
+        &self,
+        number: u64,
+        request: InlineCommentRequest,
+    ) -> Result<ReviewComment, GitHubError> {
+        self.client
+            .create_review_comment(&self.owner, &self.repo, number, &request)
+    }
+
+    fn update_metadata(
+        &self,
+        number: u64,
+        request: UpdatePullRequestMetadata,
+    ) -> Result<PullRequestDetail, GitHubError> {
+        self.client
+            .update_pull_request_metadata(&self.owner, &self.repo, number, &request)
+    }
+
+    fn merge_pull_request(
+        &self,
+        number: u64,
+        request: MergePullRequest,
+    ) -> Result<MergeResult, GitHubError> {
+        self.client
+            .merge_pull_request(&self.owner, &self.repo, number, &request)
+    }
+
+    fn delete_branch(&self, branch: &str) -> Result<(), GitHubError> {
+        self.client.delete_branch(&self.owner, &self.repo, branch)
+    }
+
+    fn close_pull_request(&self, number: u64) -> Result<PullRequestDetail, GitHubError> {
+        self.client
+            .close_pull_request(&self.owner, &self.repo, number)
     }
 }
 
@@ -754,6 +877,46 @@ impl PrPhase {
     }
 }
 
+/// PR 写操作 / 本地操作类别（用于结果报告与 UI 展示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrActionKind {
+    Checkout,
+    OpenWorktree,
+    CreatePullRequest,
+    Comment,
+    Review,
+    InlineComment,
+    UpdateMetadata,
+    Merge,
+    ClosePullRequest,
+}
+
+impl PrActionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Checkout => "Checkout PR",
+            Self::OpenWorktree => "在 worktree 中打开 PR",
+            Self::CreatePullRequest => "创建 PR",
+            Self::Comment => "评论",
+            Self::Review => "审核",
+            Self::InlineComment => "行内评论",
+            Self::UpdateMetadata => "更新元数据",
+            Self::Merge => "合并 PR",
+            Self::ClosePullRequest => "关闭 PR",
+        }
+    }
+}
+
+/// 最近一次写操作 / 本地操作的结果（成功或分类错误）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrActionReport {
+    pub action: PrActionKind,
+    pub success: bool,
+    pub message: String,
+    pub error_kind: Option<PrErrorKind>,
+    pub pr_number: Option<u64>,
+}
+
 /// PR Hub 一致性快照（UI 泵轮询；只在 revision 变化时应用）。
 #[derive(Clone)]
 pub struct PrSnapshot {
@@ -781,6 +944,12 @@ pub struct PrSnapshot {
     pub diff_loading: bool,
     pub diff_error: Option<String>,
     pub rate_limited_until: Option<Instant>,
+    /// 写操作 / checkout 正在后台执行。
+    pub write_busy: bool,
+    /// 最近一次写操作结果（成功或分类错误）。
+    pub action_result: Option<Arc<PrActionReport>>,
+    /// 最近一次成功的 checkout / worktree 结果。
+    pub checkout_result: Option<Arc<PrCheckoutOutcome>>,
 }
 
 impl PrSnapshot {
@@ -792,6 +961,7 @@ impl PrSnapshot {
             || self.detail_loading
             || self.checks_loading
             || self.diff_loading
+            || self.write_busy
     }
 
     /// 当前分支关联的 PR（按 open/draft > merged > closed、更新时间倒序）。
@@ -850,6 +1020,10 @@ struct PrInner {
     diff_generation: u64,
     rate_limited_until: Option<Instant>,
     last_auto_refresh: Option<Instant>,
+    write_busy: bool,
+    write_generation: u64,
+    action_result: Option<Arc<PrActionReport>>,
+    checkout_result: Option<Arc<PrCheckoutOutcome>>,
     options: PrOptions,
 }
 
@@ -890,6 +1064,10 @@ impl PrInner {
             diff_generation: 0,
             rate_limited_until: None,
             last_auto_refresh: None,
+            write_busy: false,
+            write_generation: 0,
+            action_result: None,
+            checkout_result: None,
             options,
         }
     }
@@ -938,6 +1116,9 @@ impl PrInner {
             diff_loading: self.diff_loading,
             diff_error: self.diff_error.clone(),
             rate_limited_until: self.rate_limited_until,
+            write_busy: self.write_busy,
+            action_result: self.action_result.clone(),
+            checkout_result: self.checkout_result.clone(),
         }
     }
 }
@@ -1107,6 +1288,420 @@ impl PrHub {
             return;
         }
         self.reload_selected(number);
+    }
+
+    // ----- 写操作 / checkout（#67；全部由 UI 显式确认后调用） ----------------
+
+    fn report_without_api(&self, action: PrActionKind, number: Option<u64>, message: &str) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.action_result = Some(Arc::new(PrActionReport {
+            action,
+            success: false,
+            message: message.to_string(),
+            error_kind: None,
+            pr_number: number,
+        }));
+        inner.bump();
+        false
+    }
+
+    fn begin_write(&self) -> Option<u64> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.write_busy {
+            return None;
+        }
+        inner.write_busy = true;
+        inner.write_generation += 1;
+        inner.action_result = None;
+        inner.bump();
+        Some(inner.write_generation)
+    }
+
+    fn finish_write(
+        self: &Arc<Self>,
+        generation: u64,
+        report: PrActionReport,
+        error: Option<&GitHubError>,
+        refresh: bool,
+    ) {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.write_generation != generation {
+                return;
+            }
+            inner.write_busy = false;
+            if let Some(err) = error {
+                inner.note_error(err);
+            }
+            inner.action_result = Some(Arc::new(report));
+            inner.bump();
+        }
+        if refresh {
+            self.refresh_all();
+        }
+    }
+
+    fn spawn_api_write<F>(
+        self: &Arc<Self>,
+        action: PrActionKind,
+        number: Option<u64>,
+        run: F,
+    ) -> bool
+    where
+        F: FnOnce(Arc<dyn PrApi>) -> Result<String, GitHubError> + Send + 'static,
+    {
+        let Some((api, _target)) = self.api_and_target() else {
+            return self.report_without_api(
+                action,
+                number,
+                "PR API 未就绪（无 GitHub remote 或未连接账号）",
+            );
+        };
+        let Some(generation) = self.begin_write() else {
+            return false;
+        };
+        let hub = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("bosk-pr-write".into())
+            .spawn(move || {
+                let (report, error, refresh) = match run(api) {
+                    Ok(message) => (
+                        PrActionReport {
+                            action,
+                            success: true,
+                            message,
+                            error_kind: None,
+                            pr_number: number,
+                        },
+                        None,
+                        true,
+                    ),
+                    Err(err) => (
+                        PrActionReport {
+                            action,
+                            success: false,
+                            message: describe_pr_error(&err),
+                            error_kind: Some(classify_pr_error(&err)),
+                            pr_number: number,
+                        },
+                        Some(err),
+                        false,
+                    ),
+                };
+                hub.finish_write(generation, report, error.as_ref(), refresh);
+            });
+        if let Err(err) = spawned {
+            let report = PrActionReport {
+                action,
+                success: false,
+                message: format!("无法启动后台写线程：{err}"),
+                error_kind: None,
+                pr_number: number,
+            };
+            self.finish_write(generation, report, None, false);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// 创建 PR（须由用户确认 UI 显式触发）；成功后选中新 PR 并刷新。
+    pub fn create_pull_request(self: &Arc<Self>, request: CreatePullRequest) -> bool {
+        let Some((api, _target)) = self.api_and_target() else {
+            return self.report_without_api(
+                PrActionKind::CreatePullRequest,
+                None,
+                "PR API 未就绪（无 GitHub remote 或未连接账号）",
+            );
+        };
+        let Some(generation) = self.begin_write() else {
+            return false;
+        };
+        let hub = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("bosk-pr-create".into())
+            .spawn(move || match api.create_pull_request(request) {
+                Ok(detail) => {
+                    let number = detail.pull.number;
+                    let report = PrActionReport {
+                        action: PrActionKind::CreatePullRequest,
+                        success: true,
+                        message: format!("已创建 PR #{}：{}", number, detail.pull.html_url),
+                        error_kind: None,
+                        pr_number: Some(number),
+                    };
+                    hub.finish_write(generation, report, None, true);
+                    hub.select_pr(number);
+                }
+                Err(err) => {
+                    let report = PrActionReport {
+                        action: PrActionKind::CreatePullRequest,
+                        success: false,
+                        message: describe_pr_error(&err),
+                        error_kind: Some(classify_pr_error(&err)),
+                        pr_number: None,
+                    };
+                    hub.finish_write(generation, report, Some(&err), false);
+                }
+            });
+        if let Err(err) = spawned {
+            let report = PrActionReport {
+                action: PrActionKind::CreatePullRequest,
+                success: false,
+                message: format!("无法启动后台写线程：{err}"),
+                error_kind: None,
+                pr_number: None,
+            };
+            self.finish_write(generation, report, None, false);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// 提交普通评论。
+    pub fn submit_comment(self: &Arc<Self>, number: u64, body: String) -> bool {
+        self.spawn_api_write(PrActionKind::Comment, Some(number), move |api| {
+            let comment = api.create_comment(number, &body)?;
+            Ok(format!(
+                "已评论 PR #{number}{}",
+                comment
+                    .html_url
+                    .as_deref()
+                    .map(|url| format!("：{url}"))
+                    .unwrap_or_default()
+            ))
+        })
+    }
+
+    /// 提交审核（approve / request changes / comment，可带行内评论）。
+    pub fn submit_review(self: &Arc<Self>, number: u64, request: CreateReviewRequest) -> bool {
+        self.spawn_api_write(PrActionKind::Review, Some(number), move |api| {
+            let event = request.event.label();
+            let inline_count = request.comments.len();
+            let review = api.create_review(number, request)?;
+            Ok(format!(
+                "已提交 PR #{number} 审核：{event}（state={}，行内评论 {inline_count} 条）",
+                review.state
+            ))
+        })
+    }
+
+    /// 提交行内评论（file + line + side；可含 suggestion 块）。
+    pub fn submit_inline_comment(
+        self: &Arc<Self>,
+        number: u64,
+        request: InlineCommentRequest,
+    ) -> bool {
+        self.spawn_api_write(PrActionKind::InlineComment, Some(number), move |api| {
+            let path = request.path.clone();
+            let line = request.line;
+            api.create_review_comment(number, request)?;
+            Ok(format!(
+                "已提交 PR #{number} 行内评论：{}:{}",
+                path,
+                line.map(|line| line.to_string())
+                    .unwrap_or_else(|| "?".to_string())
+            ))
+        })
+    }
+
+    /// 更新 PR 元数据（title/body/base/reviewers/assignees/milestone/labels）。
+    pub fn update_pr_metadata(
+        self: &Arc<Self>,
+        number: u64,
+        request: UpdatePullRequestMetadata,
+    ) -> bool {
+        self.spawn_api_write(PrActionKind::UpdateMetadata, Some(number), move |api| {
+            if request.is_empty() {
+                return Err(GitHubError::Config("没有需要更新的元数据字段".into()));
+            }
+            api.update_metadata(number, request)?;
+            Ok(format!("已更新 PR #{number} 元数据并刷新状态"))
+        })
+    }
+
+    /// 合并 PR（遵守分支保护与必需 checks；可选删除同仓 head 分支）。
+    /// 合并成功后刷新 PR 状态；删除分支失败不会掩盖已合并事实。
+    pub fn merge_pr(
+        self: &Arc<Self>,
+        number: u64,
+        request: MergePullRequest,
+        delete_branch: bool,
+    ) -> bool {
+        let (head_branch, head_deletable, is_fork) = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match inner.detail.as_ref() {
+                Some(detail) if detail.pull.number == number => {
+                    let pr = &detail.pull;
+                    let fork = is_fork_pr(pr);
+                    let head = pr
+                        .head
+                        .as_ref()
+                        .map(|head| head.ref_name.clone())
+                        .filter(|branch| !branch.is_empty());
+                    let base = pr
+                        .base
+                        .as_ref()
+                        .map(|base| base.ref_name.clone())
+                        .unwrap_or_default();
+                    let deletable = !fork && head.as_deref().is_some_and(|branch| branch != base);
+                    (head, deletable, fork)
+                }
+                _ => (None, false, false),
+            }
+        };
+        self.spawn_api_write(PrActionKind::Merge, Some(number), move |api| {
+            let method = request.merge_method;
+            let merged = api.merge_pull_request(number, request)?;
+            let mut message = format!(
+                "已合并 PR #{number}（{}，merge commit {}）",
+                method.as_str(),
+                merged.sha.as_deref().unwrap_or("—")
+            );
+            if delete_branch {
+                if head_deletable && let Some(branch) = &head_branch {
+                    match api.delete_branch(branch) {
+                        Ok(()) => message.push_str(&format!("；已删除远程分支 {branch}")),
+                        Err(err) => message.push_str(&format!(
+                            "；但删除远程分支 {branch} 失败：{}",
+                            describe_pr_error(&err)
+                        )),
+                    }
+                } else if is_fork {
+                    message.push_str("；fork PR 的分支位于 fork 仓库，未从 base 仓库删除");
+                } else {
+                    message.push_str("；未删除分支（head 分支不可删除或未知）");
+                }
+            }
+            Ok(message)
+        })
+    }
+
+    /// 关闭 PR（成功后刷新状态）。
+    pub fn close_pr(self: &Arc<Self>, number: u64) -> bool {
+        self.spawn_api_write(PrActionKind::ClosePullRequest, Some(number), move |api| {
+            let closed = api.close_pull_request(number)?;
+            Ok(format!(
+                "已关闭 PR #{number}（state={}）",
+                closed.pull.state
+            ))
+        })
+    }
+
+    /// 检出 PR 到本地分支 `pr-<N>`（`options.worktree_path = Some` 时打开
+    /// 到 worktree，不污染当前工作区）；后台线程执行 git。
+    pub fn checkout_pr(self: &Arc<Self>, number: u64, options: PrCheckoutOptions) -> bool {
+        let action = if options.is_worktree() {
+            PrActionKind::OpenWorktree
+        } else {
+            PrActionKind::Checkout
+        };
+        let remote_name = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &inner.phase {
+                PrPhase::Ready { remote_name, .. } => Some(remote_name.clone()),
+                _ => None,
+            }
+        };
+        let Some(remote_name) = remote_name else {
+            return self.report_without_api(
+                action,
+                Some(number),
+                "无法 checkout：未检测到可用的 GitHub remote",
+            );
+        };
+        let Some(generation) = self.begin_write() else {
+            return false;
+        };
+        let repo_path = self.repo_path.clone();
+        let hub = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("bosk-pr-checkout".into())
+            .spawn(
+                move || match perform_pr_checkout(&repo_path, &remote_name, number, &options) {
+                    Ok(outcome) => {
+                        let message = match &outcome.worktree_path {
+                            Some(path) => format!(
+                                "已在 worktree 打开 PR #{}：{}（分支 {}{}）",
+                                number,
+                                path.display(),
+                                outcome.branch,
+                                if outcome.updated_existing {
+                                    "，已快进更新"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            None => format!(
+                                "已检出 PR #{} 到本地分支 {}{}",
+                                number,
+                                outcome.branch,
+                                if outcome.updated_existing {
+                                    "（已快进更新）"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        };
+                        {
+                            let mut inner = hub
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if inner.write_generation == generation {
+                                inner.checkout_result = Some(Arc::new(outcome));
+                            }
+                        }
+                        let report = PrActionReport {
+                            action,
+                            success: true,
+                            message,
+                            error_kind: None,
+                            pr_number: Some(number),
+                        };
+                        hub.finish_write(generation, report, None, true);
+                    }
+                    Err(err) => {
+                        let report = PrActionReport {
+                            action,
+                            success: false,
+                            message: err.to_string(),
+                            error_kind: None,
+                            pr_number: Some(number),
+                        };
+                        hub.finish_write(generation, report, None, false);
+                    }
+                },
+            );
+        if let Err(err) = spawned {
+            let report = PrActionReport {
+                action,
+                success: false,
+                message: format!("无法启动 checkout 线程：{err}"),
+                error_kind: None,
+                pr_number: Some(number),
+            };
+            self.finish_write(generation, report, None, false);
+            false
+        } else {
+            true
+        }
     }
 
     fn begin_selection(self: &Arc<Self>, number: u64) {

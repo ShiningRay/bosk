@@ -13,7 +13,7 @@
 //!   虚拟列表 + watcher 防抖刷新 + 手动刷新）
 //! - #66 GitHub PR → 中间 center 区标签页 [`panels::PullRequestPanel`]
 //!   （[`github_pr`] + [`pr_panel`]：PR 列表过滤 / 分支↔PR 徽标 / 只读详情 /
-//!   checks / PR diff；只读，无写操作）
+//!   checks / PR diff；#67 增加 checkout/worktree 与显式确认的 PR 写操作）
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
 //!
@@ -27,6 +27,7 @@ pub mod commit_graph;
 pub mod diff_view;
 pub mod github_pr;
 pub mod panels;
+pub mod pr_ops;
 pub mod pr_panel;
 pub mod preferences;
 pub mod settings;
@@ -58,6 +59,11 @@ pub use panels::{
     CommitListPanel, DiffPanel, PR_PANEL, PrPanelRegistry, PullRequestPanel, SidebarPanel,
     StatusPanel, activate_pr_panel, install_default_layout, register_workbench_panels,
 };
+pub use pr_ops::{
+    PrCheckoutError, PrCheckoutOptions, PrCheckoutOutcome, default_pr_worktree_path,
+    perform_pr_checkout, plan_pr_fetch_args, plan_pr_worktree_add_args_with_ref, pr_fetch_refspec,
+    pr_local_branch, pr_tracking_ref,
+};
 pub use pr_panel::{PR_FILE_ROW_HEIGHT, PR_ROW_HEIGHT, PrFileRows, PrListRows, filter_label};
 pub use preferences::{SettingsGlobal, open_preferences, preferences_pages};
 pub use settings::{SETTINGS_FILE_NAME, Settings, SettingsStore, keys as settings_keys};
@@ -75,5 +81,6 @@ pub use virtual_list::{PlaceholderRows, RowProvider, VirtualListDelegate, virtua
 pub use workbench::{
     ActivateRepoTab1, ActivateRepoTab2, ActivateRepoTab3, ActivateRepoTab4, ActivateRepoTab5,
     ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, OpenPreferences,
-    WINDOW_TITLE, WorkbenchView, default_repos, preferences_key_bindings, tab_action_bindings,
+    WINDOW_TITLE, WorkbenchOpener, WorkbenchView, default_repos, open_repo_in_workbench,
+    preferences_key_bindings, tab_action_bindings,
 };
