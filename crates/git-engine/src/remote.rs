@@ -358,11 +358,16 @@ pub struct FetchOptions {
     pub refspec: Option<String>,
     /// `--prune`：同步删除远端已不存在的 remote-tracking refs。
     pub prune: bool,
+    /// `--all`：抓取所有已配置的远端（此时忽略 `remote` 与 `refspec`）。
+    ///
+    /// 对应 docs/plan.md §10.12 定时 fetch 的默认动作 `git fetch --all --prune`；
+    /// 为 false 时保持原行为（`git fetch [--prune] <remote> [<refspec>]`）。
+    pub all_remotes: bool,
 }
 
 impl Default for FetchOptions {
     fn default() -> Self {
-        Self { remote: "origin".into(), refspec: None, prune: false }
+        Self { remote: "origin".into(), refspec: None, prune: false, all_remotes: false }
     }
 }
 
@@ -1233,9 +1238,13 @@ fn plan_fetch_argv(opts: &FetchOptions) -> Vec<String> {
     if opts.prune {
         argv.push("--prune".into());
     }
-    argv.push(opts.remote.clone());
-    if let Some(refspec) = &opts.refspec {
-        argv.push(refspec.clone());
+    if opts.all_remotes {
+        argv.push("--all".into());
+    } else {
+        argv.push(opts.remote.clone());
+        if let Some(refspec) = &opts.refspec {
+            argv.push(refspec.clone());
+        }
     }
     argv
 }
@@ -1485,6 +1494,17 @@ mod tests {
         let r = GitRemote::open("/tmp/repo").with_extra_config("credential.helper", "");
         let argv = r.plan_fetch(&FetchOptions { prune: true, ..FetchOptions::default() });
         assert_eq!(argv, ["git", "-c", "credential.helper=", "fetch", "--progress", "--prune", "origin"]);
+
+        let argv = r.plan_fetch(&FetchOptions {
+            prune: true,
+            all_remotes: true,
+            remote: "ignored".into(),
+            refspec: Some("ignored".into()),
+        });
+        assert_eq!(argv, ["git", "-c", "credential.helper=", "fetch", "--progress", "--prune", "--all"]);
+
+        let argv = r.plan_fetch(&FetchOptions { all_remotes: true, ..FetchOptions::default() });
+        assert_eq!(argv, ["git", "-c", "credential.helper=", "fetch", "--progress", "--all"]);
 
         let argv = r.plan_pull(&PullOptions {
             strategy: PullStrategy::Rebase,

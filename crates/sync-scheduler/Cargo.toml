@@ -1,0 +1,22 @@
+# 定时 fetch 调度器（docs/plan.md §10.12，GitHub issue #61）：
+# 配置模型（全局 + 仓库级覆盖）+ 可注入时钟的错峰定时调度 + 每 gitdir
+# 串行锁 + 全局并发上限 + 失败退避（30s/2min/5min）+ 每仓库 FetchStatus 快照。
+#
+# 依赖纪律（docs/plan.md §6.3）：只复用同仓 path 依赖；JSON 序列化使用
+# Cargo.lock 里已有（ui-workbench 已依赖）的 serde / serde_json 并精确锁定。
+[package]
+name = "sync-scheduler"
+description = "Bosk scheduled fetch scheduler (docs/plan.md §10.12, issue #61): config, stagger, gitdir locks, backoff and injectable clock/driver"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+git-engine = { path = "../git-engine" }
+task-scheduler = { path = "../task-scheduler" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.158"
+
+[dev-dependencies]
+# （无：测试全部使用 std + 真实 git CLI 建临时仓库，不引入 mock 依赖。）

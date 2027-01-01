@@ -8015,6 +8015,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sync-scheduler"
+version = "0.1.0"
+dependencies = [
+ "git-engine",
+ "serde",
+ "serde_json",
+ "task-scheduler",
+]
+
+[[package]]
 name = "sync_wrapper"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
