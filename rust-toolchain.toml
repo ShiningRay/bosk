@@ -1,0 +1,5 @@
+# GPUI pre-1.0 不承诺 MSRV、跟随最新 stable（gpui README），本机已 `rustup update stable`。
+# channel 用 stable 而非具体版本号：各平台各自跟随最新 stable（Windows 上解析为
+# stable-x86_64-pc-windows-msvc，MSVC/VS 2022 链接器）。
+[toolchain]
+channel = "stable"

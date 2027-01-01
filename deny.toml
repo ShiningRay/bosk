@@ -1,0 +1,23 @@
+# cargo-deny 许可证门禁（docs/plan.md §6.3 / §8 R6）。
+# 白名单只放行宽松许可；GPL / AGPL / LGPL 不在白名单内即被拒绝，
+# 与 plan.md「把 GPL 依赖挡在门外」一致。
+
+[graph]
+all-features = true
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-3-Clause",
+  "BSD-2-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Zlib",
+  "CC0-1.0",
+  "MPL-2.0",
+]
+# 若将来确需新增白名单条目，须在 PR 说明里给出依赖与理由，禁止顺手放宽。
+confidence-threshold = 0.93

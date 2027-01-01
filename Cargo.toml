@@ -1,0 +1,56 @@
+# Bosk workspace 根清单。
+#
+# Phase 0 Day 1–2（docs/plan.md §7）：workspace 成员先只有 crates/app；
+# 依赖用 `=` 精确锁定（docs/plan.md §6.3），版本以 crates.io 已发布版本为准：
+#   gpui 0.3.0        （zed-industries/gpui，2026-12-09 发布，Apache-2.0）
+#   gpui_platform 0.3.0（同仓，2026-12-09 发布）
+#   gpui-kit 1.2.0    （longbridge/gpui-kit，2026-12-28 发布，Apache-2.0）
+
+[workspace]
+resolver = "2"
+members = ["crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+# 精确锁定，不随 SemVer 浮动。
+gpui = "=0.3.0"
+# 平台后端选择 crate。Windows 桌面目标不需要任何额外 features：
+# font-kit=macOS、wayland/x11=Linux、multithreaded=Web，故 default-features = false。
+gpui_platform = { version = "=0.3.0", default-features = false }
+gpui-kit = "=1.2.0"
+
+[profile.release]
+# release 下关键渲染依赖保持完整优化（opt-level=3 本就是 release 默认值，
+# 显式写出以钉住意图，防止后续误降）。
+opt-level = 3
+
+# Optional Dependency Patches — 逐字取自 GPUI 官方独立仓 README
+# （https://github.com/zed-industries/gpui，2027-01 主分支）。
+# 说明：Cargo 会忽略依赖传递的 [patch]，必须写在应用根 Cargo.toml。
+# 本机为 Windows 桌面构建，两条 Linux 修复按 README/plan.md §6.3 要求带上；
+# 后两条（windows-capture / wasm_thread）仅 screen-capture / web 多线程需要，
+# 以注释形式保留，启用对应 feature 时再打开。
+[patch.crates-io]
+# Linux: limits idle callbacks to about 10 ms per event-loop dispatch, so a flood
+# of them can't starve input and display events. Not in any calloop release.
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+
+# Linux and other EGL users: returns an error instead of panicking when an EGL call
+# fails but eglGetError reports EGL_SUCCESS, which some drivers do. Not upstream.
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
+
+# Windows with the `screen-capture` feature, GPUI 0.3.0 and earlier only: fixes
+# monitor names in the screen capture source list. Upstream fixed this in
+# windows-capture 2.x (NiiightmareXD/windows-capture#148), but scap still depends
+# on 1.x. Later GPUI versions don't include screen capture.
+# windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
+
+# Web with the `multithreaded` feature, GPUI 0.3.0 and earlier only: silences
+# wasm-bindgen's "using deprecated parameters for the initialization function"
+# warning that each worker thread logs at startup. Threads work the same without
+# it. Later GPUI versions depend on the fork directly.
+# wasm_thread = { git = "https://github.com/zed-industries/wasm_thread", rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937" }
