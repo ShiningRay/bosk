@@ -8,7 +8,9 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/app"]
+# 成员用 glob：Day 3–5 各切片 crate 直接落在 crates/ 下即可被纳入 workspace，
+# 并行分支无需修改本文件（避免 members 行冲突）。
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
