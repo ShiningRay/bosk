@@ -236,12 +236,11 @@ pub fn list_conflicts(repo: &Path) -> Result<Vec<ConflictEntry>, ConflictError> 
                 detail: "record without tab separator".into(),
             });
         };
-        let header = std::str::from_utf8(&record[..tab]).map_err(|_| {
-            ConflictError::ParseGitOutput {
+        let header =
+            std::str::from_utf8(&record[..tab]).map_err(|_| ConflictError::ParseGitOutput {
                 command: "git ls-files -u -z".into(),
                 detail: "non-UTF-8 record header".into(),
-            }
-        })?;
+            })?;
         let mut fields = header.split_ascii_whitespace();
         let _mode = fields.next();
         let Some(oid) = fields.next() else {
@@ -309,8 +308,20 @@ pub fn read_three_way_file_from_entry(
 ) -> Result<ThreeWayFile, ConflictError> {
     Ok(ThreeWayFile {
         path: entry.path.clone(),
-        base: read_stage_blob(repo, &entry.path, BlobStage::Base, entry.base_oid.as_deref(), limit)?,
-        ours: read_stage_blob(repo, &entry.path, BlobStage::Ours, entry.ours_oid.as_deref(), limit)?,
+        base: read_stage_blob(
+            repo,
+            &entry.path,
+            BlobStage::Base,
+            entry.base_oid.as_deref(),
+            limit,
+        )?,
+        ours: read_stage_blob(
+            repo,
+            &entry.path,
+            BlobStage::Ours,
+            entry.ours_oid.as_deref(),
+            limit,
+        )?,
         theirs: read_stage_blob(
             repo,
             &entry.path,
@@ -332,16 +343,18 @@ fn read_stage_blob(
         return Ok(None);
     };
     let size_raw = run_git_checked(repo, &["cat-file", "-s", oid], &[])?;
-    let size_text = String::from_utf8(size_raw.stdout).map_err(|_| {
-        ConflictError::ParseGitOutput {
+    let size_text =
+        String::from_utf8(size_raw.stdout).map_err(|_| ConflictError::ParseGitOutput {
             command: format!("git cat-file -s {oid}"),
             detail: "size output is not valid UTF-8".into(),
-        }
-    })?;
-    let size: u64 = size_text.trim().parse().map_err(|_| ConflictError::ParseGitOutput {
-        command: format!("git cat-file -s {oid}"),
-        detail: format!("invalid size {:?}", size_text.trim()),
-    })?;
+        })?;
+    let size: u64 = size_text
+        .trim()
+        .parse()
+        .map_err(|_| ConflictError::ParseGitOutput {
+            command: format!("git cat-file -s {oid}"),
+            detail: format!("invalid size {:?}", size_text.trim()),
+        })?;
     if size > limit as u64 {
         return Err(ConflictError::BlobTooLarge {
             path: path.to_string(),

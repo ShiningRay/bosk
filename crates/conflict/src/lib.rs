@@ -35,16 +35,17 @@ pub mod state;
 
 pub use error::{BlobStage, ConflictError};
 pub use merge::{
-    analyze_three_way, default_choices, resolve_all_both, resolve_all_ours, resolve_all_theirs,
-    resolve_file, resolve_file_with_strategy, AutoMergeSide, ConflictAnalysis, ConflictHunk,
-    DefaultStrategy, HunkChoice, LineRange, MergeSegment, ResolvedFile, Text, ThreeWayFile,
+    AutoMergeSide, ConflictAnalysis, ConflictHunk, DefaultStrategy, HunkChoice, LineRange,
+    MergeSegment, ResolvedFile, Text, ThreeWayFile, analyze_three_way, default_choices,
+    resolve_all_both, resolve_all_ours, resolve_all_theirs, resolve_file,
+    resolve_file_with_strategy,
 };
 pub use ops::{
-    abort_operation, apply_deletion, apply_resolution, apply_resolved_file, continue_operation,
-    stage_resolved, CommandOutcome,
+    CommandOutcome, abort_operation, apply_deletion, apply_resolution, apply_resolved_file,
+    continue_operation, stage_resolved,
 };
 pub use state::{
-    DEFAULT_MAX_BLOB_BYTES, ConflictEntry, ConflictState, OperationKind, RebaseKind, SideLabels,
+    ConflictEntry, ConflictState, DEFAULT_MAX_BLOB_BYTES, OperationKind, RebaseKind, SideLabels,
     detect_conflict_state, list_conflicts, read_three_way_file, read_three_way_file_from_entry,
     read_three_way_file_with_limit, side_labels,
 };

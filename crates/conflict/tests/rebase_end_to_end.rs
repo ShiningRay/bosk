@@ -2,10 +2,10 @@ mod common;
 
 use common::TestRepo;
 use conflict::{
-    ConflictHunk, HunkChoice, OperationKind, analyze_three_way, apply_resolution,
-    abort_operation, continue_operation, detect_conflict_state, list_conflicts,
+    ConflictHunk, HunkChoice, OperationKind, RebaseKind, abort_operation, analyze_three_way,
+    apply_resolution, continue_operation, detect_conflict_state, list_conflicts,
     read_three_way_file, resolve_all_ours, resolve_all_theirs, resolve_file, side_labels,
-    stage_resolved, RebaseKind,
+    stage_resolved,
 };
 
 const BASE: &str = "header\nvalue = base\nfooter\n";
@@ -87,12 +87,7 @@ fn rebase_semantics_ours_is_upstream_and_theirs_is_rebased_commit() {
     assert_eq!(twf.ours.as_deref(), Some(MAIN));
     assert_eq!(twf.theirs.as_deref(), Some(FEATURE));
     assert!(twf.ours.as_deref().unwrap().contains("value = main"));
-    assert!(
-        twf.theirs
-            .as_deref()
-            .unwrap()
-            .contains("value = feature")
-    );
+    assert!(twf.theirs.as_deref().unwrap().contains("value = feature"));
 
     // UI 标签必须显式区分：ours 标“当前(HEAD/upstream)”，theirs 标“传入(rebase 源)”。
     let labels = side_labels(OperationKind::Rebase);
@@ -156,7 +151,11 @@ fn rebase_conflict_end_to_end_continue_creates_linear_history() {
     assert_eq!(repo.status_porcelain(), "");
     assert_eq!(repo.read_file("story.txt"), FEATURE);
     assert_eq!(repo.git_ok(&["show", "HEAD:story.txt"]), FEATURE);
-    assert_ne!(repo.head(), feature_head, "feature commit must be rewritten");
+    assert_ne!(
+        repo.head(),
+        feature_head,
+        "feature commit must be rewritten"
+    );
 
     // 重放后的历史线性：feature change 位于 main change 之上。
     let subjects = repo.git_ok(&["log", "--format=%s"]);

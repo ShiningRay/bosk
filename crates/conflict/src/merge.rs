@@ -152,7 +152,9 @@ impl ConflictAnalysis {
 
     /// 可自动合并片段迭代器。
     pub fn auto_merged_segments(&self) -> impl Iterator<Item = &MergeSegment> {
-        self.segments.iter().filter(|segment| segment.is_auto_merged())
+        self.segments
+            .iter()
+            .filter(|segment| segment.is_auto_merged())
     }
 }
 

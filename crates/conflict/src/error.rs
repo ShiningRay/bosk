@@ -168,7 +168,10 @@ impl fmt::Display for ConflictError {
                 "no {requested} operation in progress in {}",
                 repo.display()
             ),
-            Self::OperationMismatch { requested, detected } => write!(
+            Self::OperationMismatch {
+                requested,
+                detected,
+            } => write!(
                 f,
                 "requested {requested} operation but {detected} is in progress"
             ),
@@ -184,7 +187,11 @@ impl fmt::Display for ConflictError {
                 f,
                 "blob for {path} (stage {stage}) is {size} bytes, exceeds limit {limit}"
             ),
-            Self::BlobNotText { path, stage, reason } => {
+            Self::BlobNotText {
+                path,
+                stage,
+                reason,
+            } => {
                 write!(f, "blob for {path} (stage {stage}) is not text: {reason}")
             }
             Self::PathNotConflicted { path } => {
