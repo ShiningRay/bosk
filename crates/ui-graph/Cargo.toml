@@ -1,0 +1,22 @@
+# Commit Graph UI 切片：GPUI Kit 虚拟 List + 每行 canvas 泳道绘制。
+# 独立 bin（不进 crates/app），CLI 参数指定仓库路径，默认 1M 提交基准仓。
+#
+# GPUI/GPUI Kit 依赖纪律（docs/plan.md §6.3）：gpui-kit 是应用唯一入口
+# facade（`use gpui_kit::*` 即 GPUI 全量 API，canvas/Path/Window 均经其
+# 再导出），故不直接依赖 gpui/gpui_platform，版本由 workspace 根精确锁定。
+[package]
+name = "ui-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ui-graph"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = { workspace = true }
+git-engine = { path = "../git-engine" }
+git-graph = { path = "../git-graph" }
+
