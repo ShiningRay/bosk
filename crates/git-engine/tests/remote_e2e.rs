@@ -31,6 +31,16 @@ use git_engine::remote::{
 };
 use task_scheduler::CancelToken;
 
+/// 串行化依赖回环 HTTP 服务与系统进程表的测试：避免并行测试的
+/// git-remote-http 进程干扰取消/超时测试的残留进程断言。
+static HTTP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_http_tests() -> std::sync::MutexGuard<'static, ()> {
+    HTTP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 // ---------------------------------------------------------------------------
 // 夹具
 // ---------------------------------------------------------------------------
@@ -803,6 +813,7 @@ fn stalled_repo(tag: &str, url: &str) -> (TempRoot, PathBuf) {
 
 #[test]
 fn cancel_running_fetch_kills_process_tree_without_leftovers() {
+    let _guard = lock_http_tests();
     let server = StallServer::start();
     let (_root, repo) = stalled_repo("cancel", &server.url());
     // 隔离系统 credential helper（GCM 探测会引入长时间等待，与取消语义无关）。
@@ -854,6 +865,7 @@ fn cancel_running_fetch_kills_process_tree_without_leftovers() {
 
 #[test]
 fn timeout_kills_process_tree_and_reports_timeout() {
+    let _guard = lock_http_tests();
     let server = StallServer::start();
     let (_root, repo) = stalled_repo("timeout", &server.url());
     let remote = GitRemote::open(&repo).with_extra_config("credential.helper", "");
@@ -1152,6 +1164,7 @@ impl CredentialProvider for FakeProvider {
 
 #[test]
 fn terminal_prompt_disabled_fails_fast_as_auth_failed() {
+    let _guard = lock_http_tests();
     let (_root, bare, _oid) = http_fixture("http-noprovider");
     let server = AuthHttpServer::start(&bare, AUTH_USER, AUTH_PASS);
     let repo = http_client_repo(&_root, &server.url());
@@ -1184,6 +1197,7 @@ fn terminal_prompt_disabled_fails_fast_as_auth_failed() {
 
 #[test]
 fn askpass_bridge_with_fake_provider_authenticates_http_fetch() {
+    let _guard = lock_http_tests();
     let (_root, bare, oid) = http_fixture("http-askpass");
     let server = AuthHttpServer::start(&bare, AUTH_USER, AUTH_PASS);
     let repo = http_client_repo(&_root, &server.url());
@@ -1245,6 +1259,7 @@ fn askpass_bridge_with_fake_provider_authenticates_http_fetch() {
 
 #[test]
 fn askpass_provider_decline_yields_auth_failed_without_secret_leak() {
+    let _guard = lock_http_tests();
     let (_root, bare, _oid) = http_fixture("http-decline");
     let server = AuthHttpServer::start(&bare, AUTH_USER, AUTH_PASS);
     let repo = http_client_repo(&_root, &server.url());
@@ -1285,6 +1300,7 @@ fn askpass_provider_decline_yields_auth_failed_without_secret_leak() {
 
 #[test]
 fn fetch_over_http_emits_log_events_and_auth_still_works() {
+    let _guard = lock_http_tests();
     // HTTP dumb 协议下是否打印对象进度行取决于传输实现；这里只断言事件
     // 流非空且结构化字段自洽（结构化进度的确定性断言走 file:// 测试）。
     let (_root, bare, oid) = http_fixture("http-progress");

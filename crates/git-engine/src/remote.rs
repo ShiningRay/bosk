@@ -54,7 +54,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -74,6 +74,9 @@ const CAPTURE_CAP_BYTES: usize = 256 * 1024;
 const ASKPASS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// askpass 桥脚本内等待答案的上限（600 × 50ms；watcher 未答 → 脚本 exit 1）。
 const ASKPASS_SCRIPT_ROUNDS: u32 = 600;
+
+/// askpass 桥临时目录序号：并行 git 操作在同一时钟 tick 安装桥时也要唯一。
+static ASKPASS_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // 错误
@@ -643,8 +646,13 @@ impl AskpassBridge {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let dir =
-            std::env::temp_dir().join(format!("bosk-askpass-{}-{}", std::process::id(), nanos));
+        let seq = ASKPASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bosk-askpass-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
         std::fs::create_dir_all(&dir)?;
         let script = windows_space_free_path(dir.join("askpass.sh"));
         let body = askpass_script_body(&dir);
