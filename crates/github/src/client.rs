@@ -16,20 +16,29 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{ETAG, HeaderMap, IF_NONE_MATCH};
 use reqwest::{Method, StatusCode};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::error::GitHubError;
 use crate::host::GitHubHost;
 use crate::models::{
-    AuthenticatedUser, CheckRunsResponse, CheckStatus, CombinedStatusResponse, PrState,
-    PullRequest, PullRequestDetail,
+    AuthenticatedUser, BranchRef, CheckRunsResponse, CheckStatus, CombinedStatusResponse, Label,
+    PrFilter, PrState, PullRequest, PullRequestDetail, PullRequestFile, PullRequestFiles,
+    RepositoryRef, User,
 };
 use crate::secret::{SecretToken, redact_text, truncate_chars};
 
 const API_VERSION: &str = "2022-11-28";
 const ACCEPT_JSON: &str = "application/vnd.github+json";
 const USER_AGENT_VALUE: &str = concat!("bosk-github/", env!("CARGO_PKG_VERSION"));
+/// PR 列表 GraphQL 分页大小（每页最多 100）。
+pub const PR_LIST_PAGE_SIZE: usize = 100;
+/// PR 列表 GraphQL 最多翻页数（上限 300 条，避免一次刷新打满 rate limit）。
+pub const PR_LIST_MAX_PAGES: usize = 3;
+/// PR 文件列表 REST 每页条数（GitHub 上限 100）。
+pub const PR_FILES_PAGE_SIZE: usize = 100;
+/// PR 文件列表最多翻页数（上限 500 个文件；超出标记 truncated 降级）。
+pub const PR_FILES_MAX_PAGES: usize = 5;
 
 /// 构造带超时与 User-Agent 的 blocking HTTP 客户端。
 pub(crate) fn build_http_client() -> Result<Client, GitHubError> {
@@ -463,6 +472,385 @@ impl GitHubClient {
         let path = format!("/repos/{owner}/{repo}/commits/{git_ref}/status");
         let response: CombinedStatusResponse = self.get_json(&path)?;
         Ok(CheckStatus::from_combined_status(response))
+    }
+
+    /// PR checks 汇总：同时读取 check-runs 与 combined status 并合并
+    /// （任一接口失败时用另一接口的结果，两者都失败返回第一个错误）。
+    pub fn get_pr_checks(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: &str,
+    ) -> Result<CheckStatus, GitHubError> {
+        let runs = self.get_check_runs(owner, repo, git_ref);
+        let statuses = self.get_combined_status(owner, repo, git_ref);
+        match (runs, statuses) {
+            (Ok(runs), Ok(statuses)) => Ok(runs.combine(statuses)),
+            (Ok(runs), Err(_)) | (Err(_), Ok(runs)) => Ok(runs),
+            (Err(first), Err(_)) => Err(first),
+        }
+    }
+
+    /// PR 文件列表（`GET /repos/{owner}/{repo}/pulls/{number}/files`，分页）。
+    /// 达到 `max_pages` 上限且最后一页仍满页时 `truncated = true`。
+    pub fn get_pull_request_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        max_pages: usize,
+    ) -> Result<PullRequestFiles, GitHubError> {
+        let max_pages = max_pages.max(1);
+        let mut files = Vec::new();
+        let mut truncated = false;
+        for page in 1..=max_pages {
+            let path = format!(
+                "/repos/{owner}/{repo}/pulls/{number}/files?per_page={PR_FILES_PAGE_SIZE}&page={page}"
+            );
+            let batch: Vec<PullRequestFile> = self.get_json(&path)?;
+            let full_page = batch.len() >= PR_FILES_PAGE_SIZE;
+            files.extend(batch);
+            if !full_page {
+                break;
+            }
+            if page == max_pages {
+                truncated = true;
+            }
+        }
+        Ok(PullRequestFiles { files, truncated })
+    }
+
+    /// PR 列表（GraphQL；含评论数 / fork head repo / draft 标记，按更新时间倒序）。
+    /// 分页上限 [`PR_LIST_MAX_PAGES`] 页（每页 [`PR_LIST_PAGE_SIZE`]）。
+    pub fn list_pull_requests_graphql(
+        &self,
+        owner: &str,
+        repo: &str,
+        filter: PrFilter,
+    ) -> Result<Vec<PullRequest>, GitHubError> {
+        let mut results = Vec::new();
+        let mut after: Option<String> = None;
+        for _page in 0..PR_LIST_MAX_PAGES {
+            let variables = serde_json::json!({
+                "owner": owner,
+                "name": repo,
+                "states": filter.graphql_states(),
+                "first": PR_LIST_PAGE_SIZE,
+                "after": after,
+            });
+            let data: GqlPrEnvelope = self.graphql(PR_LIST_QUERY, variables)?;
+            let connection = data
+                .repository
+                .and_then(|repo| repo.pull_requests)
+                .unwrap_or_default();
+            let received = connection.nodes.len();
+            for node in connection.nodes {
+                let pr = map_gql_pull_request(node);
+                if filter.matches(&pr) {
+                    results.push(pr);
+                }
+            }
+            let page_info = connection.page_info.unwrap_or_default();
+            if !page_info.has_next_page || received == 0 {
+                break;
+            }
+            let Some(cursor) = page_info.end_cursor else {
+                break;
+            };
+            after = Some(cursor);
+        }
+        Ok(results)
+    }
+
+    /// 按 head 分支名查询 PR（GraphQL `headRefName`，覆盖 OPEN/CLOSED/MERGED，
+    /// 包含 fork PR；调用方再按 head repo 精确匹配当前本地仓库）。
+    pub fn find_pull_requests_for_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<PullRequest>, GitHubError> {
+        let mut results = Vec::new();
+        let mut after: Option<String> = None;
+        for _page in 0..PR_LIST_MAX_PAGES {
+            let variables = serde_json::json!({
+                "owner": owner,
+                "name": repo,
+                "branch": branch,
+                "first": 50,
+                "after": after,
+            });
+            let data: GqlPrEnvelope = self.graphql(PR_BRANCH_QUERY, variables)?;
+            let connection = data
+                .repository
+                .and_then(|repo| repo.pull_requests)
+                .unwrap_or_default();
+            let received = connection.nodes.len();
+            for node in connection.nodes {
+                results.push(map_gql_pull_request(node));
+            }
+            let page_info = connection.page_info.unwrap_or_default();
+            if !page_info.has_next_page || received == 0 {
+                break;
+            }
+            let Some(cursor) = page_info.end_cursor else {
+                break;
+            };
+            after = Some(cursor);
+        }
+        Ok(results)
+    }
+}
+
+const PR_LIST_QUERY: &str = r#"
+query($owner: String!, $name: String!, $states: [PullRequestState!], $first: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: $first, states: $states, orderBy: {field: UPDATED_AT, direction: DESC}, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        state
+        isDraft
+        merged
+        mergedAt
+        updatedAt
+        url
+        body
+        author { login }
+        headRefName
+        headRepository { nameWithOwner owner { login } url isFork }
+        baseRefName
+        baseRepository { nameWithOwner owner { login } url isFork }
+        comments { totalCount }
+        labels(first: 20) { nodes { name color } }
+      }
+    }
+  }
+}
+"#;
+
+const PR_BRANCH_QUERY: &str = r#"
+query($owner: String!, $name: String!, $branch: String!, $first: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: $first, headRefName: $branch, states: [OPEN, CLOSED, MERGED], orderBy: {field: UPDATED_AT, direction: DESC}, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        state
+        isDraft
+        merged
+        mergedAt
+        updatedAt
+        url
+        body
+        author { login }
+        headRefName
+        headRepository { nameWithOwner owner { login } url isFork }
+        baseRefName
+        baseRepository { nameWithOwner owner { login } url isFork }
+        comments { totalCount }
+        labels(first: 20) { nodes { name color } }
+      }
+    }
+  }
+}
+"#;
+
+#[derive(Debug, Deserialize)]
+struct GqlPrEnvelope {
+    repository: Option<GqlPrRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlPrRepository {
+    #[serde(rename = "pullRequests")]
+    pull_requests: Option<GqlPrConnection>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct GqlPrConnection {
+    #[serde(rename = "pageInfo")]
+    page_info: Option<GqlPageInfo>,
+    nodes: Vec<GqlPullRequest>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct GqlPageInfo {
+    #[serde(rename = "hasNextPage")]
+    has_next_page: bool,
+    #[serde(rename = "endCursor")]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct GqlPullRequest {
+    number: u64,
+    title: String,
+    state: String,
+    #[serde(rename = "isDraft")]
+    is_draft: bool,
+    merged: bool,
+    #[serde(rename = "mergedAt")]
+    merged_at: Option<String>,
+    #[serde(rename = "updatedAt")]
+    updated_at: Option<String>,
+    url: String,
+    body: Option<String>,
+    author: Option<GqlAuthor>,
+    #[serde(rename = "headRefName")]
+    head_ref_name: String,
+    #[serde(rename = "headRepository")]
+    head_repository: Option<GqlRepo>,
+    #[serde(rename = "baseRefName")]
+    base_ref_name: String,
+    #[serde(rename = "baseRepository")]
+    base_repository: Option<GqlRepo>,
+    comments: Option<GqlTotalCount>,
+    labels: Option<GqlLabels>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlAuthor {
+    login: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct GqlRepo {
+    #[serde(rename = "nameWithOwner")]
+    name_with_owner: Option<String>,
+    owner: Option<GqlAuthor>,
+    url: Option<String>,
+    #[serde(rename = "isFork")]
+    is_fork: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct GqlTotalCount {
+    #[serde(rename = "totalCount")]
+    total_count: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct GqlLabels {
+    nodes: Vec<GqlLabel>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct GqlLabel {
+    name: String,
+    color: Option<String>,
+}
+
+fn map_gql_repo(repo: GqlRepo) -> RepositoryRef {
+    let full_name = repo.name_with_owner.unwrap_or_default();
+    let mut parts = full_name.splitn(2, '/');
+    let owner_from_name = parts.next().unwrap_or("").to_string();
+    let name_from_name = parts.next().unwrap_or("").to_string();
+    let owner_login = repo
+        .owner
+        .map(|owner| owner.login)
+        .filter(|login| !login.is_empty())
+        .unwrap_or(owner_from_name);
+    let owner = if owner_login.is_empty() {
+        None
+    } else {
+        Some(User {
+            login: owner_login,
+            ..User::default()
+        })
+    };
+    RepositoryRef {
+        id: None,
+        name: if name_from_name.is_empty() {
+            full_name.clone()
+        } else {
+            name_from_name
+        },
+        full_name,
+        owner,
+        html_url: repo.url,
+        clone_url: None,
+        ssh_url: None,
+        fork: repo.is_fork,
+    }
+}
+
+fn make_branch_ref(ref_name: String, repo: Option<RepositoryRef>) -> BranchRef {
+    let owner = repo
+        .as_ref()
+        .and_then(|repo| repo.owner.as_ref())
+        .map(|user| user.login.clone())
+        .or_else(|| {
+            repo.as_ref()
+                .and_then(|repo| repo.full_name.split('/').next())
+                .map(str::to_string)
+        });
+    let label = owner.map(|owner| format!("{owner}:{ref_name}"));
+    BranchRef {
+        ref_name,
+        sha: String::new(),
+        label,
+        repo,
+    }
+}
+
+fn map_gql_pull_request(node: GqlPullRequest) -> PullRequest {
+    let merged = node.merged || node.merged_at.is_some();
+    let head_repo = node.head_repository.map(map_gql_repo);
+    let base_repo = node.base_repository.map(map_gql_repo);
+    let head = Some(make_branch_ref(node.head_ref_name, head_repo));
+    let base = Some(make_branch_ref(node.base_ref_name, base_repo));
+    let labels = node
+        .labels
+        .map(|labels| {
+            labels
+                .nodes
+                .into_iter()
+                .map(|label| Label {
+                    id: None,
+                    name: label.name,
+                    color: label.color,
+                    description: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    PullRequest {
+        number: node.number,
+        title: node.title,
+        state: if merged {
+            "closed".to_string()
+        } else {
+            node.state.to_ascii_lowercase()
+        },
+        draft: node.is_draft,
+        merged,
+        merged_at: node.merged_at,
+        user: node.author.map(|author| User {
+            login: author.login,
+            ..User::default()
+        }),
+        head,
+        base,
+        html_url: node.url,
+        body: node.body,
+        created_at: None,
+        updated_at: node.updated_at,
+        labels,
+        comments: node
+            .comments
+            .map(|comments| comments.total_count)
+            .unwrap_or(0),
+        review_comments: 0,
     }
 }
 

@@ -33,13 +33,16 @@ pub use auth::{
     connect_with_device_token, connect_with_gh_cli, connect_with_pat, resolve_client_id,
     resolve_client_id_from_env, validate_token,
 };
-pub use client::{ApiResponse, GitHubClient, RateLimit, rate_limit_backoff};
+pub use client::{
+    ApiResponse, GitHubClient, PR_FILES_MAX_PAGES, PR_FILES_PAGE_SIZE, PR_LIST_MAX_PAGES,
+    PR_LIST_PAGE_SIZE, RateLimit, rate_limit_backoff,
+};
 pub use error::{DeviceFlowError, GitHubError};
 pub use host::GitHubHost;
 pub use models::{
     AuthenticatedUser, BranchRef, CheckRun, CheckRunsResponse, CheckState, CheckStatus,
-    CombinedStatusResponse, CommitStatus, Label, Milestone, PrState, PullRequest,
-    PullRequestDetail, User,
+    CombinedStatusResponse, CommitStatus, Label, Milestone, PrFilter, PrState, PullRequest,
+    PullRequestDetail, PullRequestFile, PullRequestFiles, RepositoryRef, User,
 };
 pub use secret::SecretToken;
 pub use store::{

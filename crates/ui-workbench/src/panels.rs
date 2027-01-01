@@ -10,9 +10,11 @@
 //! viewmodels `RepoSession`）、#17 Sidebar（[`SidebarView`]，refs 分组树 +
 //! 虚拟 Tree + 过滤 + 右键菜单骨架 + 跳转 Commit Graph）、#19 Diff
 //! ([`DiffPanel`])、#20 Status（[`StatusPanel`] → [`StatusView`]，分组
-//! 虚拟列表 + watcher 防抖刷新）。Dock 位置由布局 JSON 决定，不在面板内
-//! 写死。
+//! 虚拟列表 + watcher 防抖刷新）、#66 GitHub PR（[`PullRequestPanel`]，
+//! 只读 PR 列表 / 详情 / checks / diff）。Dock 位置由布局 JSON 决定，
+//! 不在面板内写死。
 
+use gpui_kit::WeakEntity;
 use gpui_kit::component::dock::{
     BasePanel, DockArea, DockLayout, DockPlacement, Panel as DockPanel, PanelEvent, panel_handle,
     register_panel,
@@ -29,6 +31,8 @@ use crate::diff_view::DiffPanelView;
 use crate::sidebar::SidebarView;
 use crate::status_view::{StatusBenchRun, StatusView};
 
+pub use crate::pr_panel::{PR_PANEL, PullRequestPanel};
+
 /// 面板名（持久化契约，冻结）。
 pub const SIDEBAR_PANEL: &str = "SidebarPanel";
 pub const COMMIT_LIST_PANEL: &str = "CommitListPanel";
@@ -38,6 +42,51 @@ pub const STATUS_PANEL: &str = "StatusPanel";
 /// 默认 Dock 布局的区域尺寸（逻辑像素）。
 pub const LEFT_DOCK_SIZE: Pixels = px(260.0);
 pub const BOTTOM_DOCK_SIZE: Pixels = px(220.0);
+
+// ---------------------------------------------------------------------------
+// PR 面板标签页注册表（侧栏 / 提交图 PR 徽标点击 → 切换到 PR 面板标签）
+// ---------------------------------------------------------------------------
+
+/// DockArea EntityId → PullRequestPanel EntityId（每标签一份；面板恢复 /
+/// 默认装配时 attach，窗口释放时 detach）。
+#[derive(Default)]
+pub struct PrPanelRegistry {
+    entries: std::collections::HashMap<EntityId, EntityId>,
+}
+
+impl gpui_kit::Global for PrPanelRegistry {}
+
+impl PrPanelRegistry {
+    pub fn attach(cx: &mut App, area_id: EntityId, panel_id: EntityId) {
+        cx.default_global::<PrPanelRegistry>()
+            .entries
+            .insert(area_id, panel_id);
+    }
+
+    pub fn lookup(cx: &App, area_id: EntityId) -> Option<EntityId> {
+        cx.try_global::<PrPanelRegistry>()
+            .and_then(|registry| registry.entries.get(&area_id).copied())
+    }
+
+    pub fn detach(cx: &mut App, area_id: EntityId) {
+        if cx.has_global::<PrPanelRegistry>() {
+            cx.global_mut::<PrPanelRegistry>().entries.remove(&area_id);
+        }
+    }
+}
+
+/// 点击 PR 徽标时切换到所属标签的 PR 面板（若面板尚未构建则静默忽略；
+/// `select_panel` 对未知/已显示标签是幂等的）。
+pub fn activate_pr_panel(area: Option<&WeakEntity<DockArea>>, window: &mut Window, cx: &mut App) {
+    let Some(area) = area.and_then(|area| area.upgrade()) else {
+        return;
+    };
+    let Some(panel_entity_id) = PrPanelRegistry::lookup(cx, area.entity_id()) else {
+        return;
+    };
+    let panel_id = gpui_kit::component::dock::PanelId::from(panel_entity_id);
+    area.update(cx, |area, cx| area.select_panel(panel_id, window, cx));
+}
 
 // ---------------------------------------------------------------------------
 // Sidebar（左 dock；#17：分支 / 远程 / 标签树）
@@ -61,7 +110,20 @@ impl SidebarPanel {
         let entry = area_id
             .and_then(|id| SessionRegistry::lookup(cx, id))
             .unwrap_or_default();
-        Self::with_entry(window, cx, entry)
+        Self::with_entry(window, cx, entry, None)
+    }
+
+    /// 面板构建入口（带所属 DockArea 弱引用；默认装配 / 恢复 builder 用）。
+    pub fn for_area_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry(window, cx, entry, area)
     }
 
     /// 以显式会话构建（测试注入 / 特殊装配路径用）。
@@ -78,17 +140,27 @@ impl SidebarPanel {
                 error: None,
                 diff: None,
             },
+            None,
         )
     }
 
-    fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+    fn with_entry(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        entry: SessionEntry,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
         let focus = cx.focus_handle();
         match entry.session {
-            Some(session) => Self {
-                focus,
-                view: Some(SidebarView::new(session, window, cx)),
-                placeholder: SharedString::from(""),
-            },
+            Some(session) => {
+                let mut view = SidebarView::new(session, window, cx);
+                view.set_area(area.clone());
+                Self {
+                    focus,
+                    view: Some(view),
+                    placeholder: SharedString::from(""),
+                }
+            }
             None => Self {
                 focus,
                 view: None,
@@ -171,7 +243,7 @@ pub struct CommitListPanel {
 impl CommitListPanel {
     /// 不查注册表的构建（测试与无仓库上下文路径）：占位视图。
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_entry(window, cx, SessionEntry::default())
+        Self::with_entry(window, cx, SessionEntry::default(), None)
     }
 
     /// 以显式会话构建（测试注入 / 特殊装配路径用）。
@@ -188,6 +260,7 @@ impl CommitListPanel {
                 error: None,
                 diff: None,
             },
+            None,
         )
     }
 
@@ -204,10 +277,28 @@ impl CommitListPanel {
         let entry = area_id
             .and_then(|id| SessionRegistry::lookup(cx, id))
             .unwrap_or_default();
-        Self::with_entry(window, cx, entry)
+        Self::with_entry(window, cx, entry, None)
     }
 
-    fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+    /// 面板构建入口（带所属 DockArea 弱引用；默认装配 / 恢复 builder 用）。
+    pub fn for_area_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry(window, cx, entry, area)
+    }
+
+    fn with_entry(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        entry: SessionEntry,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
         let focus = cx.focus_handle();
         match (entry.session, entry.diff) {
             (Some(session), diff) => {
@@ -219,7 +310,7 @@ impl CommitListPanel {
                     .unwrap_or_default();
                 Self {
                     focus,
-                    graph: Some(CommitGraphView::new(session, hub, window, cx)),
+                    graph: Some(CommitGraphView::new(session, hub, area.clone(), window, cx)),
                     placeholder: SharedString::from(""),
                 }
             }
@@ -533,7 +624,7 @@ impl Render for StatusPanel {
 // 默认布局
 // ---------------------------------------------------------------------------
 
-/// 装配默认布局：center=CommitList、left dock=Sidebar、
+/// 装配默认布局：center=CommitList / GitHub PR 双签、left dock=Sidebar、
 /// bottom dock=Diff/Status 双签。运行时与 GPUI 测试共用，保证
 /// 「默认布局 ⇔ 持久化默认结构」单一事实来源。
 pub fn install_default_layout(
@@ -544,13 +635,30 @@ pub fn install_default_layout(
     // 面板按 area 实体 id 从注册表取该标签的会话（WorkbenchView::build_tab
     // 已 attach；直接调用 install_default_layout 的测试路径注册表为空 → 占位）。
     let area_id = cx.entity().entity_id();
-    let sidebar = panel_handle(cx.new(|cx| SidebarPanel::for_area(window, cx, Some(area_id))));
-    let commits = panel_handle(cx.new(|cx| CommitListPanel::for_area(window, cx, Some(area_id))));
+    let area_weak = cx.weak_entity();
+    let sidebar_entity = cx.new(|cx| {
+        SidebarPanel::for_area_in_area(window, cx, Some(area_id), Some(area_weak.clone()))
+    });
+    let commits_entity = cx.new(|cx| {
+        CommitListPanel::for_area_in_area(window, cx, Some(area_id), Some(area_weak.clone()))
+    });
+    let pr_entity =
+        cx.new(|cx| PullRequestPanel::for_area(window, cx, Some(area_id), Some(area_weak.clone())));
+    PrPanelRegistry::attach(cx, area_id, pr_entity.entity_id());
+    let sidebar = panel_handle(sidebar_entity);
+    let commits = panel_handle(commits_entity);
+    let pr = panel_handle(pr_entity);
     let diff = panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, Some(area_id))));
     let status = panel_handle(cx.new(|cx| StatusPanel::for_area(window, cx, Some(area_id))));
     let status_id = status.panel_id(cx);
 
-    area.set_center(DockLayout::tabs().panel_view(commits, cx), window, cx);
+    area.set_center(
+        DockLayout::tabs()
+            .panel_view(commits, cx)
+            .panel_view(pr, cx),
+        window,
+        cx,
+    );
     area.set_dock(
         DockPlacement::Left,
         DockLayout::tabs().panel_view(sidebar, cx),
@@ -575,18 +683,33 @@ pub fn install_default_layout(
     }
 }
 
-/// 注册四个面板的恢复 builder。必须在任何 `DockArea::load` 之前调用
+/// 注册五个面板的恢复 builder。必须在任何 `DockArea::load` 之前调用
 /// （进程内一次即可，builder 注册进全局 PanelRegistry）。
 pub fn register_workbench_panels(cx: &mut App) {
     register_panel(cx, SIDEBAR_PANEL, |_ctx, window, cx| {
         // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。
-        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
-        panel_handle(cx.new(|cx| SidebarPanel::for_area(window, cx, area_id)))
+        let area_weak = _ctx.dock_area();
+        let area_id = area_weak.upgrade().map(|area| area.entity_id());
+        panel_handle(
+            cx.new(|cx| SidebarPanel::for_area_in_area(window, cx, area_id, Some(area_weak))),
+        )
     });
     register_panel(cx, COMMIT_LIST_PANEL, |_ctx, window, cx| {
         // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。
-        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
-        panel_handle(cx.new(|cx| CommitListPanel::for_area(window, cx, area_id)))
+        let area_weak = _ctx.dock_area();
+        let area_id = area_weak.upgrade().map(|area| area.entity_id());
+        panel_handle(
+            cx.new(|cx| CommitListPanel::for_area_in_area(window, cx, area_id, Some(area_weak))),
+        )
+    });
+    register_panel(cx, PR_PANEL, |ctx, window, cx| {
+        let area_weak = ctx.dock_area();
+        let area_id = area_weak.upgrade().map(|area| area.entity_id());
+        let entity = cx.new(|cx| PullRequestPanel::for_area(window, cx, area_id, Some(area_weak)));
+        if let Some(area_id) = area_id {
+            PrPanelRegistry::attach(cx, area_id, entity.entity_id());
+        }
+        panel_handle(entity)
     });
     register_panel(cx, DIFF_PANEL, |_ctx, window, cx| {
         // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。
@@ -600,11 +723,12 @@ pub fn register_workbench_panels(cx: &mut App) {
 }
 
 /// 默认布局对应的最小持久化结构（供测试断言；与 install_default_layout
-/// 的装配一一对应：center 1 TabPanel[Commit]、left 1、bottom 2 签）。
+/// 的装配一一对应：center TabPanel[Commit, PR]、left 1、bottom 2 签）。
 pub fn expected_default_shape() -> serde_json::Value {
     json!({
         "center": { "panel_name": "StackPanel" },
-        "panels": [COMMIT_LIST_PANEL, SIDEBAR_PANEL, DIFF_PANEL, STATUS_PANEL],
+        "panels": [COMMIT_LIST_PANEL, PR_PANEL, SIDEBAR_PANEL, DIFF_PANEL, STATUS_PANEL],
+        "center_tabs": [COMMIT_LIST_PANEL, PR_PANEL],
         "bottom_tabs": [DIFF_PANEL, STATUS_PANEL],
     })
 }

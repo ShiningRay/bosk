@@ -54,6 +54,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use git_engine::{Oid, RefInfo, RefKind};
+use github::PullRequest;
+use gpui_kit::component::dock::DockArea;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
@@ -63,11 +65,12 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, ElementId, Entity, InteractiveElement as _,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    WeakEntity, Window, div, px, rgb,
+    TestSupportExt as _, WeakEntity, Window, div, px, rgb,
 };
 
 use crate::commit_graph::CommitGraphSession;
-use crate::panels::SidebarPanel;
+use crate::github_pr::{PrHub, pr_display_state};
+use crate::panels::{SidebarPanel, activate_pr_panel};
 
 /// 侧栏单行高度（逻辑像素；虚拟 Tree 固定行高）。
 pub const SIDEBAR_ROW_HEIGHT: f32 = 24.0;
@@ -404,6 +407,15 @@ pub struct SidebarView {
     flat_count: usize,
     status: SharedString,
     notice: Option<SharedString>,
+    /// GitHub PR Hub（issue #66；分支行 PR 徽标）。
+    pr: Option<Arc<PrHub>>,
+    /// 所属 DockArea（PR 徽标点击切换 PR 标签页）。
+    area: Option<WeakEntity<DockArea>>,
+    /// PR 快照已观测 revision（泵去重）。
+    pr_seen: u64,
+    /// 当前分支 → 关联 PR（按 open/draft > merged > closed 排序）。
+    branch_prs: Arc<HashMap<String, Vec<PullRequest>>>,
+    current_branch: Option<String>,
     _tree_subscription: Subscription,
     _input_subscription: Subscription,
     bench: Option<SidebarBenchState>,
@@ -445,6 +457,7 @@ impl SidebarView {
         );
 
         let mut view = Self {
+            pr: session.pr_hub(),
             session,
             tree,
             input,
@@ -461,10 +474,20 @@ impl SidebarView {
             flat_count: 0,
             status: SharedString::from("正在加载 refs…"),
             notice: None,
+            area: None,
+            pr_seen: 0,
+            branch_prs: Arc::new(HashMap::new()),
+            current_branch: None,
             _tree_subscription: tree_subscription,
             _input_subscription: input_subscription,
             bench: None,
         };
+        if let Some(hub) = view.pr.clone() {
+            let snapshot = hub.snapshot();
+            view.pr_seen = snapshot.revision;
+            view.branch_prs = Arc::clone(&snapshot.branch_prs);
+            view.current_branch = snapshot.current_branch.clone();
+        }
         view.session.refresh_refs();
         view.poll_refs(cx);
         if cx.has_global::<SidebarBenchRun>() {
@@ -478,6 +501,11 @@ impl SidebarView {
 
     pub fn session(&self) -> &Arc<CommitGraphSession> {
         &self.session
+    }
+
+    /// 关联所属 DockArea（PR 徽标点击时切换到 PR 面板标签）。
+    pub fn set_area(&mut self, area: Option<WeakEntity<DockArea>>) {
+        self.area = area;
     }
 
     /// 虚拟树状态实体（测试/bench 驱动用）。
@@ -540,12 +568,42 @@ impl SidebarView {
         self.data.as_ref().map(|data| data.total()).unwrap_or(0)
     }
 
+    /// 当前分支关联的 PR 列表（测试/状态栏用）。
+    pub fn branch_prs(&self) -> &[PullRequest] {
+        self.current_branch
+            .as_deref()
+            .and_then(|branch| self.branch_prs.get(branch))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// 轮询 GitHub PR Hub 快照（分支徽标）；有变化返回 true。
+    pub fn poll_pr(&mut self, cx: &mut Context<SidebarPanel>) -> bool {
+        let Some(hub) = self.pr.as_ref() else {
+            return false;
+        };
+        let snapshot = hub.snapshot();
+        if snapshot.revision == self.pr_seen {
+            return false;
+        }
+        self.pr_seen = snapshot.revision;
+        self.branch_prs = Arc::clone(&snapshot.branch_prs);
+        self.current_branch = snapshot.current_branch.clone();
+        self.refresh_status();
+        cx.notify();
+        true
+    }
+
+    fn pr_busy(&self) -> bool {
+        self.pr.as_ref().is_some_and(|hub| hub.snapshot().is_busy())
+    }
+
     /// 消费会话 refs hub 的最新快照；有变化返回 true。
     /// 泵、测试与手动刷新共用入口。
     pub fn poll_refs(&mut self, cx: &mut Context<SidebarPanel>) -> bool {
         let snapshot = self.session.refs_snapshot();
         if snapshot.revision == self.refs_seen {
-            return false;
+            return self.poll_pr(cx);
         }
         self.refs_seen = snapshot.revision;
         self.loading = snapshot.loading;
@@ -574,6 +632,7 @@ impl SidebarView {
         }
         self.refresh_status();
         cx.notify();
+        let _ = self.poll_pr(cx);
         true
     }
 
@@ -713,6 +772,20 @@ impl SidebarView {
                 status.push_str(" · ");
                 status.push_str(notice.as_ref());
             }
+            if let Some(branch) = &self.current_branch
+                && let Some(prs) = self.branch_prs.get(branch)
+                && let Some(pr) = prs.first()
+            {
+                status.push_str(&format!(
+                    " · 分支 PR #{}{}",
+                    pr.number,
+                    if prs.len() > 1 {
+                        format!(" (+{})", prs.len() - 1)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
             status
         } else if let Some(error) = &self.error {
             format!("refs 加载失败：{error}")
@@ -771,6 +844,9 @@ impl SidebarView {
         let weak_row = self.weak.clone();
         let shared_menu = Arc::clone(&self.shared);
         let weak_menu = self.weak.clone();
+        let branch_prs = Arc::clone(&self.branch_prs);
+        let pr_hub = self.pr.clone();
+        let pr_area = self.area.clone();
 
         let tree_element = tree(&self.tree, move |_ix, entry, _selected, _window, cx| {
             let id = entry.item().id.clone();
@@ -871,6 +947,43 @@ impl SidebarView {
                             leaf.commit.hex_prefix(7)
                         ))),
                 );
+            }
+            if leaf.kind == RefKind::LocalBranch
+                && let Some(prs) = branch_prs.get(&leaf.name)
+            {
+                for pr in prs.iter().take(3) {
+                    let state = pr_display_state(pr);
+                    let badge_color: gpui_kit::Hsla = rgb(state.color_u32()).into();
+                    let number = pr.number;
+                    let hub = pr_hub.clone();
+                    let area = pr_area.clone();
+                    let weak_badge = weak_row.clone();
+                    row = row.child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "pr-badge-sidebar-{}-{number}",
+                                leaf.name
+                            ))))
+                            .test_support()
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(badge_color.opacity(0.2))
+                            .text_color(badge_color)
+                            .text_size(px(10.0))
+                            .hover(|el| el.bg(badge_color.opacity(0.35)))
+                            .on_click(move |_event, window, cx: &mut App| {
+                                if let Some(hub) = &hub {
+                                    hub.select_pr(number);
+                                }
+                                activate_pr_panel(area.as_ref(), window, cx);
+                                if let Some(panel) = weak_badge.upgrade() {
+                                    panel.update(cx, |_panel, cx| cx.notify());
+                                }
+                            })
+                            .child(SharedString::from(format!("{}{number}", state.icon()))),
+                    );
+                }
             }
 
             let click_leaf = leaf.clone();
@@ -995,7 +1108,7 @@ fn spawn_refs_pump(cx: &mut Context<SidebarPanel>) {
                     return false;
                 };
                 view.poll_refs(cx);
-                view.loading
+                view.loading || view.pr_busy()
             });
             let loading = match result {
                 Ok(loading) => loading,

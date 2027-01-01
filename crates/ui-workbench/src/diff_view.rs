@@ -460,6 +460,45 @@ pub fn analyze_core_patch(files: &[FilePatch]) -> PatchAnalysis {
     }
 }
 
+/// 已解析的 unified patch（diff-core 统计 + GPUI Kit 渲染结构）。
+///
+/// PR diff（#66）复用 diff-core 的 patch 解析与 Diff 组件：后台线程把 GitHub
+/// files API 的 patch 片段合成为 unified diff 后调用 [`ParsedPatch::parse`]，
+/// UI 侧经 [`AppDiff::set_parsed`] 装载；类型保持在 diff_view 模块内（R1 隔离）。
+#[derive(Clone)]
+pub struct ParsedPatch {
+    files: Arc<Vec<DiffFile>>,
+    pub meta: Arc<Vec<FileMeta>>,
+    /// 单行超过 [`DIFF_DEGRADE_MAX_LINE_LEN`] → 纯行 diff 降级。
+    pub plain_lines: bool,
+    pub patch_bytes: u64,
+}
+
+impl ParsedPatch {
+    /// 解析 unified diff 文本（与 `load_patch_payload` 同一双解析路径）。
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let core_files =
+            diff_core::parse_patch(text).map_err(|e| format!("diff-core 解析 patch 失败：{e}"))?;
+        let analysis = analyze_core_patch(&core_files);
+        let gpui_files =
+            DiffFile::parse(text).map_err(|e| format!("GPUI Kit 解析 patch 失败：{e}"))?;
+        Ok(Self {
+            files: Arc::new(gpui_files),
+            meta: Arc::new(analysis.metas),
+            plain_lines: analysis.plain_lines,
+            patch_bytes: text.len() as u64,
+        })
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.meta.len()
+    }
+
+    pub fn hunk_count(&self) -> usize {
+        self.meta.iter().map(|meta| meta.hunks).sum()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 载荷类型（DiffModel 泛型参数）
 // ---------------------------------------------------------------------------
@@ -1056,7 +1095,7 @@ const DEFAULT_SYNTAX_MAX_LINE_LEN: usize = 1000;
 
 impl AppDiff {
     /// 空壳（无文件）。
-    pub fn new(_window: &mut Window, cx: &mut Context<DiffPanelView>) -> Self {
+    pub fn new<T: 'static>(_window: &mut Window, cx: &mut Context<T>) -> Self {
         let state =
             cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_mode(DiffMode::Split));
         Self {
@@ -1074,6 +1113,14 @@ impl AppDiff {
         self.mode
     }
 
+    /// 当前模式名（`Split` / `Unified`；PR 面板按钮文案用）。
+    pub fn mode_label(&self) -> &'static str {
+        match self.mode {
+            DiffMode::Split => "Split",
+            _ => "Unified",
+        }
+    }
+
     pub fn plain_lines(&self) -> bool {
         self.plain_lines
     }
@@ -1081,11 +1128,11 @@ impl AppDiff {
     /// 装载解析产物（替换文件并重置展开/滚动；issue #19：默认上下文 3 行
     /// 折叠为组件默认）。`plain_lines` 时降级为纯行 diff（关词级内联 +
     /// 语法高亮）。
-    pub fn set_files(
+    pub fn set_files<T: 'static>(
         &mut self,
         files: Vec<DiffFile>,
         plain_lines: bool,
-        cx: &mut Context<DiffPanelView>,
+        cx: &mut Context<T>,
     ) {
         self.plain_lines = plain_lines;
         self.state.update(cx, |state, cx| {
@@ -1100,8 +1147,18 @@ impl AppDiff {
         });
     }
 
+    /// 装载后台解析好的 [`ParsedPatch`]（PR diff 复用入口）。
+    pub fn set_parsed<T: 'static>(&mut self, parsed: &ParsedPatch, cx: &mut Context<T>) {
+        self.set_files((*parsed.files).clone(), parsed.plain_lines, cx);
+    }
+
+    /// 清空为无文件状态（切换选中 PR 时）。
+    pub fn clear<T: 'static>(&mut self, cx: &mut Context<T>) {
+        self.set_files(Vec::new(), false, cx);
+    }
+
     /// Split/Unified 切换（返回切换后的模式）。
-    pub fn toggle_mode(&mut self, cx: &mut Context<DiffPanelView>) -> DiffMode {
+    pub fn toggle_mode<T: 'static>(&mut self, cx: &mut Context<T>) -> DiffMode {
         self.mode = match self.mode {
             DiffMode::Split => DiffMode::Unified,
             _ => DiffMode::Split,
@@ -1112,35 +1169,35 @@ impl AppDiff {
     }
 
     /// 展开全部未变上下文。
-    pub fn expand_all(&mut self, cx: &mut Context<DiffPanelView>) {
+    pub fn expand_all<T: 'static>(&mut self, cx: &mut Context<T>) {
         self.state
             .update(cx, |state, cx| state.expand_unchanged(cx));
     }
 
     /// 折叠未变上下文（回到默认 3 行上下文）。
-    pub fn collapse_all(&mut self, cx: &mut Context<DiffPanelView>) {
+    pub fn collapse_all<T: 'static>(&mut self, cx: &mut Context<T>) {
         self.state
             .update(cx, |state, cx| state.collapse_unchanged(cx));
     }
 
     /// 跳到下一处变更。
-    pub fn next_change(&mut self, cx: &mut Context<DiffPanelView>) {
+    pub fn next_change<T: 'static>(&mut self, cx: &mut Context<T>) {
         self.state.update(cx, |state, cx| state.next_change(cx));
     }
 
     /// 跳到上一处变更。
-    pub fn previous_change(&mut self, cx: &mut Context<DiffPanelView>) {
+    pub fn previous_change<T: 'static>(&mut self, cx: &mut Context<T>) {
         self.state.update(cx, |state, cx| state.previous_change(cx));
     }
 
     /// 滚动到指定文件的头部（文件列表 ↔ Diff 联动）。
-    pub fn scroll_to_file(&mut self, path: &str, cx: &mut Context<DiffPanelView>) {
+    pub fn scroll_to_file<T: 'static>(&mut self, path: &str, cx: &mut Context<T>) {
         self.state
             .update(cx, |state, cx| state.scroll_to_file(path, cx));
     }
 
     /// 滚动到指定行（bench 脚本化滚动用）。
-    pub fn scroll_to_line(&mut self, path: &str, line: usize, cx: &mut Context<DiffPanelView>) {
+    pub fn scroll_to_line<T: 'static>(&mut self, path: &str, line: usize, cx: &mut Context<T>) {
         let position = DiffLinePosition::new(path, DiffSide::Modified, line);
         self.state
             .update(cx, |state, cx| state.scroll_to_line(position, cx));
