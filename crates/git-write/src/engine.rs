@@ -26,7 +26,11 @@ pub struct CommitRequest {
 impl CommitRequest {
     /// 普通提交请求。
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), amend: false, allow_empty: false }
+        Self {
+            message: message.into(),
+            amend: false,
+            allow_empty: false,
+        }
     }
 
     /// 设置是否 amend。
@@ -66,7 +70,10 @@ pub struct GitCliWriteEngine {
 impl GitCliWriteEngine {
     /// 绑定 `repo` 仓库目录（提交时以 `git -C <repo>` 指定）。
     pub fn new(repo: impl Into<PathBuf>) -> Self {
-        Self { repo: repo.into(), temp_dir: None }
+        Self {
+            repo: repo.into(),
+            temp_dir: None,
+        }
     }
 
     /// 指定临时消息文件 / trace2 记录文件所在目录（默认系统 temp 目录）。
@@ -88,19 +95,18 @@ impl GitCliWriteEngine {
     /// `--amend`，`allow_empty` 追加 `--allow-empty`；argv 永不含
     /// `--no-verify`。`-c core.editor=true` 与子进程环境 `GIT_EDITOR=true`
     /// 双重防止编辑器阻塞。
-    pub fn commit_argv(
-        &self,
-        message_file: &Path,
-        amend: bool,
-        allow_empty: bool,
-    ) -> Vec<String> {
+    pub fn commit_argv(&self, message_file: &Path, amend: bool, allow_empty: bool) -> Vec<String> {
         commit_argv_for(&self.repo, message_file, amend, allow_empty)
     }
 
     /// 提交 / amend。成功返回新 oid 与 git 实际写入的最终消息；失败保留
     /// `request.message` 原稿（见 [`CommitError`]）并清理临时消息文件。
     pub fn commit(&self, request: CommitRequest) -> Result<CommitOutcome, CommitError> {
-        let CommitRequest { message, amend, allow_empty } = request;
+        let CommitRequest {
+            message,
+            amend,
+            allow_empty,
+        } = request;
         let temp = match TempMessageFile::write(&self.temp_dir_path(), &message) {
             Ok(temp) => temp,
             Err(error) => {
@@ -132,10 +138,7 @@ impl GitCliWriteEngine {
 
     /// 执行 commit argv（`argv[0] == "git"`），读回新 HEAD 与最终消息。
     /// 返回 `(outcome, git commit stdout)`。
-    fn execute_commit_argv(
-        &self,
-        argv: &[String],
-    ) -> Result<(CommitOutcome, String), WriteError> {
+    fn execute_commit_argv(&self, argv: &[String]) -> Result<(CommitOutcome, String), WriteError> {
         let temp_dir = self.temp_dir_path();
         let trace = TraceRecorder::new(&temp_dir);
         let (stdout, stderr, exit_code, success) = git::run_git_with_trace(argv, trace.path())
@@ -155,8 +158,7 @@ impl GitCliWriteEngine {
             let failed_hooks = git::parse_failed_hooks(&trace_text);
             let combined = git::combine_output(&stdout, &stderr);
             if !failed_hooks.is_empty() || git::looks_like_hook_failure(&combined) {
-                let names: Vec<&str> =
-                    failed_hooks.iter().map(|(name, _)| name.as_str()).collect();
+                let names: Vec<&str> = failed_hooks.iter().map(|(name, _)| name.as_str()).collect();
                 let message = if names.is_empty() {
                     "git hook rejected commit".to_owned()
                 } else {
@@ -252,7 +254,10 @@ impl GitWriteEngine for GitCliWriteEngine {
         on_event: &mut dyn FnMut(WriteEvent),
     ) -> Result<WriteOutcome, WriteError> {
         match op {
-            WriteOp::Commit { message_file, allow_empty } => {
+            WriteOp::Commit {
+                message_file,
+                allow_empty,
+            } => {
                 let argv = commit_argv_for(&self.repo, &message_file, false, allow_empty);
                 on_event(WriteEvent::Command { argv: argv.clone() });
                 let started = Instant::now();
@@ -268,7 +273,10 @@ impl GitWriteEngine for GitCliWriteEngine {
                     exit_code: None,
                     stderr: String::new(),
                 })?;
-                Ok(WriteOutcome { new_head: Some(oid), stdout })
+                Ok(WriteOutcome {
+                    new_head: Some(oid),
+                    stdout,
+                })
             }
             other => Err(WriteError {
                 kind: WriteErrorKind::Other,
@@ -287,8 +295,16 @@ impl GitWriteEngine for GitCliWriteEngine {
 
     fn plan(&self, op: &WriteOp) -> Vec<Vec<String>> {
         match op {
-            WriteOp::Commit { message_file, allow_empty } => {
-                vec![commit_argv_for(&self.repo, message_file, false, *allow_empty)]
+            WriteOp::Commit {
+                message_file,
+                allow_empty,
+            } => {
+                vec![commit_argv_for(
+                    &self.repo,
+                    message_file,
+                    false,
+                    *allow_empty,
+                )]
             }
             _ => Vec::new(),
         }

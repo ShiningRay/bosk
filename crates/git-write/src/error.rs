@@ -17,7 +17,10 @@ pub enum CommitError {
     /// 其它失败（无暂存内容、index.lock 冲突、空消息、进程无法启动等）。
     /// `error` 保留映射后的 [`WriteErrorKind`] / stderr / exit_code，`draft`
     /// 仍是用户原稿。
-    Failed { error: Box<WriteError>, draft: String },
+    Failed {
+        error: Box<WriteError>,
+        draft: String,
+    },
 }
 
 impl CommitError {
