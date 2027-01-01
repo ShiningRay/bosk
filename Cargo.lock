@@ -8594,6 +8594,7 @@ dependencies = [
  "serde_json",
  "task-scheduler",
  "viewmodels",
+ "watcher",
 ]
 
 [[package]]
