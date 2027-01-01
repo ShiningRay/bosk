@@ -45,7 +45,7 @@ jobs:
             i=$((i+1))
           done
           exit 1
-EOF
+          EOF
           sed -i '' "s|PLACEHOLDER|$d|g" "$d/askpass.sh"
           chmod +x "$d/askpass.sh"
           (sleep 0.2; printf 'secret\n' > "$d/answer") &
