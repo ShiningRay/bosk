@@ -18,6 +18,7 @@ use gpui_kit::{
     Window, div, px, rgb,
 };
 
+use crate::commit_graph::{CommitGraphSession, SessionEntry, SessionRegistry};
 use crate::panels::install_default_layout;
 use crate::preferences::{SettingsGlobal, open_preferences};
 use crate::state::{LayoutStore, TabState, WorkbenchState};
@@ -79,6 +80,10 @@ pub fn default_repos() -> Vec<PathBuf> {
 struct RepoTab {
     path: PathBuf,
     area: Entity<DockArea>,
+    /// 该标签的 Commit Graph 会话（issue #18）。激活标签时启动后台流式
+    /// 读取；`WorkbenchView` 释放（窗口关闭）时从注册表移除 → 会话 drop
+    /// → 泵任务取消 + 调度器关停（viewmodels drop 语义，无泄漏）。
+    session: Option<std::sync::Arc<CommitGraphSession>>,
     _subscription: Subscription,
 }
 
@@ -172,6 +177,15 @@ impl WorkbenchView {
         view.sync_settings_repo_path(cx);
         // 首次启动即落盘：即使本次会话无任何布局改动，重启也能恢复。
         view.save_now(cx);
+        // 活动标签的 Commit Graph 流式读取随激活启动（issue #18）。
+        view.ensure_active_session_started();
+        // 注册表清理挂到视图释放：窗口关闭 → 会话 drop → 后台任务取消。
+        cx.on_release(|view, cx| {
+            for tab in &view.tabs {
+                SessionRegistry::detach(cx, tab.area.entity_id());
+            }
+        })
+        .detach();
         // 键盘动作入口：初始焦点落在根视图。
         cx.focus_self(window);
         view
@@ -185,6 +199,17 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> RepoTab {
+        // 每仓库标签一个 Commit Graph 会话（issue #18）：打开失败不阻塞
+        // 布局装配，错误经注册表条目透出到面板占位视图。
+        let (session, open_error) = match CommitGraphSession::open(&path) {
+            Ok(session) => (Some(std::sync::Arc::new(session)), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        let entry = SessionEntry {
+            session: session.clone(),
+            error: open_error.clone(),
+        };
+
         let id = format!("workbench-tab-{ix}");
         let (area, _skin) = DockSkin::dock_area(
             id,
@@ -192,6 +217,15 @@ impl WorkbenchView {
             window,
             cx,
         );
+        // bench 模式：会话加载窗口按 --count 覆盖（issue #18 实测口径）。
+        if let Some(session) = &session
+            && cx.has_global::<crate::commit_graph::BenchRun>()
+        {
+            session.set_window_limit(cx.global::<crate::commit_graph::BenchRun>().max_count);
+        }
+        // 面板构建（默认装配或布局恢复）之前挂注册表：CommitListPanel
+        // 按 area 实体 id 取会话。
+        SessionRegistry::attach(cx, area.entity_id(), entry);
 
         let mut restored = false;
         if let Some(tab_state) = state {
@@ -202,6 +236,9 @@ impl WorkbenchView {
         }
         if !restored {
             area.update(cx, |area, cx| install_default_layout(area, window, cx));
+        }
+        if let Some(err) = &open_error {
+            eprintln!("ui-workbench: open repo {} failed: {err}", path.display());
         }
 
         let subscription = cx.subscribe_in(
@@ -217,13 +254,41 @@ impl WorkbenchView {
         RepoTab {
             path,
             area,
+            session,
             _subscription: subscription,
+        }
+    }
+
+    /// 活动标签的 Commit Graph 会话（测试与集成检查用）。
+    pub fn active_session(&self) -> Option<&std::sync::Arc<CommitGraphSession>> {
+        self.tabs.get(self.active).and_then(|tab| tab.session.as_ref())
+    }
+
+    /// 第 `ix` 个标签的 Commit Graph 会话（测试用；None = 打开失败或越界）。
+    pub fn session_at(&self, ix: usize) -> Option<&std::sync::Arc<CommitGraphSession>> {
+        self.tabs.get(ix).and_then(|tab| tab.session.as_ref())
+    }
+
+    /// 活动标签的 Commit Graph 流式读取（幂等；issue #18：标签切到该仓库
+    /// 时启动，先首屏后后台继续）。
+    fn ensure_active_session_started(&mut self) {
+        if let Some(session) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.session.as_ref())
+            && let Err(err) = session.ensure_stream_started()
+        {
+            eprintln!(
+                "ui-workbench: start commit stream for {} failed: {err}",
+                session.repo_path().display()
+            );
         }
     }
 
     fn activate_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.tabs.len() && ix != self.active {
             self.active = ix;
+            self.ensure_active_session_started();
             self.sync_settings_repo_path(cx);
             self.request_save(cx);
             cx.notify();

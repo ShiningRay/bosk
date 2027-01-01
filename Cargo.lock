@@ -8472,9 +8472,12 @@ dependencies = [
 name = "ui-workbench"
 version = "0.1.0"
 dependencies = [
+ "git-engine",
+ "git-graph",
  "gpui-kit",
  "serde",
  "serde_json",
+ "viewmodels",
 ]
 
 [[package]]

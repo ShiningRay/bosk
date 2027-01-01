@@ -1,10 +1,11 @@
 //! ui-workbench：Bosk Phase 1 Workbench 壳层（issue #16）。
 //!
-//! 对后续 issue 的挂载点：
-//! - #17 Sidebar → 左 dock 的 [`panels::SidebarPanel`]
-//! - #18 Commit Graph → 中间 center 区（替换 [`panels::CommitListPanel`] 的占位列表）
-//! - #19 Diff → 底 dock 的 [`panels::DiffPanel`]
-//! - #20 Status → 底 dock 的 [`panels::StatusPanel`]
+//! 面板挂载状态：
+//! - #18 Commit Graph → 中间 center 区（[`commit_graph`]：泳道 + 跳转 +
+//!   viewmodels 流式快照；[`panels::CommitListPanel`] 的内容实现）
+//! - #17 Sidebar → 左 dock 的 [`panels::SidebarPanel`]（占位）
+//! - #19 Diff → 底 dock 的 [`panels::DiffPanel`]（占位）
+//! - #20 Status → 底 dock 的 [`panels::StatusPanel`]（占位）
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
 //!
@@ -14,6 +15,7 @@
 //! notify → 重跑视图构建」，非虚拟大列表会把帧率拖到 12fps（plan.md
 //! §4.3 实测教训）。Code Review 以此为门禁。
 
+pub mod commit_graph;
 pub mod panels;
 pub mod preferences;
 pub mod settings;
@@ -21,6 +23,10 @@ pub mod state;
 pub mod virtual_list;
 pub mod workbench;
 
+pub use commit_graph::{
+    BenchRun, COMMIT_GRAPH_WINDOW, CommitGraphRows, CommitGraphSession, GraphModel, GraphShared,
+    RefRow, SessionEntry, SessionRegistry,
+};
 pub use panels::{
     install_default_layout, register_workbench_panels, CommitListPanel, DiffPanel, SidebarPanel,
     StatusPanel,

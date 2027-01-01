@@ -6,22 +6,24 @@
 //! [`register_workbench_panels`] 的 builder 在恢复时重建——改名即断恢复，
 //! 一经定稿不得更改。
 //!
-//! 后续挂载：#17 Sidebar、#18 Commit Graph、#19 Diff、#20 Status 分别
-//! 替换这四个面板的内容实现；Dock 位置由布局 JSON 决定，不在面板内写死。
+//! 已挂载：#18 Commit Graph（[`CommitListPanel`] →
+//! [`CommitGraphView`]，接 viewmodels `RepoSession`）。后续挂载：
+//! #17 Sidebar、#19 Diff、#20 Status 分别替换其余三个面板的内容实现；
+//! Dock 位置由布局 JSON 决定，不在面板内写死。
 
 use gpui_kit::component::dock::{
     BasePanel, DockArea, DockLayout, DockPlacement, Panel as DockPanel, PanelEvent, panel_handle,
     register_panel,
 };
-use gpui_kit::component::list::List;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, div, px, rgb,
+    App, AppContext as _, Context, EntityId, EventEmitter, FocusHandle, Focusable,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, div, px,
+    rgb,
 };
 use serde_json::json;
 
-use crate::virtual_list::{PlaceholderRows, virtual_list_state, VirtualListDelegate};
+use crate::commit_graph::{CommitGraphSession, CommitGraphView, SessionEntry, SessionRegistry};
 
 /// 面板名（持久化契约，冻结）。
 pub const SIDEBAR_PANEL: &str = "SidebarPanel";
@@ -32,8 +34,6 @@ pub const STATUS_PANEL: &str = "StatusPanel";
 /// 默认 Dock 布局的区域尺寸（逻辑像素）。
 pub const LEFT_DOCK_SIZE: Pixels = px(260.0);
 pub const BOTTOM_DOCK_SIZE: Pixels = px(220.0);
-/// 占位长列表行数：验证 10,000 行虚拟滚动（§8 R3）。
-pub const PLACEHOLDER_ROW_COUNT: usize = 10_000;
 
 // ---------------------------------------------------------------------------
 // Sidebar（左 dock；#17 将替换内容）
@@ -105,26 +105,82 @@ impl Render for SidebarPanel {
 }
 
 // ---------------------------------------------------------------------------
-// CommitList（center；占位即 10,000 行虚拟列表，#18 Commit Graph 挂载点）
+// CommitList（center；#18：真正的 Commit Graph 视图，接 RepoSession）
 // ---------------------------------------------------------------------------
 
+/// 中心区 Commit Graph 面板（issue #18）。面板名冻结为 `CommitListPanel`
+///（持久化契约）；内容实现见 [`CommitGraphView`]（泳道 + 跳转 + 流式快照）。
 pub struct CommitListPanel {
     focus: FocusHandle,
-    list: Entity<
-        gpui_kit::component::list::ListState<VirtualListDelegate<PlaceholderRows>>,
-    >,
+    graph: Option<CommitGraphView>,
+    /// 无会话时的占位说明（注册表未命中 / 仓库打开失败的透出）。
+    placeholder: SharedString,
 }
 
 impl CommitListPanel {
+    /// 不查注册表的构建（测试与无仓库上下文路径）：占位视图。
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self {
-            focus: cx.focus_handle(),
-            list: virtual_list_state(
-                PlaceholderRows::new(PLACEHOLDER_ROW_COUNT),
-                window,
-                cx,
-            ),
+        Self::with_entry(window, cx, SessionEntry::default())
+    }
+
+    /// 以显式会话构建（测试注入 / 特殊装配路径用）。
+    pub fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: std::sync::Arc<CommitGraphSession>,
+    ) -> Self {
+        Self::with_entry(
+            window,
+            cx,
+            SessionEntry {
+                session: Some(session),
+                error: None,
+            },
+        )
+    }
+
+    /// 面板构建的正式入口：按 DockArea EntityId 从注册表取该标签的会话。
+    /// 两条装配路径都经此收口——
+    /// - 默认布局（`install_default_layout`）：area 实体 id 直查；
+    /// - 布局恢复（`register_workbench_panels` 的 builder）：经
+    ///   `PanelBuildContext::dock_area` 解析 id 后同查。
+    pub fn for_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry(window, cx, entry)
+    }
+
+    fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+        let focus = cx.focus_handle();
+        match entry.session {
+            Some(session) => Self {
+                focus,
+                graph: Some(CommitGraphView::new(session, window, cx)),
+                placeholder: SharedString::from(""),
+            },
+            None => Self {
+                focus,
+                graph: None,
+                placeholder: SharedString::from(entry.error.unwrap_or_else(|| {
+                    "Commit Graph：未连接仓库会话（#18）".to_string()
+                })),
+            },
         }
+    }
+
+    /// Commit Graph 视图（会话已连接时）。
+    pub fn graph_view(&self) -> Option<&CommitGraphView> {
+        self.graph.as_ref()
+    }
+
+    /// Commit Graph 视图（可变；刷新/跳转入口，测试与泵共用）。
+    pub fn graph_view_mut(&mut self) -> Option<&mut CommitGraphView> {
+        self.graph.as_mut()
     }
 }
 
@@ -136,7 +192,11 @@ impl BasePanel for CommitListPanel {
 
 impl DockPanel for CommitListPanel {
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        SharedString::from("Commits · 虚拟列表 10,000 行")
+        if self.graph.is_some() {
+            SharedString::from("Commits · Commit Graph")
+        } else {
+            SharedString::from("Commits · 未连接仓库")
+        }
     }
 }
 
@@ -150,23 +210,20 @@ impl Focusable for CommitListPanel {
 impl Render for CommitListPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        v_flex()
-            .size_full()
-            .text_color(cx.theme().foreground)
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_size(px(11.0))
-                    .text_color(muted)
-                    .child(SharedString::from(format!(
-                        "{PLACEHOLDER_ROW_COUNT} 行占位 · gpui-kit 虚拟 List（#18 Commit Graph 挂载点）"
-                    ))),
-            )
-            .child(
-                // 有约束高度：虚拟化裁剪的前提。
-                div().flex_1().min_h_0().min_w_0().child(List::new(&self.list)),
-            )
+        match self.graph.as_mut() {
+            Some(view) => view.render(cx),
+            None => v_flex()
+                .size_full()
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(self.placeholder.clone()),
+                ),
+        }
     }
 }
 
@@ -309,7 +366,10 @@ pub fn install_default_layout(
     cx: &mut Context<DockArea>,
 ) {
     let sidebar = panel_handle(cx.new(SidebarPanel::new));
-    let commits = panel_handle(cx.new(|cx| CommitListPanel::new(window, cx)));
+    // 面板按 area 实体 id 从注册表取该标签的会话（WorkbenchView::build_tab
+    // 已 attach；直接调用 install_default_layout 的测试路径注册表为空 → 占位）。
+    let area_id = cx.entity().entity_id();
+    let commits = panel_handle(cx.new(|cx| CommitListPanel::for_area(window, cx, Some(area_id))));
     let diff = panel_handle(cx.new(DiffPanel::new));
     let status = panel_handle(cx.new(StatusPanel::new));
 
@@ -343,7 +403,9 @@ pub fn register_workbench_panels(cx: &mut App) {
         panel_handle(cx.new(SidebarPanel::new))
     });
     register_panel(cx, COMMIT_LIST_PANEL, |_ctx, window, cx| {
-        panel_handle(cx.new(|cx| CommitListPanel::new(window, cx)))
+        // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。
+        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
+        panel_handle(cx.new(|cx| CommitListPanel::for_area(window, cx, area_id)))
     });
     register_panel(cx, DIFF_PANEL, |_ctx, _window, cx| {
         panel_handle(cx.new(DiffPanel::new))

@@ -35,6 +35,12 @@ pub trait RowProvider: 'static {
     /// 渲染第 `row` 行；只对可视行被调用。行高必须一致（虚拟 List 的
     /// 固定行高模式），行内元素自带固定高度。
     fn render_row(&mut self, row: usize, cx: &App) -> AnyElement;
+    /// 当前选中行（跳转高亮等）；默认无选择。
+    fn selected_row(&self) -> Option<usize> {
+        None
+    }
+    /// 点击选择回调（委托把 List 的选择写回数据源）；默认忽略。
+    fn on_selected(&mut self, _row: Option<usize>) {}
 }
 
 /// [`RowProvider`] 到 gpui-kit [`ListDelegate`] 的适配器（本模块唯一
@@ -71,11 +77,14 @@ impl<S: RowProvider> ListDelegate for VirtualListDelegate<S> {
         _cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let element = self.source.render_row(ix.row, _cx);
+        // 选择高亮以数据源为准（跳转写入数据源；点击经 on_selected 回写）。
+        let selected = self.source.selected_row() == Some(ix.row);
         Some(
             ListItem::new(gpui_kit::ElementId::Name(SharedString::from(format!(
                 "wl-row-{row}",
                 row = ix.row
             ))))
+            .selected(selected)
             .child(element),
         )
     }
@@ -87,6 +96,7 @@ impl<S: RowProvider> ListDelegate for VirtualListDelegate<S> {
         _cx: &mut Context<ListState<Self>>,
     ) {
         self.selected = ix.map(|ix| ix.row);
+        self.source.on_selected(self.selected);
     }
 }
 
@@ -166,7 +176,6 @@ mod tests {
     fn discipline_threshold_is_documented_and_strict() {
         // 门禁线：超过 100 行必须虚拟化。这里固化常量，防止无意放宽。
         assert_eq!(MAX_NON_VIRTUAL_ROWS, 100);
-        assert!(MAX_NON_VIRTUAL_ROWS > 0);
     }
 
     #[test]
