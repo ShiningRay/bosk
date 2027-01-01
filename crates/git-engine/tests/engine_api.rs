@@ -83,6 +83,47 @@ impl Fixture {
         );
     }
 
+    /// 用一次 `git fast-import` 快速灌入 `count` 个线性提交，供流式取消
+    /// 测试使用足够长的历史，避免快机器上生产线程在 cancel 前就跑完。
+    fn seed_fast_history(&self, count: usize) {
+        use std::io::Write as _;
+        let mut stream = String::new();
+        for i in 1..=count {
+            let ts = 1_700_000_000i64 + i as i64 * 60;
+            let message = format!("c{i}");
+            let content = format!("{i}\n");
+            stream.push_str("commit refs/heads/main\n");
+            stream.push_str(&format!("mark :{i}\n"));
+            stream.push_str(&format!(
+                "author Bosk Test <test@bosk.local> {ts} +0000\n\
+                 committer Bosk Test <test@bosk.local> {ts} +0000\n"
+            ));
+            stream.push_str(&format!("data {}\n{}\n", message.len(), message));
+            stream.push_str("M 100644 inline f.txt\n");
+            stream.push_str(&format!("data {}\n{}", content.len(), content));
+        }
+        let mut child = self
+            .raw(&[])
+            .args(["fast-import", "--quiet"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git fast-import");
+        child
+            .stdin
+            .take()
+            .expect("fast-import stdin")
+            .write_all(stream.as_bytes())
+            .expect("write fast-import stream");
+        let out = child.wait_with_output().expect("wait git fast-import");
+        assert!(
+            out.status.success(),
+            "git fast-import failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     fn raw(&self, envs: &[(&str, &str)]) -> Command {
         let mut c = Command::new("git");
         c.current_dir(&self.path);
@@ -534,10 +575,9 @@ fn since_cutoff_stops_walk_by_time() {
 
 #[test]
 fn explicit_cancel_stops_reader_thread() {
+    const TOTAL: usize = 2000;
     let f = Fixture::new("cancel");
-    for n in 1..=60 {
-        f.commit_empty(n, &format!("c{n}"));
-    }
+    f.seed_fast_history(TOTAL);
     let engine = f.engine();
     let stream = engine
         .stream_commits(CommitQuery {
@@ -546,6 +586,9 @@ fn explicit_cancel_stops_reader_thread() {
             ..Default::default()
         })
         .expect("stream");
+    // 立即取消：生产端不可能在取消前跑完 2000 条历史，取消后读取线程
+    // 必须在下一个提交边界停止（避免快机器上的时序竞争）。
+    stream.cancel();
     let mut rows_total = 0usize;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -556,24 +599,29 @@ fn explicit_cancel_stops_reader_thread() {
             }
             DrainEvent::Done { .. } => {}
         });
-        if rows_total >= 5 {
-            break;
-        }
         match outcome {
             DrainOutcome::Finished => break,
-            DrainOutcome::Failed(msg) => panic!("failed: {msg}"),
+            DrainOutcome::Failed(msg) => {
+                assert!(
+                    msg.contains("Cancelled"),
+                    "取消后应以 Cancelled 收尾，得到：{msg}"
+                );
+                break;
+            }
             DrainOutcome::Pending => {
                 assert!(Instant::now() < deadline, "timeout");
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
     }
-    stream.cancel();
     assert!(
         stream.wait_stopped(Duration::from_secs(10)),
         "cancel 后读取线程应在超时前退出"
     );
-    assert!(rows_total < 60, "取消时不应已读完全部（got {rows_total}）");
+    assert!(
+        rows_total < TOTAL,
+        "取消时不应已读完全部（got {rows_total}/{TOTAL}）"
+    );
 }
 
 #[test]

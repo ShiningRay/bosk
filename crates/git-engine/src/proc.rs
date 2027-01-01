@@ -99,9 +99,20 @@ impl TreeGuard {
             }
         }
         #[cfg(not(windows))]
-        let _ = child.kill();
-        #[cfg(not(windows))]
-        let _ = child.wait();
+        {
+            // Unix：子进程是进程组组长（spawn_contained 里 process_group(0)），
+            // 组 kill 才能带走 git-remote-http 等孙进程；否则孙进程仍持有
+            // stdout/stderr 管道，读取线程收不到 EOF 会一直阻塞 join。
+            let pid = child.id().to_string();
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(format!("-{pid}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
