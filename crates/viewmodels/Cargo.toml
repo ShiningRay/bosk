@@ -1,0 +1,19 @@
+# ViewModel / Session 层（docs/plan.md §6.1「ViewModel / Session Layer」、§6.3，
+# GitHub issue #15）：RepoSession / CommitListModel / DiffModel。
+# UI 无关（不依赖 gpui）：纯数据 + 回调层，GPUI Entity 由上层 crate 包装。
+[package]
+name = "viewmodels"
+description = "Bosk Phase 1 ViewModel/Session layer: immutable snapshots + revision counters + rate-limited notify (RepoSession / CommitListModel / DiffModel; docs/plan.md §6.1, issue #15)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 零第三方依赖（docs/plan.md §6.3 依赖纪律）：只用同仓 path 依赖，
+# 因此也无需任何 `=` 精确锁定的外部版本。
+[dependencies]
+git-engine = { path = "../git-engine" }
+task-scheduler = { path = "../task-scheduler" }
+
+[dev-dependencies]
+# （无：测试全部使用 std + 真实 git CLI 建临时仓库 + 真实 gix 引擎，不引入 mock。）
