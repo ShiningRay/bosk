@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 
 use crate::panels::install_default_layout;
+use crate::preferences::{SettingsGlobal, open_preferences};
 use crate::state::{LayoutStore, TabState, WorkbenchState};
 
 pub const WINDOW_TITLE: &str = "Bosk Phase 1 Workbench";
@@ -31,6 +32,7 @@ gpui_kit::actions!(
         ActivateRepoTab1, ActivateRepoTab2, ActivateRepoTab3, ActivateRepoTab4,
         ActivateRepoTab5, ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8,
         ActivateRepoTab9,
+        OpenPreferences,
     ]
 );
 
@@ -51,6 +53,14 @@ pub fn tab_action_bindings() -> Vec<KeyBinding> {
         4 => ActivateRepoTab4, 5 => ActivateRepoTab5, 6 => ActivateRepoTab6,
         7 => ActivateRepoTab7, 8 => ActivateRepoTab8, 9 => ActivateRepoTab9,
     }
+}
+
+/// Preferences 快捷键（Ctrl + Cmd 双绑；macOS 惯例 Cmd+,）。
+pub fn preferences_key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-,", OpenPreferences, None),
+        KeyBinding::new("cmd-,", OpenPreferences, None),
+    ]
 }
 
 /// 没有可用仓库时的默认打开列表（存在性过滤后取第一个）。
@@ -90,6 +100,9 @@ pub struct WorkbenchView {
     tabs: Vec<RepoTab>,
     active: usize,
     save_pending: bool,
+    /// 本会话内 Preferences 被打开的次数（测试锚定快捷键派发；
+    /// 面板重复打开由对话框层管理，这里只计数）。
+    pub preferences_opens: usize,
     /// 根视图焦点：Ctrl/Cmd+1..9 的动作从焦点沿祖先链冒泡，必须先落到
     /// 本视图焦点（根 div track_focus 同一把手），键盘切签才能命中根容器。
     focus: FocusHandle,
@@ -145,6 +158,7 @@ impl WorkbenchView {
             tabs: Vec::new(),
             active: 0,
             save_pending: false,
+            preferences_opens: 0,
             focus: cx.focus_handle(),
         };
         for (ix, (path, tab_state)) in entries.into_iter().enumerate() {
@@ -154,6 +168,8 @@ impl WorkbenchView {
         if let Some(state) = saved.as_ref() {
             view.active = state.clamped_active().min(view.tabs.len().saturating_sub(1));
         }
+        // 活动仓库同步进设置层（仓库级覆盖的读取目标）。
+        view.sync_settings_repo_path(cx);
         // 首次启动即落盘：即使本次会话无任何布局改动，重启也能恢复。
         view.save_now(cx);
         // 键盘动作入口：初始焦点落在根视图。
@@ -208,8 +224,21 @@ impl WorkbenchView {
     fn activate_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.tabs.len() && ix != self.active {
             self.active = ix;
+            self.sync_settings_repo_path(cx);
             self.request_save(cx);
             cx.notify();
+        }
+    }
+
+    /// 让设置层的仓库级覆盖跟随活动标签（Repository 页签的语义）。
+    fn sync_settings_repo_path(&self, cx: &mut Context<Self>) {
+        if !cx.has_global::<SettingsGlobal>() {
+            return;
+        }
+        let repo_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
+        let result = cx.global_mut::<SettingsGlobal>().store.set_repo_path(repo_path);
+        if let Err(err) = result {
+            eprintln!("ui-workbench: load repo settings failed: {err}");
         }
     }
 
@@ -286,6 +315,22 @@ impl WorkbenchView {
             .child(div().flex_1())
             .child(
                 div()
+                    .id(ElementId::Name("open-preferences".into()))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted_foreground)
+                    .hover(|el| {
+                        el.bg(rgb(0x1f2937)).text_color(rgb(0xdde6f0))
+                    })
+                    .on_click(cx.listener(move |_this, _ev, window, cx| {
+                        open_preferences(window, cx)
+                    }))
+                    .child("Preferences (Ctrl+,)"),
+            )
+            .child(
+                div()
                     .px_2()
                     .text_size(px(11.0))
                     .text_color(theme.muted_foreground)
@@ -329,6 +374,12 @@ impl gpui_kit::Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &ActivateRepoTab7, _, cx| this.activate_tab(6, cx)))
             .on_action(cx.listener(|this, _: &ActivateRepoTab8, _, cx| this.activate_tab(7, cx)))
             .on_action(cx.listener(|this, _: &ActivateRepoTab9, _, cx| this.activate_tab(8, cx)))
+            // Cmd/Ctrl+, → Preferences（对话框经 window.open_dialog 打开）。
+            .on_action(cx.listener(|this, _: &OpenPreferences, window, cx| {
+                this.preferences_opens += 1;
+                cx.notify();
+                open_preferences(window, cx)
+            }))
             .child(self.render_tab_bar(cx))
             .child(active_area.unwrap_or_else(|| div().flex_1()))
     }
