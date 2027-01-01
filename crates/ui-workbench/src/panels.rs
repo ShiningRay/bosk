@@ -6,10 +6,11 @@
 //! [`register_workbench_panels`] 的 builder 在恢复时重建——改名即断恢复，
 //! 一经定稿不得更改。
 //!
-//! 已挂载：#18 Commit Graph（[`CommitListPanel`] →
-//! [`CommitGraphView`]，接 viewmodels `RepoSession`）。后续挂载：
-//! #17 Sidebar、#19 Diff、#20 Status 分别替换其余三个面板的内容实现；
-//! Dock 位置由布局 JSON 决定，不在面板内写死。
+//! 已挂载：#18 Commit Graph（[`CommitListPanel`] → [`CommitGraphView`]，接
+//! viewmodels `RepoSession`）、#17 Sidebar（[`SidebarView`]，refs 分组树 +
+//! 虚拟 Tree + 过滤 + 右键菜单骨架 + 跳转 Commit Graph）、#19 Diff
+//! ([`DiffPanel`])。后续挂载：#20 Status 替换底 dock 占位；Dock 位置由
+//! 布局 JSON 决定，不在面板内写死。
 
 use gpui_kit::component::dock::{
     BasePanel, DockArea, DockLayout, DockPlacement, Panel as DockPanel, PanelEvent, panel_handle,
@@ -24,6 +25,7 @@ use serde_json::json;
 
 use crate::commit_graph::{CommitGraphSession, CommitGraphView, SessionEntry, SessionRegistry};
 use crate::diff_view::DiffPanelView;
+use crate::sidebar::SidebarView;
 
 /// 面板名（持久化契约，冻结）。
 pub const SIDEBAR_PANEL: &str = "SidebarPanel";
@@ -36,18 +38,75 @@ pub const LEFT_DOCK_SIZE: Pixels = px(260.0);
 pub const BOTTOM_DOCK_SIZE: Pixels = px(220.0);
 
 // ---------------------------------------------------------------------------
-// Sidebar（左 dock；#17 将替换内容）
+// Sidebar（左 dock；#17：分支 / 远程 / 标签树）
 // ---------------------------------------------------------------------------
 
 pub struct SidebarPanel {
     focus: FocusHandle,
+    view: Option<SidebarView>,
+    /// 无会话时的占位说明（注册表未命中 / 仓库打开失败的透出）。
+    placeholder: SharedString,
 }
 
 impl SidebarPanel {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        Self {
-            focus: cx.focus_handle(),
+    /// 面板构建的正式入口：按 DockArea EntityId 从注册表取该标签的会话
+    /// （与 [`CommitListPanel::for_area`] 同一装配纪律）。
+    pub fn for_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry(window, cx, entry)
+    }
+
+    /// 以显式会话构建（测试注入 / 特殊装配路径用）。
+    pub fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: std::sync::Arc<CommitGraphSession>,
+    ) -> Self {
+        Self::with_entry(
+            window,
+            cx,
+            SessionEntry {
+                session: Some(session),
+                error: None,
+                diff: None,
+            },
+        )
+    }
+
+    fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+        let focus = cx.focus_handle();
+        match entry.session {
+            Some(session) => Self {
+                focus,
+                view: Some(SidebarView::new(session, window, cx)),
+                placeholder: SharedString::from(""),
+            },
+            None => Self {
+                focus,
+                view: None,
+                placeholder: SharedString::from(
+                    entry
+                        .error
+                        .unwrap_or_else(|| "Sidebar：未连接仓库会话（#17）".to_string()),
+                ),
+            },
         }
+    }
+
+    /// Sidebar 视图（会话已连接时）。
+    pub fn sidebar_view(&self) -> Option<&SidebarView> {
+        self.view.as_ref()
+    }
+
+    /// Sidebar 视图（可变；刷新/过滤/跳转入口，测试与泵共用）。
+    pub fn sidebar_view_mut(&mut self) -> Option<&mut SidebarView> {
+        self.view.as_mut()
     }
 }
 
@@ -59,7 +118,11 @@ impl BasePanel for SidebarPanel {
 
 impl DockPanel for SidebarPanel {
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        SharedString::from("Sidebar · 仓库占位")
+        if self.view.is_some() {
+            SharedString::from("Sidebar · 分支 / 远程 / 标签")
+        } else {
+            SharedString::from("Sidebar · 未连接仓库")
+        }
     }
 }
 
@@ -73,34 +136,20 @@ impl Focusable for SidebarPanel {
 impl Render for SidebarPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let branches = ["main", "phase1/workbench-shell", "origin/main", "v0.1.0"];
-        let mut col = v_flex().size_full().gap_1().p_2().text_size(px(12.0));
-        col = col.child(
-            div()
-                .text_color(muted)
-                .text_size(px(11.0))
-                .child("分支 / 引用占位（#17 Sidebar 挂载点）"),
-        );
-        for b in branches {
-            col = col.child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(SharedString::from(b)),
-            );
+        match self.view.as_mut() {
+            Some(view) => view.render(cx),
+            None => v_flex()
+                .size_full()
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(self.placeholder.clone()),
+                ),
         }
-        col = col.child(
-            div()
-                .mt_2()
-                .text_color(muted)
-                .text_size(px(11.0))
-                .child("≤100 行静态列表允许非虚拟容器"),
-        );
-        col
     }
 }
 
@@ -426,10 +475,10 @@ pub fn install_default_layout(
     window: &mut Window,
     cx: &mut Context<DockArea>,
 ) {
-    let sidebar = panel_handle(cx.new(SidebarPanel::new));
     // 面板按 area 实体 id 从注册表取该标签的会话（WorkbenchView::build_tab
     // 已 attach；直接调用 install_default_layout 的测试路径注册表为空 → 占位）。
     let area_id = cx.entity().entity_id();
+    let sidebar = panel_handle(cx.new(|cx| SidebarPanel::for_area(window, cx, Some(area_id))));
     let commits = panel_handle(cx.new(|cx| CommitListPanel::for_area(window, cx, Some(area_id))));
     let diff = panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, Some(area_id))));
     let status = panel_handle(cx.new(StatusPanel::new));
@@ -460,8 +509,10 @@ pub fn install_default_layout(
 /// 注册四个面板的恢复 builder。必须在任何 `DockArea::load` 之前调用
 /// （进程内一次即可，builder 注册进全局 PanelRegistry）。
 pub fn register_workbench_panels(cx: &mut App) {
-    register_panel(cx, SIDEBAR_PANEL, |_ctx, _window, cx| {
-        panel_handle(cx.new(SidebarPanel::new))
+    register_panel(cx, SIDEBAR_PANEL, |_ctx, window, cx| {
+        // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。
+        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
+        panel_handle(cx.new(|cx| SidebarPanel::for_area(window, cx, area_id)))
     });
     register_panel(cx, COMMIT_LIST_PANEL, |_ctx, window, cx| {
         // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。

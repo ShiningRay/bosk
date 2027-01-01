@@ -4,7 +4,7 @@
 //! 用法：
 //! ```text
 //! ui-workbench [--state-dir <dir>] [--bench [--count N] [--repo <path>]]
-//!              [--diff-bench] [repo1 repo2 ...]
+//!              [--diff-bench] [--sidebar-bench] [repo1 repo2 ...]
 //! ```
 //! - 位置参数：要打开的仓库路径（可多个，一个仓库一个标签）；
 //! - `--state-dir <dir>`：布局 JSON 存放目录（默认平台应用数据目录下的
@@ -19,16 +19,20 @@
 //!   DIFFBENCH 行打印到 stdout；测量方法见 diff_view 模块文档（选择时刻
 //!   Instant 锚点 → 载荷应用 → on_next_frame 首帧；滚动为逐帧
 //!   scroll_to_line 连续脚本，帧间隔取差值）。
+//! - `--sidebar-bench`：issue #17 大数据量实测模式——临时夹具仓库
+//!   （5,000 refs：2,500 本地分支 + 1,500 远程分支/3 remote + 1,000 标签 +
+//!   annotated tag），脚本化展开全部分组 → 虚拟 Tree 滚动采帧 → 过滤/清空
+//!   计时；SIDEBARBENCH 行打印到 stdout，报告后 2.5s 自动关窗。
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use git_engine::Oid;
 use gpui_kit::{AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
 use ui_workbench::{
     BenchRun, COMMIT_GRAPH_WINDOW, DiffBenchRun, LayoutStore, SettingsGlobal, SettingsStore,
-    WINDOW_TITLE, WorkbenchView, default_state_dir, preferences_key_bindings,
+    SidebarBenchRun, WINDOW_TITLE, WorkbenchView, default_state_dir, preferences_key_bindings,
     register_workbench_panels, tab_action_bindings,
 };
 
@@ -42,6 +46,7 @@ struct Cli {
     bench_count: usize,
     bench_repo: Option<PathBuf>,
     diff_bench: bool,
+    sidebar_bench: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -52,6 +57,7 @@ fn parse_cli() -> Cli {
         bench_count: COMMIT_GRAPH_WINDOW,
         bench_repo: None,
         diff_bench: false,
+        sidebar_bench: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -73,10 +79,106 @@ fn parse_cli() -> Cli {
                 }
             }
             "--diff-bench" => cli.diff_bench = true,
+            "--sidebar-bench" => cli.sidebar_bench = true,
             other => cli.repos.push(PathBuf::from(other)),
         }
     }
     cli
+}
+
+// ---------------------------------------------------------------------------
+// --sidebar-bench 夹具仓库（issue #17：5,000 refs 真实 git refs，非 mock）
+// ---------------------------------------------------------------------------
+
+/// 侧栏 bench 夹具：临时仓库 + 5,001 refs（2,500 本地分支 + 1,500 远程分支
+/// 分布在 origin/upstream/fork + 1,000 轻量标签 + 1 个 annotated tag）。
+fn build_sidebar_bench_fixture() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "bosk-sidebar-bench-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create sidebar bench repo dir");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("spawn git in sidebar fixture");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let git_in = |args: &[&str], input: &str| {
+        use std::io::Write as _;
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git --stdin in sidebar fixture");
+        child
+            .stdin
+            .take()
+            .expect("git stdin")
+            .write_all(input.as_bytes())
+            .expect("write git stdin");
+        let out = child.wait_with_output().expect("wait git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "bench@bosk.local"]);
+    git(&["config", "user.name", "Bosk Sidebar Bench"]);
+    git(&["config", "core.autocrlf", "false"]);
+    std::fs::write(dir.join("README.md"), "# sidebar bench fixture\n").expect("write readme");
+    git(&["add", "."]);
+    git(&["commit", "-m", "base commit", "-q"]);
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("rev-parse HEAD");
+    let head = String::from_utf8(out.stdout)
+        .expect("utf8 rev-parse")
+        .trim()
+        .to_string();
+
+    const LOCAL: usize = 2_500;
+    const REMOTE: usize = 1_500;
+    const TAGS: usize = 1_000;
+    let mut input = String::with_capacity((LOCAL + REMOTE + TAGS) * 72);
+    for i in 0..LOCAL {
+        input.push_str(&format!("create refs/heads/branch-{i:04} {head}\n"));
+    }
+    for i in 0..REMOTE {
+        let remote = ["origin", "upstream", "fork"][i % 3];
+        input.push_str(&format!(
+            "create refs/remotes/{remote}/feature-{i:04} {head}\n"
+        ));
+    }
+    for i in 0..TAGS {
+        input.push_str(&format!("create refs/tags/v1.0.{i:04} {head}\n"));
+    }
+    git_in(&["update-ref", "--stdin"], &input);
+    git(&["tag", "-a", "-m", "annotated bench tag", "v9.0.0", "HEAD"]);
+    println!(
+        "SIDEBARBENCH fixture ready repo={} refs={} (local={LOCAL} remote={REMOTE} tags={TAGS}+1 annotated)",
+        dir.display(),
+        LOCAL + REMOTE + TAGS + 1
+    );
+    dir
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +280,11 @@ fn main() {
     } else {
         None
     };
+    let sidebar_bench_fixture = if cli.sidebar_bench {
+        Some(build_sidebar_bench_fixture())
+    } else {
+        None
+    };
     if diff_bench_fixture.is_some() {
         println!(
             "DIFFBENCH fixture built in {:.1}s",
@@ -185,7 +292,9 @@ fn main() {
         );
     }
     let bench_repo = cli.bench_repo.clone().unwrap_or_else(|| PathBuf::from(BENCH_DEFAULT_REPO));
-    let repos = if let Some((dir, ..)) = &diff_bench_fixture {
+    let repos = if let Some(dir) = &sidebar_bench_fixture {
+        vec![dir.clone()]
+    } else if let Some((dir, ..)) = &diff_bench_fixture {
         // diff bench：单仓库标签（夹具仓库）。
         vec![dir.clone()]
     } else if cli.bench {
@@ -199,7 +308,7 @@ fn main() {
         // 拿不到应用数据目录时退回临时目录，保持持久化可用、可观察。
         // bench 默认用一次性临时目录：不读用户已存布局（保证默认装配），
         // 也不污染真实布局文件。
-        None if cli.bench || cli.diff_bench => std::env::temp_dir().join(format!(
+        None if cli.bench || cli.diff_bench || cli.sidebar_bench => std::env::temp_dir().join(format!(
             "bosk-workbench-bench-{}",
             std::process::id()
         )),
@@ -225,15 +334,16 @@ fn main() {
     if !settings_store.resolve().general.remember_tabs {
         saved = None;
     }
-    if cli.bench || cli.diff_bench {
+    if cli.bench || cli.diff_bench || cli.sidebar_bench {
         saved = None; // bench 永远默认装配
     }
     println!(
-        "ui-workbench: repos={:?} state_dir={} bench={} diff_bench={} bench_count={}",
+        "ui-workbench: repos={:?} state_dir={} bench={} diff_bench={} sidebar_bench={} bench_count={}",
         repos,
         layout_store.dir().display(),
         cli.bench,
         cli.diff_bench,
+        cli.sidebar_bench,
         cli.bench_count,
     );
 
@@ -257,6 +367,11 @@ fn main() {
             }
             if let Some(run) = diff_bench_run {
                 cx.set_global(run);
+            }
+            if cli.sidebar_bench {
+                cx.set_global(SidebarBenchRun {
+                    filter_query: "branch-125".to_string(),
+                });
             }
 
             let options = WindowOptions {

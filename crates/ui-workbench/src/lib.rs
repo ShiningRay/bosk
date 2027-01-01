@@ -5,7 +5,9 @@
 //!   viewmodels 流式快照；[`panels::CommitListPanel`] 的内容实现）
 //! - #19 Diff → 底 dock 的 [`panels::DiffPanel`]（[`diff_view`]：
 //!   只读 Diff 视图 + 文件列表联动 + LatestSlot 取消旧任务 + 大 diff 降级）
-//! - #17 Sidebar → 左 dock 的 [`panels::SidebarPanel`]（占位）
+//! - #17 Sidebar → 左 dock 的 [`panels::SidebarPanel`]（[`sidebar`]：
+//!   分支/远程/标签分组树 + 虚拟 Tree + 过滤搜索 + 右键菜单骨架 +
+//!   Commit Graph 跳转联动）
 //! - #20 Status → 底 dock 的 [`panels::StatusPanel`]（占位）
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
@@ -21,13 +23,14 @@ pub mod diff_view;
 pub mod panels;
 pub mod preferences;
 pub mod settings;
+pub mod sidebar;
 pub mod state;
 pub mod virtual_list;
 pub mod workbench;
 
 pub use commit_graph::{
     BenchRun, COMMIT_GRAPH_WINDOW, CommitGraphRows, CommitGraphSession, GraphModel, GraphShared,
-    RefRow, SessionEntry, SessionRegistry,
+    JumpHub, JumpRequest, RefRow, RefsHub, RefsSnapshot, SessionEntry, SessionRegistry,
 };
 pub use diff_view::{
     AppDiff, ChangedFile, CommitSelection, DiffBenchRun, DiffBridge, DiffPanelView,
@@ -39,6 +42,10 @@ pub use diff_view::{
 pub use panels::{
     install_default_layout, register_workbench_panels, CommitListPanel, DiffPanel, SidebarPanel,
     StatusPanel,
+};
+pub use sidebar::{
+    LOCAL_GROUP_ID, REMOTES_GROUP_ID, RefLeaf, RemoteGroup, SIDEBAR_ROW_HEIGHT, SidebarBenchRun,
+    SidebarTreeData, SidebarView, TAGS_GROUP_ID, leaf_id, remote_group_id,
 };
 pub use state::{LayoutStore, TabState, WorkbenchState, STATE_VERSION, default_state_dir};
 pub use preferences::{SettingsGlobal, open_preferences, preferences_pages};

@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use git_engine::{CommitQuery, CommitRow, GitEngine, Oid, RefKind};
+use git_engine::{CommitQuery, CommitRow, GitEngine, Oid, RefInfo, RefKind};
 use git_graph::{GraphBuilder, LaneRow};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListState};
@@ -347,6 +347,127 @@ impl GraphShared {
 }
 
 // ---------------------------------------------------------------------------
+// 跨面板通道（Sidebar → Commit Graph 跳转 / Sidebar refs 快照）
+// ---------------------------------------------------------------------------
+
+/// Sidebar 发起的跳转请求（Commit Graph 泵消费一条）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpRequest {
+    /// 单调递增代数（泵去重）。
+    pub generation: u64,
+    /// ref 短名（本地分支 / 远程分支 / 标签）。
+    pub name: String,
+    pub kind: RefKind,
+    /// 解析后的提交（annotated tag 为 peeled 指向的 commit）。
+    pub oid: Oid,
+}
+
+#[derive(Debug, Default)]
+struct JumpInner {
+    generation: u64,
+    latest: Option<JumpRequest>,
+}
+
+/// 跳转广播桥（一个仓库标签一份；无 GPUI 实体依赖，跨面板解耦）。
+#[derive(Clone, Debug, Default)]
+pub struct JumpHub(Arc<Mutex<JumpInner>>);
+
+impl JumpHub {
+    /// 发布一次跳转请求（Sidebar 行点击 / 右键菜单）。
+    pub fn request(&self, name: impl Into<String>, kind: RefKind, oid: Oid) -> u64 {
+        let mut inner = self.0.lock().expect("jump hub mutex poisoned");
+        inner.generation += 1;
+        inner.latest = Some(JumpRequest {
+            generation: inner.generation,
+            name: name.into(),
+            kind,
+            oid,
+        });
+        inner.generation
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0.lock().expect("jump hub mutex poisoned").generation
+    }
+
+    /// 取走比 `last_seen` 新的跳转请求（有则回填 `last_seen`）。
+    pub fn take_if_newer(&self, last_seen: &mut u64) -> Option<JumpRequest> {
+        let inner = self.0.lock().expect("jump hub mutex poisoned");
+        if inner.generation > *last_seen {
+            *last_seen = inner.generation;
+            inner.latest.clone()
+        } else {
+            None
+        }
+    }
+}
+
+/// refs 列表快照（后台线程加载；Sidebar 数据源）。
+#[derive(Clone, Debug, Default)]
+pub struct RefsSnapshot {
+    /// 单调递增 revision（开始加载 / 加载完成各推进一次）。
+    pub revision: u64,
+    pub refs: Option<Arc<Vec<RefInfo>>>,
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
+#[derive(Default)]
+struct RefsInner {
+    revision: u64,
+    refs: Option<Arc<Vec<RefInfo>>>,
+    error: Option<String>,
+    loading: bool,
+    in_flight: bool,
+}
+
+/// refs 后台加载状态（一个仓库标签一份；并发刷新合并为一次）。
+#[derive(Default)]
+pub struct RefsHub {
+    inner: Mutex<RefsInner>,
+}
+
+impl RefsHub {
+    fn begin(&self) -> bool {
+        let mut inner = self.inner.lock().expect("refs hub mutex poisoned");
+        if inner.in_flight {
+            return false;
+        }
+        inner.in_flight = true;
+        inner.loading = true;
+        inner.error = None;
+        inner.revision += 1;
+        true
+    }
+
+    fn finish(&self, result: Result<Vec<RefInfo>, String>) {
+        let mut inner = self.inner.lock().expect("refs hub mutex poisoned");
+        inner.in_flight = false;
+        inner.loading = false;
+        match result {
+            Ok(refs) => {
+                inner.refs = Some(Arc::new(refs));
+                inner.error = None;
+            }
+            Err(err) => {
+                inner.error = Some(err);
+            }
+        }
+        inner.revision += 1;
+    }
+
+    pub fn snapshot(&self) -> RefsSnapshot {
+        let inner = self.inner.lock().expect("refs hub mutex poisoned");
+        RefsSnapshot {
+            revision: inner.revision,
+            refs: inner.refs.clone(),
+            error: inner.error.clone(),
+            loading: inner.loading,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 每仓库会话
 // ---------------------------------------------------------------------------
 
@@ -362,6 +483,10 @@ pub struct CommitGraphSession {
     window_limit: std::sync::atomic::AtomicUsize,
     /// 启动失败的错误消息（状态栏透出；None = 正常）。
     stream_error: Mutex<Option<String>>,
+    /// Sidebar → Commit Graph 跳转通道（issue #17）。
+    jump: JumpHub,
+    /// Sidebar refs 后台加载状态（issue #17）。
+    refs: Arc<RefsHub>,
 }
 
 impl CommitGraphSession {
@@ -375,6 +500,8 @@ impl CommitGraphSession {
             stream_started: AtomicBool::new(false),
             window_limit: std::sync::atomic::AtomicUsize::new(COMMIT_GRAPH_WINDOW),
             stream_error: Mutex::new(None),
+            jump: JumpHub::default(),
+            refs: Arc::new(RefsHub::default()),
         })
     }
 
@@ -387,6 +514,8 @@ impl CommitGraphSession {
             stream_started: AtomicBool::new(false),
             window_limit: std::sync::atomic::AtomicUsize::new(COMMIT_GRAPH_WINDOW),
             stream_error: Mutex::new(None),
+            jump: JumpHub::default(),
+            refs: Arc::new(RefsHub::default()),
         }
     }
 
@@ -447,6 +576,48 @@ impl CommitGraphSession {
     /// 订阅限频变更通知（channel 由主线程泵排空；句柄 drop 即退订）。
     pub fn subscribe_channel(&self) -> (Receiver<ChangeNotice>, viewmodels::Subscription) {
         self.session.subscribe_channel()
+    }
+
+    /// Sidebar 跳转通道（Commit Graph 泵消费）。
+    pub fn jump_hub(&self) -> &JumpHub {
+        &self.jump
+    }
+
+    /// 发布一次侧栏跳转请求（Sidebar 行点击 / 右键菜单共用）。
+    pub fn request_jump(&self, name: impl Into<String>, kind: RefKind, oid: Oid) -> u64 {
+        self.jump.request(name, kind, oid)
+    }
+
+    /// 取走尚未消费的跳转请求（Commit Graph 泵去重）。
+    pub fn take_jump(&self, last_seen: &mut u64) -> Option<JumpRequest> {
+        self.jump.take_if_newer(last_seen)
+    }
+
+    /// refs 列表快照（Sidebar 数据源；无主线程 IO）。
+    pub fn refs_snapshot(&self) -> RefsSnapshot {
+        self.refs.snapshot()
+    }
+
+    /// 触发一次后台 refs 刷新（切标签 / 手动刷新 / watcher 钩子共用）。
+    ///
+    /// 后台线程调用 `GitEngine::list_refs()`，完成后写入 [`RefsHub`]；
+    /// 已有请求在飞时合并为一次并返回 `false`。
+    pub fn refresh_refs(&self) -> bool {
+        if !self.refs.begin() {
+            return false;
+        }
+        let engine = Arc::clone(self.session.engine());
+        let refs = Arc::clone(&self.refs);
+        let spawned = std::thread::Builder::new()
+            .name("bosk-sidebar-refs".into())
+            .spawn(move || {
+                let result = engine.list_refs().map_err(|err| err.to_string());
+                refs.finish(result);
+            });
+        if let Err(err) = spawned {
+            self.refs.finish(Err(format!("无法启动 refs 加载线程：{err}")));
+        }
+        true
     }
 }
 
@@ -758,6 +929,8 @@ pub struct CommitGraphView {
     notice_rx: Receiver<ChangeNotice>,
     /// Diff 桥选中广播（issue #19；跳转选中时发布）。
     hub: SelectionHub,
+    /// Sidebar 跳转请求已消费的代数（issue #17；泵去重）。
+    jump_seen: u64,
     /// viewmodels 订阅句柄（drop 即退订）。
     _notice_subscription: viewmodels::Subscription,
     /// GPUI 订阅句柄（跳转输入的 PressEnter）。
@@ -802,6 +975,7 @@ impl CommitGraphView {
             session,
             shared,
             hub,
+            jump_seen: 0,
             list,
             input,
             status: SharedString::from("等待流式加载…"),
@@ -822,6 +996,8 @@ impl CommitGraphView {
 
         // 启动主线程通知泵：排空 ChangeNotice → 每批合并只 notify 一次。
         spawn_notice_pump(cx);
+        // Sidebar 跳转泵（issue #17）：消费侧栏请求 → resolve_and_jump / 行跳转。
+        spawn_jump_pump(window, cx);
         view.refresh_status();
         view
     }
@@ -1034,6 +1210,37 @@ impl CommitGraphView {
             .len()
     }
 
+    /// 消费 Sidebar 发来的跳转请求（issue #17）：优先直接命中
+    /// ref 解析出的提交（annotated tag 的 peeled commit）；未在当前加载窗口
+    /// 时退回 #18 的 [`Self::resolve_and_jump`]（背景 `list_refs` 解析 + 状态
+    /// 栏明示窗口外语义）。返回本次是否处理了请求。
+    pub fn apply_pending_jump(&mut self, cx: &mut Context<CommitListPanel>) -> bool {
+        let Some(request) = self.session.take_jump(&mut self.jump_seen) else {
+            return false;
+        };
+        let row = {
+            let shared = self.shared.lock().expect("commit graph shared mutex");
+            shared.graph.hash_to_row().get(&request.oid).copied()
+        };
+        if let Some(row) = row {
+            self.set_notice(format!(
+                "侧栏跳转 {} → {} → 行 {}（{}）",
+                request.name,
+                request.oid.hex_prefix(7),
+                row + 1,
+                match request.kind {
+                    RefKind::LocalBranch => "本地分支",
+                    RefKind::RemoteBranch => "远程分支",
+                    RefKind::Tag => "标签",
+                }
+            ));
+            self.jump_to_row(row, cx);
+        } else {
+            self.resolve_and_jump(&request.name, cx);
+        }
+        true
+    }
+
     fn set_notice(&mut self, message: impl Into<SharedString>) {
         self.notice = Some(message.into());
     }
@@ -1138,6 +1345,32 @@ fn spawn_notice_pump(cx: &mut Context<CommitListPanel>) {
                 PUMP_POLL_IDLE
             };
             cx.background_executor().timer(interval).await;
+        }
+    })
+    .detach();
+}
+
+/// Sidebar → Commit Graph 跳转泵（issue #17）：每 10ms 轮询会话跳转通道，
+/// 处理请求并强制呈现新帧。面板释放（update 失败）即退出。
+fn spawn_jump_pump(window: &Window, cx: &mut Context<CommitListPanel>) {
+    cx.spawn_in(window, async move |this, cx| {
+        loop {
+            let applied = this.update_in(cx, |this, window, cx| {
+                let Some(view) = this.graph_view_mut() else {
+                    return false;
+                };
+                let jumped = view.apply_pending_jump(cx);
+                if jumped {
+                    window.refresh();
+                }
+                jumped
+            });
+            if applied.is_err() {
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
         }
     })
     .detach();

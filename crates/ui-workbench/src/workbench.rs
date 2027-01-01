@@ -179,6 +179,8 @@ impl WorkbenchView {
         view.save_now(cx);
         // 活动标签的 Commit Graph 流式读取随激活启动（issue #18）。
         view.ensure_active_session_started();
+        // 活动标签的 Sidebar refs 刷新（issue #17；切标签时同入口）。
+        view.refresh_active_refs();
         // 注册表清理挂到视图释放：窗口关闭 → 会话 drop → 后台任务取消。
         cx.on_release(|view, cx| {
             for tab in &view.tabs {
@@ -291,10 +293,23 @@ impl WorkbenchView {
         }
     }
 
+    /// 活动标签的 Sidebar refs 刷新（issue #17：切标签/仓库时刷新；
+    /// 后台 `GitEngine::list_refs`，不阻塞 UI）。
+    fn refresh_active_refs(&mut self) {
+        if let Some(session) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.session.as_ref())
+        {
+            session.refresh_refs();
+        }
+    }
+
     fn activate_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.tabs.len() && ix != self.active {
             self.active = ix;
             self.ensure_active_session_started();
+            self.refresh_active_refs();
             self.sync_settings_repo_path(cx);
             self.request_save(cx);
             cx.notify();
