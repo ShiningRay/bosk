@@ -62,10 +62,12 @@ fn bench_100k_dirs_under_5s() {
     assert_eq!(report.repos.len(), 30);
     assert_eq!(report.stats.io_errors, 0);
     assert!(report.repos.iter().all(|repo| repo.name.starts_with('l')));
-    assert!(report.repos.iter().all(|repo| !same_path(
-        &repo.path,
-        &ws.root
-    )));
+    assert!(
+        report
+            .repos
+            .iter()
+            .all(|repo| !same_path(&repo.path, &ws.root))
+    );
     assert!(
         scan_elapsed.as_secs_f64() < 5.0,
         "100k scan took {:.3}s (budget < 5s)",

@@ -99,8 +99,7 @@ pub(crate) fn is_bare_head(head_path: &Path) -> bool {
     if trimmed.starts_with("ref:") {
         return trimmed.len() > 4;
     }
-    (trimmed.len() == 40 || trimmed.len() == 64)
-        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    (trimmed.len() == 40 || trimmed.len() == 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 可选复核 API：当 `.git` 文件指向未知路径而按普通仓库处理时，调用方可在

@@ -92,13 +92,17 @@ fn create_dir_link(target: &Path, link: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         match std::os::windows::fs::symlink_dir(target, link) {
             Ok(()) => Ok(()),
             Err(symlink_err) => {
+                // mklink 是 cmd 内建命令，且 Rust 对 cmd 的逐参数转义会破坏
+                // 路径里的反斜杠（Invalid switch - "\back"），这里整条命令行
+                // 以 raw_arg 原样传入。
+                let cmdline = format!("mklink /J \"{}\" \"{}\"", link.display(), target.display());
                 let output = std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(target)
+                    .arg("/C")
+                    .raw_arg(cmdline)
                     .output()?;
                 if output.status.success() {
                     Ok(())
