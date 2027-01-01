@@ -400,6 +400,7 @@ git-client/
 | ⑧ | 从系统拖拽文件夹到应用上打开（2027-01-01 追加） | §10.10 | **v1.0**（仓库目录直接开标签；非仓库目录交 §10.2 扫描） |
 | ⑨ | 定时更新仓库 + 推送时远端有更新自动 rebase/merge（2027-01-01 追加） | §10.11 | **v1.0**（复用 §10.5 状态机与 §10.4 Operation；定时默认 fetch-only，推送自动同步默认 rebase） |
 | ⑩ | 可配置定时 fetch 远端（2027-01-01 追加） | §10.12 | **v1.0**（先于 §10.11 定时更新仓库落地：先建定时 fetch 调度与配置基础设施） |
+| ⑪ | 设置 / 偏好设置体系（对标主流 Git GUI 竞品设置，2027-01-01 追加） | §10.13 | **v1.0**（配置存储分层 + Preferences 面板 + 竞品设置项落地） |
 
 **术语（全文统一）**：
 - **Workspace**：一个被扫描的根目录（可加载多个）。
@@ -531,6 +532,42 @@ git-client/
 - **结果与反馈**：状态行显示「上次 fetch：时间 / 结果（N 个新提交 / up to date / failed 原因）」；可选系统通知；与 ahead/behind 显示联动。
 - **安全**：仅 fetch；绝不改动工作区/本地分支；凭据走 §6.2 凭据助手（每主机一次弹窗、`GIT_TERMINAL_PROMPT=0`）；绝不 `--no-verify`。
 - **验收**：可注入时钟的定时器测试（间隔调度、stagger、无 remote 跳过、失败退避）；配置读写 roundtrip；真机：配置间隔后在临时仓库/本地 bare 远端上到点自动 fetch，远端引用更新且工作区不变。
+
+### 10.13 设置 / 偏好设置体系（竞品调研，2027-01-01 追加，v1.0）
+
+> 调研对象：Fork、GitKraken Desktop、GitHub Desktop、Sourcetree、Tower、Sublime Merge 的偏好设置（来源见本节末）。
+
+#### 竞品设置项汇总（去重合并）
+
+| 分类 | 竞品典型设置项 | 出处 |
+|---|---|---|
+| 通用 | 自动 fetch 间隔（0–60 min，0=关）、Auto-Prune、默认分支名（main）、默认克隆目录、记住标签页、初始提交数/显示全部提交/懒加载、Windows longpaths 与 AutoCRLF、删除 `.orig`、扩展日志、忘记所有凭据 | GitKraken、Tower、Sublime Merge、GitHub Desktop |
+| Git 身份与配置 | 全局 `user.name`/`user.email` + 仓库级覆盖、提交/标签签名（GPG/SSH）、Git 可执行文件（内置 vs 系统）、Git 命令自定义环境变量、直接编辑 git config | Fork、GitHub Desktop、GitKraken、Sourcetree、Tower |
+| 账户与 Profiles | Profiles（身份/集成/标签按 profile 隔离）、托管平台账号（GitHub/GitLab/Bitbucket/Azure DevOps）、SSH 密钥管理（生成/浏览/使用本机 agent）、忘记凭据 | GitKraken、Fork、GitHub Desktop、Tower |
+| 外部工具 | 外部编辑器、外部 Diff/Merge 工具（内置支持列表 + 自定义命令与参数）、默认终端与自定义终端命令、Custom Commands/Actions（`$SHA`/`$FILE`/`$REPO`/`$BRANCH` 参数 + 快捷键）、AI agent 命令与提示词 | Fork、GitKraken、Sourcetree、Tower |
+| 外观与编辑器 | 主题（浅/深/跟随系统）、日期时间格式、头像显示、提交图元数据、编辑器字体/字号/tab 宽度、语法高亮开关、行号、word wrap、不可见字符、diff inline/side-by-side、提交信息 ruler/spell check | GitKraken、GitHub Desktop、Tower、Sublime Merge |
+| 仓库级 | 仓库身份覆盖、编码、Gitflow、hooks、LFS、submodule 自动更新、检测 submodule 为仓库、扫描深度、忽略规则、隐藏未跟踪文件 | Fork、GitHub Desktop、GitKraken |
+| 确认与安全 | 破坏性操作确认（discard/force push 等）、Confirm Force Push、signoff、Stage checkboxes | GitHub Desktop |
+| 无障碍 | 下划线链接、diff 勾选标记 | GitHub Desktop |
+
+#### Bosk 设置体系设计
+
+- **存储分层**：内置默认 ← 用户设置（应用数据目录 JSON，§10.8）← 仓库级覆盖（`.git/config` 兼容项写 git config；Bosk 专属项存仓库设置文件）；敏感值（API key/token）只进 OS keychain，绝不入 JSON。
+- **设置面板**：`crates/ui-workbench` 的 Preferences（分组页签：General / Git / Accounts & Profiles / External Tools / Appearance / Repository / Advanced），带设置搜索（GitKraken 风格）、每项说明与「恢复默认」；仓库级入口：仓库菜单 → 本仓库设置。
+- **首批落地（v1.0 P1）**：
+  1. 通用：自动 fetch 间隔（接 §10.12/#61）、Auto-Prune、默认分支名、默认克隆目录、记住标签页/布局、删除 `.orig`、显示提交数/懒加载、Windows longpaths/autocrlf、忘记所有凭据
+  2. Git：全局身份 + 仓库级覆盖、提交签名（GPG/SSH）、Git 可执行文件路径、自定义环境变量、git config 编辑
+  3. 外部工具：外部编辑器（#46）、外部 Diff/Merge 工具、默认终端 + 自定义命令、Custom Commands/Actions（`$SHA`/`$FILE`/`$REPO`/`$BRANCH` + 快捷键）
+  4. 外观：主题（#39）、日期格式、diff 字体/tab 宽度/word wrap/行号/语法高亮、diff inline/side-by-side、提交信息 ruler
+  5. 账户 / Profiles（P2）：Profiles、托管平台账号、SSH 密钥管理
+  6. 仓库级：与 §10.8 设置存储、§10.4 批量并发、§10.2 剪枝规则、§10.6/#54 AI 同意范围对接
+  7. 无障碍
+- **安全红线**：设置 JSON 不含密钥；外部工具命令以参数数组执行、不拼 shell；导出设置时脱敏提示。
+- **验收**：设置读写 roundtrip（默认 ← 用户 ← 仓库级合并优先级）；设置搜索可命中；「恢复默认」；仓库级覆盖不污染其它仓库；重启保留；真机面板可用。
+
+#### 调研来源（2027-01-01）
+
+- [GitKraken Desktop Preferences](https://support.gitkraken.com/gitkraken-desktop/preferences/)；[GitHub Desktop 基本设置](https://docs.github.com/en/desktop/configuring-and-customizing-github-desktop/configuring-basic-settings-in-github-desktop)；[Sourcetree Embedded vs System Git](https://support.atlassian.com/sourcetree/kb/using-embedded-git-or-system-git-in-sourcetree)；[Fork 发布说明](https://fork.dev/releasenotes)；[Tower diff/merge 帮助](https://staging.git-tower.com/help/guides/integration/diff-tools/mac) 与 [Tower 发布说明](https://www.git-tower.com/release-notes)；[Sublime Merge settings 参考](https://github.com/alexzeitgeist/sublime-merge-settings)。
 
 ## 附录：核实来源索引（2027-01-01 实际读取）
 
