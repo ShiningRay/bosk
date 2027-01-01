@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use batch_engine::{
     BatchEngine, BatchRequest, BatchStatus, DirtyPolicy, InProgress, Operation, PrecheckDecision,
-    PullStrategy, SYNC_PLACEHOLDER_REASON, plan,
+    PullStrategy, SYNC_STASH_MESSAGE_TEMPLATE, plan,
 };
 use git_engine::remote::{
     FetchOptions, GitRemote, PullOptions, PullStrategy as EnginePullStrategy, PushOptions,
@@ -125,8 +125,35 @@ fn operation_plans_are_exact_and_match_git_engine_remote_plans() {
             "bosk-batch-stash"
         ]]
     );
-    // Sync 是 #52 占位：dry-run 无命令，运行时 Skipped。
-    assert!(Operation::Sync.plan().is_empty());
+    // Sync（#52）：命名 stash push → pull --rebase → push（无 force）→ stash pop。
+    let sync = argv(&Operation::Sync.plan());
+    assert_eq!(
+        sync,
+        vec![
+            vec![
+                "git",
+                "stash",
+                "push",
+                "-u",
+                "-m",
+                SYNC_STASH_MESSAGE_TEMPLATE
+            ],
+            vec![
+                "git",
+                "pull",
+                "--progress",
+                "--no-edit",
+                "--rebase",
+                "origin"
+            ],
+            vec!["git", "push", "--progress", "origin", "HEAD"],
+            vec!["git", "stash", "pop"],
+        ]
+    );
+    assert!(
+        !sync.iter().flatten().any(|arg| arg.starts_with("--force")),
+        "sync plan must never force: {sync:?}"
+    );
 
     // 自由函数形式与 method 形式一致。
     assert_eq!(
@@ -185,6 +212,7 @@ fn operation_plans_are_exact_and_match_git_engine_remote_plans() {
         },
         Operation::Status,
         Operation::Stash,
+        Operation::Sync,
     ];
     let forbidden = [
         "--prune",
@@ -537,24 +565,76 @@ fn per_repo_dirty_policy_autostash_restores_and_skip_others() {
 }
 
 #[test]
-fn sync_placeholder_has_no_commands_and_skips() {
-    let env = TestRemote::new("sync-placeholder");
+fn sync_dry_run_lists_commands_and_dirty_skips_by_default() {
+    let env = TestRemote::new("sync-plan");
     let repo = env.clone_repo("repo");
     let engine = BatchEngine::new().unwrap();
     let request = BatchRequest::new(Operation::Sync, vec![&repo]);
     let dry = engine.dry_run(&request);
     assert_eq!(dry.rows.len(), 1);
-    assert!(dry.rows[0].commands.is_empty());
+    assert_eq!(dry.rows[0].decision, PrecheckDecision::Run);
+    let planned = argv(&dry.rows[0].commands);
+    assert_eq!(planned.len(), 4, "{planned:?}");
+    assert_eq!(planned[0][1..4], ["stash", "push", "-u"]);
+    assert_eq!(planned[0][4], "-m");
+    assert!(planned[0][5].starts_with("autobak:"), "{planned:?}");
     assert_eq!(
-        dry.rows[0].decision,
-        PrecheckDecision::Placeholder {
-            reason: SYNC_PLACEHOLDER_REASON.to_string()
-        }
+        planned[1],
+        [
+            "git",
+            "pull",
+            "--progress",
+            "--no-edit",
+            "--rebase",
+            "origin"
+        ]
     );
+    assert_eq!(planned[2], ["git", "push", "--progress", "origin", "HEAD"]);
+    assert_eq!(planned[3], ["git", "stash", "pop"]);
+    assert!(
+        !planned
+            .iter()
+            .flatten()
+            .any(|arg| arg.starts_with("--force"))
+    );
+
+    // 脏工作区默认策略：跳过并标注 dirty（不列出命令）。
+    write_file(&repo, "shared.txt", "dirty\n");
+    write_file(&repo, "new.txt", "untracked\n");
+    let dry = engine.dry_run(&request);
+    assert!(matches!(
+        dry.rows[0].decision,
+        PrecheckDecision::Skip { .. }
+    ));
+    assert!(dry.rows[0].commands.is_empty());
+    if let PrecheckDecision::Skip { reason, issues } = &dry.rows[0].decision {
+        assert!(reason.contains("dirty"), "{reason}");
+        assert!(
+            issues
+                .iter()
+                .any(|issue| matches!(issue, batch_engine::PrecheckIssue::Dirty { .. }))
+        );
+    }
     let report = engine.run(&request);
     assert!(
-        matches!(&report.outcomes[0].status, BatchStatus::Skipped { reason } if reason.contains("#52"))
+        matches!(&report.outcomes[0].status, BatchStatus::Skipped { reason } if reason.contains("dirty"))
     );
+    assert_eq!(
+        report.outcomes[0]
+            .sync
+            .as_ref()
+            .map(|sync| sync.classification),
+        Some(batch_engine::SyncClassification::SkippedDirty)
+    );
+
+    // 逐仓 AutoStash：预检决策可运行，dry-run 列出完整 Sync 命令序列。
+    let auto = request.with_dirty_policy(&repo, DirtyPolicy::AutoStash);
+    let dry = engine.dry_run(&auto);
+    assert!(matches!(
+        dry.rows[0].decision,
+        PrecheckDecision::RunWithAutoStash { .. }
+    ));
+    assert_eq!(dry.rows[0].commands.len(), 4);
 }
 
 #[test]

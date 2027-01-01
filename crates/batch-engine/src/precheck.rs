@@ -15,9 +15,6 @@ use crate::layout::RepoLayout;
 use crate::local::{LocalOutcome, LocalRunOptions, run_git_local};
 use crate::operation::{GitCommand, Operation, STATUS_ARGS};
 
-/// Sync 占位说明（§10.5 状态机由 issue #52 接）。
-pub const SYNC_PLACEHOLDER_REASON: &str = "sync placeholder: state machine is delivered by #52";
-
 /// 进行中的 git 操作种类（检查 gitdir 下的状态文件/目录）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InProgress {
@@ -222,7 +219,7 @@ impl RepoPolicy {
 pub enum PrecheckDecision {
     /// 通过预检，按原操作执行。
     Run,
-    /// dirty + AutoStash + Pull：先 stash push -u，pull，再 stash pop。
+    /// dirty + AutoStash + Pull/Sync：先 stash push -u，pull/quick sync，再 stash pop。
     RunWithAutoStash {
         /// 触发自动 stash 的预检问题。
         issues: Vec<PrecheckIssue>,
@@ -240,11 +237,6 @@ pub enum PrecheckDecision {
         error: String,
         /// 触发失败的预检问题（预检命令基础设施失败时为空）。
         issues: Vec<PrecheckIssue>,
-    },
-    /// 占位操作（当前仅 Sync）。
-    Placeholder {
-        /// 占位说明。
-        reason: String,
     },
 }
 
@@ -269,7 +261,7 @@ pub struct PrecheckRow {
     /// 预检决策。
     pub decision: PrecheckDecision,
     /// 若决策可运行，这里给出精确命令序列（dry-run 完整命令列表）；
-    /// 跳过/失败/占位时为空。
+    /// 跳过/失败时为空。
     pub commands: Vec<GitCommand>,
 }
 
@@ -353,13 +345,7 @@ pub fn evaluate_precheck(
 ) -> PrecheckDecision {
     let blocking = precheck.blocking_issues(operation);
     if blocking.is_empty() {
-        return if matches!(operation, Operation::Sync) {
-            PrecheckDecision::Placeholder {
-                reason: SYNC_PLACEHOLDER_REASON.to_string(),
-            }
-        } else {
-            PrecheckDecision::Run
-        };
+        return PrecheckDecision::Run;
     }
     let mut skips = Vec::new();
     let mut failures = Vec::new();
@@ -370,7 +356,7 @@ pub fn evaluate_precheck(
                 DirtyPolicy::Skip => PolicyChoice::Skip,
                 DirtyPolicy::Fail => PolicyChoice::Fail,
                 DirtyPolicy::AutoStash => {
-                    if matches!(operation, Operation::Pull { .. }) {
+                    if matches!(operation, Operation::Pull { .. } | Operation::Sync) {
                         auto_stash = true;
                     }
                     PolicyChoice::Run
@@ -408,13 +394,7 @@ pub fn evaluate_precheck(
                 .collect(),
         };
     }
-    if matches!(operation, Operation::Sync) {
-        PrecheckDecision::Placeholder {
-            reason: SYNC_PLACEHOLDER_REASON.to_string(),
-        }
-    } else {
-        PrecheckDecision::Run
-    }
+    PrecheckDecision::Run
 }
 
 const fn issue_policy(policy: IssuePolicy) -> PolicyChoice {

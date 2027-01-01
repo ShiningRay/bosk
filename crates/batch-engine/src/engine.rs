@@ -40,10 +40,11 @@ use crate::operation::{
 };
 use crate::outcome::{BatchOutcome, BatchReport, BatchStatus, BatchSummary};
 use crate::precheck::{
-    Precheck, PrecheckDecision, PrecheckError, PrecheckOutcome, PrecheckRow,
-    SYNC_PLACEHOLDER_REASON, classify_repo, evaluate_precheck,
+    DirtyPolicy, Precheck, PrecheckDecision, PrecheckError, PrecheckIssue, PrecheckOutcome,
+    PrecheckRow, classify_repo, evaluate_precheck,
 };
 use crate::request::{BatchRequest, BatchTask};
+use crate::sync::{SyncClassification, SyncOptions, SyncOutcome, sync_repo};
 
 /// 默认全局并发上限（plan §10.4：默认 4–8，可配）。
 pub const DEFAULT_MAX_CONCURRENCY: usize = 6;
@@ -498,10 +499,14 @@ fn commands_for_decision(
 ) -> Vec<GitCommand> {
     match decision {
         PrecheckDecision::Run => plan_with_config(&task.operation, extra_config),
-        PrecheckDecision::RunWithAutoStash { .. } => autostash_plan(&task.operation, extra_config),
-        PrecheckDecision::Skip { .. }
-        | PrecheckDecision::Fail { .. }
-        | PrecheckDecision::Placeholder { .. } => Vec::new(),
+        PrecheckDecision::RunWithAutoStash { .. } => {
+            if matches!(task.operation, Operation::Sync) {
+                plan_with_config(&task.operation, extra_config)
+            } else {
+                autostash_plan(&task.operation, extra_config)
+            }
+        }
+        PrecheckDecision::Skip { .. } | PrecheckDecision::Fail { .. } => Vec::new(),
     }
 }
 
@@ -566,28 +571,59 @@ fn run_coordinator(ctx: CoordContext) -> BatchReport {
                 precheck_duration,
             });
         } else {
-            let (status, log) = match decision {
-                PrecheckDecision::Skip { reason, .. } => (
+            let (status, log, sync_classification, issues) = match decision {
+                PrecheckDecision::Skip { reason, issues } => (
                     BatchStatus::Skipped {
                         reason: reason.clone(),
                     },
                     reason,
+                    if issues
+                        .iter()
+                        .any(|issue| matches!(issue, PrecheckIssue::Dirty { .. }))
+                    {
+                        SyncClassification::SkippedDirty
+                    } else if issues
+                        .iter()
+                        .any(|issue| matches!(issue, PrecheckIssue::NoUpstream))
+                    {
+                        SyncClassification::SkippedNoUpstream
+                    } else {
+                        SyncClassification::SkippedPrecheck
+                    },
+                    issues,
                 ),
-                PrecheckDecision::Fail { error, .. } => (
+                PrecheckDecision::Fail { error, issues } => (
                     BatchStatus::Failed {
                         error: error.clone(),
                     },
                     error,
-                ),
-                PrecheckDecision::Placeholder { reason } => (
-                    BatchStatus::Skipped {
-                        reason: reason.clone(),
-                    },
-                    reason,
+                    SyncClassification::Failed,
+                    issues,
                 ),
                 PrecheckDecision::Run | PrecheckDecision::RunWithAutoStash { .. } => {
                     unreachable!("runnable decision handled above")
                 }
+            };
+            let rebase = issues.iter().find_map(|issue| match issue {
+                PrecheckIssue::InProgress(kind) => Some(*kind),
+                _ => None,
+            });
+            let notes: Vec<String> = issues.iter().map(ToString::to_string).collect();
+            let sync = if matches!(task.operation, Operation::Sync) {
+                Some(SyncOutcome::from_precheck_skip(
+                    task.repo.clone(),
+                    sync_classification,
+                    if notes.is_empty() {
+                        vec![log.clone()]
+                    } else {
+                        notes
+                    },
+                    log.clone(),
+                    precheck_duration,
+                    rebase,
+                ))
+            } else {
+                None
             };
             let outcome = BatchOutcome {
                 repo: task.repo.clone(),
@@ -595,6 +631,7 @@ fn run_coordinator(ctx: CoordContext) -> BatchReport {
                 status,
                 duration: precheck_duration,
                 log: redact(&log),
+                sync,
             };
             pump.emit(BatchEvent::Finished {
                 outcome: outcome.clone(),
@@ -777,14 +814,18 @@ fn execute_task(
         );
     };
     let mut log = String::new();
-    let status = if matches!(task.operation, Operation::Sync) {
-        BatchStatus::Skipped {
-            reason: SYNC_PLACEHOLDER_REASON.to_string(),
-        }
+    let (status, sync) = if matches!(task.operation, Operation::Sync) {
+        execute_sync(config, broker, task, pending.auto_stash, token, &mut log)
     } else if pending.auto_stash && matches!(task.operation, Operation::Pull { .. }) {
-        execute_autostash_pull(config, broker, task, &pending.commands, token, &mut log)
+        (
+            execute_autostash_pull(config, broker, task, &pending.commands, token, &mut log),
+            None,
+        )
     } else {
-        execute_plain(config, broker, task, &pending.commands, token, &mut log)
+        (
+            execute_plain(config, broker, task, &pending.commands, token, &mut log),
+            None,
+        )
     };
     BatchOutcome {
         repo: task.repo.clone(),
@@ -792,7 +833,54 @@ fn execute_task(
         status,
         duration: started.elapsed(),
         log: redact(&log),
+        sync,
     }
+}
+
+fn execute_sync(
+    config: &EngineConfig,
+    broker: Option<&Arc<HostCredentialBroker>>,
+    task: &BatchTask,
+    auto_stash: bool,
+    token: &CancelToken,
+    log: &mut String,
+) -> (BatchStatus, Option<SyncOutcome>) {
+    let mut options = SyncOptions::new()
+        .dirty_policy(if auto_stash {
+            DirtyPolicy::AutoStash
+        } else {
+            DirtyPolicy::Skip
+        })
+        .git_binary(config.git_binary.clone())
+        .timeout(config.timeout)
+        .cancel(token.clone());
+    for (key, value) in &config.extra_config {
+        options = options.extra_git_config(key.clone(), value.clone());
+    }
+    if let Some(broker) = broker {
+        options = options.credential_provider(Arc::clone(broker) as Arc<dyn CredentialProvider>);
+    }
+    let outcome = sync_repo(&task.repo, &options);
+    append_log(log, &outcome.log);
+    let status = match outcome.classification {
+        SyncClassification::Synced
+        | SyncClassification::FastForwarded
+        | SyncClassification::Rebased
+        | SyncClassification::Aborted => BatchStatus::Success,
+        SyncClassification::SkippedDirty
+        | SyncClassification::SkippedNoUpstream
+        | SyncClassification::SkippedPrecheck => BatchStatus::Skipped {
+            reason: outcome.summary(),
+        },
+        SyncClassification::Conflict
+        | SyncClassification::AuthFailed
+        | SyncClassification::PushRejected
+        | SyncClassification::Failed => BatchStatus::Failed {
+            error: redact(&outcome.summary()),
+        },
+        SyncClassification::Cancelled => BatchStatus::Cancelled,
+    };
+    (status, Some(outcome))
 }
 
 fn execute_plain(
@@ -822,8 +910,8 @@ fn execute_plain(
             };
             run_local_op(config, &task.repo, args, token, log)
         }
-        Operation::Sync => BatchStatus::Skipped {
-            reason: SYNC_PLACEHOLDER_REASON.to_string(),
+        Operation::Sync => BatchStatus::Failed {
+            error: "internal: sync operation reached plain runner".into(),
         },
     }
 }
@@ -1171,6 +1259,7 @@ fn cancelled_outcome(task: &BatchTask, duration: Duration, log: &str) -> BatchOu
         status: BatchStatus::Cancelled,
         duration,
         log: redact(log),
+        sync: None,
     }
 }
 
@@ -1184,6 +1273,7 @@ fn failed_outcome(task: &BatchTask, duration: Duration, error: String) -> BatchO
         },
         duration,
         log: error,
+        sync: None,
     }
 }
 
@@ -1200,6 +1290,7 @@ fn failed_spawn_report(request: &BatchRequest, error: &str) -> BatchReport {
             },
             duration: Duration::ZERO,
             log: error.clone(),
+            sync: None,
         })
         .collect();
     let summary = BatchSummary::from_outcomes(&outcomes);

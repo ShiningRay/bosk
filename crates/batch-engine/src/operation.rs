@@ -18,6 +18,11 @@ pub const PUSH_REFSPEC: &str = "HEAD";
 pub const AUTOSTASH_MESSAGE: &str = "bosk-batch-autostash";
 /// 用户显式 Stash 操作使用的命名。
 pub const STASH_MESSAGE: &str = "bosk-batch-stash";
+/// Quick Sync 命名 stash 消息前缀（`autobak:<时间戳>`）。
+pub const SYNC_STASH_MESSAGE_PREFIX: &str = "autobak:";
+/// `Operation::Sync.plan()` 中的 stash 消息模板；执行时替换为
+/// `autobak:<Unix 毫秒时间戳>`。
+pub const SYNC_STASH_MESSAGE_TEMPLATE: &str = "autobak:<timestamp>";
 
 /// `git status` 参数（预检与 Status 操作共用；只读，不修改工作区）。
 pub(crate) const STATUS_ARGS: &[&str] = &[
@@ -133,7 +138,7 @@ pub enum Operation {
         /// 是否显式允许 `--force-with-lease`（默认 false，绝无隐式开启路径）。
         force_with_lease: bool,
     },
-    /// Quick Sync 占位：§10.5 状态机由 issue #52 接入；本 crate 不执行。
+    /// Quick Sync（§10.5）：命名 stash → pull --rebase → 按需 push → stash pop。
     Sync,
     /// `git status --porcelain=v2` 只读状态采集。
     Status,
@@ -161,9 +166,9 @@ impl Operation {
         Self::Pull { strategy }
     }
 
-    /// 该操作是否为占位（当前仅 Sync）。
+    /// 该操作是否为占位（Sync 已由 #52 落地，当前无占位操作）。
     pub fn is_placeholder(&self) -> bool {
-        matches!(self, Self::Sync)
+        false
     }
 
     /// 返回该操作将执行的精确命令序列（dry-run）。
@@ -173,7 +178,10 @@ impl Operation {
     /// - `Push`：`git push --progress [--force-with-lease] origin HEAD`；
     /// - `Status`：`git status --porcelain=v2 --branch --untracked-files=normal`；
     /// - `Stash`：`git stash push --include-untracked --message bosk-batch-stash`；
-    /// - `Sync`：占位，返回空列表（执行时返回 `Skipped`，状态机由 #52 接）。
+    /// - `Sync`：命名 stash push `-u -m "autobak:<timestamp>"` →
+    ///   `git pull --progress --no-edit --rebase origin` →
+    ///   `git push --progress origin HEAD`（仅本地领先时，绝不 force）→
+    ///   `git stash pop`（rebase 冲突时保留 stash；push 被拒重试路径见 [`crate::sync`]）。
     pub fn plan(&self) -> Vec<GitCommand> {
         match self {
             Self::Fetch => vec![GitCommand::new(["fetch", "--progress", DEFAULT_REMOTE])],
@@ -196,11 +204,27 @@ impl Operation {
                 args.push(PUSH_REFSPEC);
                 vec![GitCommand::new(args)]
             }
-            Self::Sync => Vec::new(),
+            Self::Sync => sync_plan_with_message(SYNC_STASH_MESSAGE_TEMPLATE),
             Self::Status => vec![GitCommand::new(STATUS_ARGS.iter().copied())],
             Self::Stash => vec![GitCommand::new(STASH_ARGS.iter().copied())],
         }
     }
+}
+
+/// Quick Sync 的精确命令序列模板（执行时把 `<timestamp>` 替换为实际时间戳）。
+pub(crate) fn sync_plan_with_message(message: &str) -> Vec<GitCommand> {
+    vec![
+        GitCommand::new(["stash", "push", "-u", "-m", message]),
+        GitCommand::new([
+            "pull",
+            "--progress",
+            "--no-edit",
+            "--rebase",
+            DEFAULT_REMOTE,
+        ]),
+        GitCommand::new(["push", "--progress", DEFAULT_REMOTE, PUSH_REFSPEC]),
+        GitCommand::new(["stash", "pop"]),
+    ]
 }
 
 impl fmt::Display for Operation {
