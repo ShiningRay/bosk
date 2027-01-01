@@ -1,0 +1,66 @@
+name: debug-tmp
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Probe wt path and rust temp_dir
+        shell: pwsh
+        run: |
+          Write-Output "TEMP=[$env:TEMP] TMP=[$env:TMP] TMPDIR=[$env:TMPDIR]"
+          $root = Join-Path ([System.IO.Path]::GetTempPath()) ("dbg-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path "$root\main" | Out-Null
+          git -C "$root\main" init -q -b main
+          git -C "$root\main" config user.email f@e
+          git -C "$root\main" config user.name F
+          Set-Content "$root\main\README.md" "x"
+          git -C "$root\main" add README.md
+          git -C "$root\main" commit -q -m init
+          git -C "$root\main" worktree add -q "../main-wt" -b wt
+          Write-Output "root=[$root]"
+          Write-Output "expected=[$root\main]"
+          Write-Output "gitdir=[$(Get-Content "$root\main-wt\.git")]"
+          Write-Output "git=$(git --version)"
+          $code = @'
+          use std::path::{Path, PathBuf, Component};
+          fn normalize_path(path: &Path) -> PathBuf {
+              let mut out = PathBuf::new();
+              for component in path.components() {
+                  match component {
+                      Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+                      Component::RootDir => out.push(Component::RootDir.as_os_str()),
+                      Component::CurDir => {}
+                      Component::ParentDir => {
+                          let last_is_normal = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                          if last_is_normal { out.pop(); } else if !out.has_root() { out.push(".."); }
+                      }
+                      Component::Normal(part) => out.push(part),
+                  }
+              }
+              if out.as_os_str().is_empty() { out.push("."); }
+              out
+          }
+          fn main() {
+              let td = std::env::temp_dir();
+              println!("rust temp_dir=[{}]", td.display());
+              let abs = std::path::absolute(".").unwrap();
+              println!("rust absolute cwd=[{}]", abs.display());
+              let raw = std::fs::read_to_string("probe.txt").unwrap();
+              let raw = raw.trim().strip_prefix("gitdir:").unwrap().trim();
+              let p = Path::new(raw);
+              println!("gitdir raw=[{}] is_absolute={} normalized=[{}]", raw, p.is_absolute(), normalize_path(p).display());
+              let joined = normalize_path(&td.join("main").join(".git").join("worktrees").join("wt"));
+              println!("joined sample=[{}]", joined.display());
+          }
+          '@
+          $rootGit = (Get-Content "$root\main-wt\.git")
+          Set-Content -Path probe.txt -Value $rootGit -Encoding ASCII
+          Set-Content -Path probe.rs -Value $code -Encoding UTF8
+          rustc probe.rs -o probe.exe
+          .\probe.exe
+          Remove-Item $root -Recurse -Force
