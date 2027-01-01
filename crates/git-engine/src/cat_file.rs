@@ -579,9 +579,12 @@ impl SubPool {
             return;
         }
         guard.closed = true;
+        // 必须先收集存活 slot 的强引用，再清空 free：registry 只存 Weak，
+        // 空闲 slot 的唯一强引用在 free 中；先 clear 会让 Slot 直接 drop，
+        // Unix 上没有 Job Object 兜底，子进程会泄漏。
+        let slots: Vec<Arc<Slot>> = guard.registry.iter().filter_map(Weak::upgrade).collect();
         guard.free.clear();
         self.cv.notify_all();
-        let slots: Vec<Arc<Slot>> = guard.registry.iter().filter_map(Weak::upgrade).collect();
         drop(guard);
         for slot in slots {
             kill_slot(&slot);
