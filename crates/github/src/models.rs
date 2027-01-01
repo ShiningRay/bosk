@@ -43,6 +43,22 @@ pub struct BranchRef {
     pub ref_name: String,
     pub sha: String,
     pub label: Option<String>,
+    /// head/base 所属仓库（fork PR 匹配需要 head repo 的 `full_name`）。
+    pub repo: Option<RepositoryRef>,
+}
+
+/// PR head/base 引用的仓库子集（REST 的 `head.repo` / `base.repo`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RepositoryRef {
+    pub id: Option<u64>,
+    pub name: String,
+    pub full_name: String,
+    pub owner: Option<User>,
+    pub html_url: Option<String>,
+    pub clone_url: Option<String>,
+    pub ssh_url: Option<String>,
+    pub fork: bool,
 }
 
 /// PR 标签。
@@ -84,6 +100,10 @@ pub struct PullRequest {
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
     pub labels: Vec<Label>,
+    /// issue 评论数（REST 单条 PR 返回；列表经 GraphQL 填充）。
+    pub comments: u64,
+    /// review 评论数（REST 单条 PR 返回）。
+    pub review_comments: u64,
 }
 
 impl PullRequest {
@@ -105,7 +125,79 @@ pub struct PullRequestDetail {
     pub mergeable: Option<bool>,
     pub mergeable_state: Option<String>,
     pub requested_reviewers: Vec<User>,
+    pub assignees: Vec<User>,
     pub milestone: Option<Milestone>,
+}
+
+/// PR 列表过滤（#66：open / draft / merged / closed）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PrFilter {
+    /// 所有 open PR（含 draft）。
+    #[default]
+    Open,
+    /// 仅 open 且 draft 的 PR。
+    Draft,
+    /// 已合并 PR（GraphQL state=MERGED；REST `merged=true`）。
+    Merged,
+    /// 已关闭但未合并 PR。
+    Closed,
+}
+
+impl PrFilter {
+    pub const ALL: [PrFilter; 4] = [Self::Open, Self::Draft, Self::Merged, Self::Closed];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Draft => "draft",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+        }
+    }
+
+    /// 服务端 GraphQL `states` 参数（Draft 属于 OPEN 的子集，拉取后本地过滤）。
+    pub fn graphql_states(self) -> &'static [&'static str] {
+        match self {
+            Self::Open | Self::Draft => &["OPEN"],
+            Self::Merged => &["MERGED"],
+            Self::Closed => &["CLOSED"],
+        }
+    }
+
+    /// 客户端过滤（与 GraphQL 结果组合后保持语义一致）。
+    pub fn matches(self, pr: &PullRequest) -> bool {
+        match self {
+            Self::Open => pr.state.eq_ignore_ascii_case("open"),
+            Self::Draft => pr.state.eq_ignore_ascii_case("open") && pr.draft,
+            Self::Merged => pr.is_merged(),
+            Self::Closed => pr.state.eq_ignore_ascii_case("closed") && !pr.is_merged(),
+        }
+    }
+}
+
+/// 单个 PR 文件（`GET /repos/{owner}/{repo}/pulls/{number}/files`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PullRequestFile {
+    pub filename: String,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub changes: u32,
+    pub patch: Option<String>,
+    pub previous_filename: Option<String>,
+    pub sha: Option<String>,
+    pub blob_url: Option<String>,
+    pub raw_url: Option<String>,
+}
+
+/// PR 文件列表结果（分页拉取 + 是否被页数上限截断）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PullRequestFiles {
+    pub files: Vec<PullRequestFile>,
+    /// true = 达到页数上限后仍有下一页（文件列表不完整）。
+    pub truncated: bool,
 }
 
 /// Checks 状态（passed / pending / failing 的统一分类）。
