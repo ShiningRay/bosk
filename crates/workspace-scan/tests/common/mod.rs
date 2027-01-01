@@ -25,6 +25,10 @@ impl TempWorkspace {
             std::process::id()
         ));
         fs::create_dir_all(&root).unwrap();
+        // 取规范真实路径（Windows 上 TEMP 可能是 8.3 短名 RUNNER~1，
+        // git worktree 写出的 gitdir 是长名 runneradmin；统一为真实路径，
+        // 避免测试夹具与 git 生成路径文本形式不一致）。
+        let root = canonicalize_root(&root);
         Self {
             root,
             links: Vec::new(),
@@ -83,6 +87,24 @@ impl Drop for TempWorkspace {
         }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn canonicalize_root(path: &Path) -> PathBuf {
+    let canonical = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) => return path.to_path_buf(),
+    };
+    #[cfg(windows)]
+    {
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    canonical
 }
 
 fn create_dir_link(target: &Path, link: &Path) -> io::Result<()> {
