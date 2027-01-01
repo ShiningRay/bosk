@@ -6,21 +6,17 @@ on:
 jobs:
   probe:
     runs-on: macos-latest
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
-      - name: Probe macOS git credential behavior
+      - name: Probe macOS credential helper override with trace
         run: |
           set -x
           git --version
-          git config --list --show-origin || true
-          echo "TMPDIR=$TMPDIR"
-          echo "--- credential helper override test ---"
+          echo "--- trace with empty helper override ---"
+          printf 'protocol=http\nhost=127.0.0.1:9\n\n' | GIT_TRACE=1 GIT_TERMINAL_PROMPT=0 git -c credential.helper= credential fill 2>&1 || true
+          echo "--- trace with store global override + empty ---"
           cfg=$(mktemp)
-          printf '[credential]\n\thelper = !f() { echo username=foo; echo password=bar; }; f\n' > "$cfg"
-          echo "plain fill:"
-          printf 'protocol=http\nhost=127.0.0.1:9\n\n' | GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$cfg" git credential fill || true
-          echo "empty override fill:"
-          printf 'protocol=http\nhost=127.0.0.1:9\n\n' | GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$cfg" git -c credential.helper= credential fill || true
+          printf '[credential]\n\thelper = store\n' > "$cfg"
+          printf 'protocol=http\nhost=127.0.0.1:9\n\n' | GIT_TRACE=1 GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL="$cfg" git -c credential.helper= credential fill 2>&1 || true
           rm -f "$cfg"
-          echo "--- sh sleep fractional ---"
-          time sh -c 'sleep 0.05'
