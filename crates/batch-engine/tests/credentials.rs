@@ -5,9 +5,7 @@ use std::time::{Duration, Instant};
 use batch_engine::{BatchEngine, BatchRequest, BatchStatus, Operation};
 use git_engine::AskpassRequest;
 
-use common::{
-    AUTH_PASS, AUTH_USER, AuthHttpServer, FakeProvider, TestRemote, git,
-};
+use common::{AUTH_PASS, AUTH_USER, AuthHttpServer, FakeProvider, TestRemote, git};
 
 #[test]
 fn git_terminal_prompt_disabled_fails_fast_without_provider() {
@@ -25,8 +23,15 @@ fn git_terminal_prompt_disabled_fails_fast_without_provider() {
     let started = Instant::now();
     let report = engine.run(&BatchRequest::new(Operation::Fetch, vec![&repo]));
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(10), "must not hang on terminal prompt: {elapsed:?}");
-    assert!(matches!(report.outcomes[0].status, BatchStatus::Failed { .. }), "{:?}", report.outcomes[0]);
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "must not hang on terminal prompt: {elapsed:?}"
+    );
+    assert!(
+        matches!(report.outcomes[0].status, BatchStatus::Failed { .. }),
+        "{:?}",
+        report.outcomes[0]
+    );
     let status = &report.outcomes[0].status;
     let summary = format!("{} {}", status.summary(), report.outcomes[0].log);
     assert!(
@@ -36,13 +41,18 @@ fn git_terminal_prompt_disabled_fails_fast_without_provider() {
             || summary.contains("auth-failed"),
         "expected non-interactive auth failure, got: {summary}"
     );
-    assert!(!server.requests().is_empty(), "real HTTP request should have reached server");
+    assert!(
+        !server.requests().is_empty(),
+        "real HTTP request should have reached server"
+    );
 }
 
 #[test]
 fn same_host_credentials_are_asked_once_and_reused_across_repos() {
     let env = TestRemote::new("auth-reuse");
-    let repos: Vec<_> = (0..3).map(|i| env.clone_repo(&format!("client-{i}"))).collect();
+    let repos: Vec<_> = (0..3)
+        .map(|i| env.clone_repo(&format!("client-{i}")))
+        .collect();
     let upstream = env.upstream_commit("new.txt", "new upstream\n", "upstream update");
     git(&env.bare, &["update-server-info"]);
     let server = AuthHttpServer::start(&env.bare, AUTH_USER, AUTH_PASS);
@@ -61,13 +71,20 @@ fn same_host_credentials_are_asked_once_and_reused_across_repos() {
     let report = engine.run(&request);
     assert_eq!(report.outcomes.len(), 3);
     for (outcome, repo) in report.outcomes.iter().zip(&repos) {
-        assert!(matches!(outcome.status, BatchStatus::Success), "{outcome:?}");
+        assert!(
+            matches!(outcome.status, BatchStatus::Success),
+            "{outcome:?}"
+        );
         assert_eq!(
             git(repo, &["rev-parse", "refs/remotes/origin/main"]).trim(),
             upstream,
             "fetch over authenticated dumb HTTP should update remote-tracking ref"
         );
-        assert!(!outcome.log.contains(AUTH_PASS), "log must not leak credentials: {}", outcome.log);
+        assert!(
+            !outcome.log.contains(AUTH_PASS),
+            "log must not leak credentials: {}",
+            outcome.log
+        );
     }
 
     let prompts = provider.prompts();
@@ -79,8 +96,14 @@ fn same_host_credentials_are_asked_once_and_reused_across_repos() {
         .iter()
         .filter(|p: &&AskpassRequest| p.prompt.contains("Password"))
         .count();
-    assert_eq!(usernames, 1, "Username prompt must be asked once per host for 3 repos: {prompts:?}");
-    assert_eq!(passwords, 1, "Password prompt must be asked once per host for 3 repos: {prompts:?}");
+    assert_eq!(
+        usernames, 1,
+        "Username prompt must be asked once per host for 3 repos: {prompts:?}"
+    );
+    assert_eq!(
+        passwords, 1,
+        "Password prompt must be asked once per host for 3 repos: {prompts:?}"
+    );
     assert_eq!(prompts.len(), 2);
     assert!(
         provider.max_active() <= 1,
@@ -91,7 +114,10 @@ fn same_host_credentials_are_asked_once_and_reused_across_repos() {
         .into_iter()
         .filter(|(_, auth)| auth.starts_with("Basic "))
         .count();
-    assert!(authed >= 3, "each repo should authenticate after cached credentials: {authed}");
+    assert!(
+        authed >= 3,
+        "each repo should authenticate after cached credentials: {authed}"
+    );
     assert!(!report.to_csv().contains(AUTH_PASS));
 }
 
@@ -114,15 +140,34 @@ fn provider_decline_is_cached_and_does_not_leak_secret() {
         .build()
         .unwrap();
     let report = engine.run(&BatchRequest::new(Operation::Fetch, vec![&repo_a, &repo_b]));
-    assert!(report.outcomes.iter().all(|o| matches!(o.status, BatchStatus::Failed { .. })), "{:?}", report.outcomes);
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|o| matches!(o.status, BatchStatus::Failed { .. })),
+        "{:?}",
+        report.outcomes
+    );
     for outcome in &report.outcomes {
         assert!(!outcome.log.contains(AUTH_PASS));
         assert!(!outcome.status.summary().contains(AUTH_PASS));
     }
     let prompts = provider.prompts();
-    let usernames = prompts.iter().filter(|p| p.prompt.contains("Username")).count();
-    let passwords = prompts.iter().filter(|p| p.prompt.contains("Password")).count();
-    assert_eq!(usernames, 1, "declined username should be cached for host: {prompts:?}");
-    assert_eq!(passwords, 1, "declined password should be cached for host: {prompts:?}");
+    let usernames = prompts
+        .iter()
+        .filter(|p| p.prompt.contains("Username"))
+        .count();
+    let passwords = prompts
+        .iter()
+        .filter(|p| p.prompt.contains("Password"))
+        .count();
+    assert_eq!(
+        usernames, 1,
+        "declined username should be cached for host: {prompts:?}"
+    );
+    assert_eq!(
+        passwords, 1,
+        "declined password should be cached for host: {prompts:?}"
+    );
     assert_eq!(prompts.len(), 2);
 }

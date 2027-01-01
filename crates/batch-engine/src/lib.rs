@@ -61,9 +61,7 @@ pub use engine::{
     BatchEngine, BatchEngineBuilder, BatchRunHandle, DEFAULT_COMMAND_TIMEOUT,
     DEFAULT_MAX_CONCURRENCY, DryRunReport,
 };
-pub use events::{
-    BatchEvent, DEFAULT_EVENT_WINDOW, MAX_EVENT_CALLBACKS_PER_SECOND,
-};
+pub use events::{BatchEvent, DEFAULT_EVENT_WINDOW, MAX_EVENT_CALLBACKS_PER_SECOND};
 pub use layout::{RepoLayout, normalize_path_key, resolve_repo_layout};
 pub use locks::{RepoLockGuard, RepoLocks};
 pub use operation::{
@@ -72,7 +70,7 @@ pub use operation::{
 };
 pub use outcome::{BatchOutcome, BatchReport, BatchStatus, BatchSummary};
 pub use precheck::{
-    DirtyPolicy, InProgress, IssuePolicy, Precheck, PrecheckDecision, PrecheckError,
-    PrecheckIssue, PrecheckRow, RepoPolicy, SYNC_PLACEHOLDER_REASON, evaluate_precheck,
+    DirtyPolicy, InProgress, IssuePolicy, Precheck, PrecheckDecision, PrecheckError, PrecheckIssue,
+    PrecheckRow, RepoPolicy, SYNC_PLACEHOLDER_REASON, evaluate_precheck,
 };
 pub use request::{BatchRequest, BatchTask};

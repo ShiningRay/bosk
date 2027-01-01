@@ -25,7 +25,14 @@ fn same_gitdir_worktrees_share_lock_and_run_serially() {
     let linked = root.join("linked");
     git(
         &main,
-        &["worktree", "add", "-q", "-b", "linked-branch", linked.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked-branch",
+            linked.to_str().unwrap(),
+        ],
     );
     let main_layout = resolve_repo_layout(&main);
     let linked_layout = resolve_repo_layout(&linked);
@@ -59,7 +66,10 @@ fn same_gitdir_worktrees_share_lock_and_run_serially() {
     let started = Instant::now();
     handle.cancel();
     let report = handle.wait();
-    assert!(started.elapsed() < Duration::from_secs(5), "cancel should be prompt");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancel should be prompt"
+    );
     assert_eq!(report.outcomes.len(), 2);
     assert!(
         report
@@ -102,7 +112,12 @@ fn global_concurrency_limit_bounds_independent_repos() {
     let report = handle.wait();
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(report.outcomes.len(), 5);
-    assert!(report.outcomes.iter().all(|o| matches!(o.status, BatchStatus::Cancelled)));
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|o| matches!(o.status, BatchStatus::Cancelled))
+    );
     assert_eq!(report.summary.cancelled, 5);
 }
 
@@ -120,7 +135,10 @@ fn cancel_in_flight_task_marks_cancelled_and_is_prompt() {
     handle.cancel();
     assert!(handle.is_cancelled());
     let report = handle.wait();
-    assert!(started.elapsed() < Duration::from_secs(5), "cancel should kill in-flight git promptly");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancel should kill in-flight git promptly"
+    );
     assert_eq!(report.outcomes.len(), 1);
     assert!(matches!(report.outcomes[0].status, BatchStatus::Cancelled));
     assert_eq!(report.summary.cancelled, 1);
@@ -163,9 +181,18 @@ fn event_stream_flushes_all_events_in_batches() {
     assert!(!batches.is_empty());
     assert!(batches.len() <= batch_engine::MAX_EVENT_CALLBACKS_PER_SECOND);
     let events: Vec<BatchEvent> = batches.iter().flatten().cloned().collect();
-    assert_eq!(events.len(), 1 + 3 * 3 + 1, "RunStarted + per-repo 3 events + RunFinished");
-    assert!(matches!(events.first(), Some(BatchEvent::RunStarted { total: 3 })));
-    assert!(matches!(events.last(), Some(BatchEvent::RunFinished { summary }) if summary.succeeded == 3));
+    assert_eq!(
+        events.len(),
+        1 + 3 * 3 + 1,
+        "RunStarted + per-repo 3 events + RunFinished"
+    );
+    assert!(matches!(
+        events.first(),
+        Some(BatchEvent::RunStarted { total: 3 })
+    ));
+    assert!(
+        matches!(events.last(), Some(BatchEvent::RunFinished { summary }) if summary.succeeded == 3)
+    );
     let prechecked = events
         .iter()
         .filter(|e| matches!(e, BatchEvent::Prechecked { .. }))

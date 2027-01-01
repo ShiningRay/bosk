@@ -7,10 +7,12 @@ use batch_engine::{
     PullStrategy, SYNC_PLACEHOLDER_REASON, plan,
 };
 use git_engine::remote::{
-    FetchOptions, GitRemote, PullOptions, PushOptions, PullStrategy as EnginePullStrategy,
+    FetchOptions, GitRemote, PullOptions, PullStrategy as EnginePullStrategy, PushOptions,
 };
 
-use common::{TestRemote, commit_all, git, git_output, init_repo_with_commit, read_file, write_file};
+use common::{
+    TestRemote, commit_all, git, git_output, init_repo_with_commit, read_file, write_file,
+};
 
 fn argv(commands: &[batch_engine::GitCommand]) -> Vec<Vec<String>> {
     commands.iter().map(|c| c.argv.clone()).collect()
@@ -23,18 +25,59 @@ fn operation_plans_are_exact_and_match_git_engine_remote_plans() {
         vec![vec!["git", "fetch", "--progress", "origin"]]
     );
     assert_eq!(
-        argv(&Operation::Pull { strategy: PullStrategy::FfOnly }.plan()),
-        vec![vec!["git", "pull", "--progress", "--no-edit", "--ff-only", "origin"]]
+        argv(
+            &Operation::Pull {
+                strategy: PullStrategy::FfOnly
+            }
+            .plan()
+        ),
+        vec![vec![
+            "git",
+            "pull",
+            "--progress",
+            "--no-edit",
+            "--ff-only",
+            "origin"
+        ]]
     );
     assert_eq!(
-        argv(&Operation::Pull { strategy: PullStrategy::Rebase }.plan()),
-        vec![vec!["git", "pull", "--progress", "--no-edit", "--rebase", "origin"]]
+        argv(
+            &Operation::Pull {
+                strategy: PullStrategy::Rebase
+            }
+            .plan()
+        ),
+        vec![vec![
+            "git",
+            "pull",
+            "--progress",
+            "--no-edit",
+            "--rebase",
+            "origin"
+        ]]
     );
     assert_eq!(
-        argv(&Operation::Pull { strategy: PullStrategy::Merge }.plan()),
-        vec![vec!["git", "pull", "--progress", "--no-edit", "--no-rebase", "origin"]]
+        argv(
+            &Operation::Pull {
+                strategy: PullStrategy::Merge
+            }
+            .plan()
+        ),
+        vec![vec![
+            "git",
+            "pull",
+            "--progress",
+            "--no-edit",
+            "--no-rebase",
+            "origin"
+        ]]
     );
-    let push = argv(&Operation::Push { force_with_lease: false }.plan());
+    let push = argv(
+        &Operation::Push {
+            force_with_lease: false,
+        }
+        .plan(),
+    );
     assert_eq!(
         push,
         vec![vec!["git", "push", "--progress", "origin", "HEAD"]]
@@ -43,10 +86,22 @@ fn operation_plans_are_exact_and_match_git_engine_remote_plans() {
         !push[0].iter().any(|a| a.starts_with("--force")),
         "default push must not force: {push:?}"
     );
-    let lease = argv(&Operation::Push { force_with_lease: true }.plan());
+    let lease = argv(
+        &Operation::Push {
+            force_with_lease: true,
+        }
+        .plan(),
+    );
     assert_eq!(
         lease,
-        vec![vec!["git", "push", "--progress", "--force-with-lease", "origin", "HEAD"]]
+        vec![vec![
+            "git",
+            "push",
+            "--progress",
+            "--force-with-lease",
+            "origin",
+            "HEAD"
+        ]]
     );
     assert!(!lease[0].iter().any(|a| a == "--force"));
     assert_eq!(
@@ -74,7 +129,10 @@ fn operation_plans_are_exact_and_match_git_engine_remote_plans() {
     assert!(Operation::Sync.plan().is_empty());
 
     // 自由函数形式与 method 形式一致。
-    assert_eq!(argv(&plan(&Operation::Fetch)), argv(&Operation::Fetch.plan()));
+    assert_eq!(
+        argv(&plan(&Operation::Fetch)),
+        argv(&Operation::Fetch.plan())
+    );
 
     // 与 git-engine::remote 的 plan_* 逐字同构（同配置同策略）。
     let root = common::TempRoot::new("plan-match");
@@ -110,17 +168,35 @@ fn operation_plans_are_exact_and_match_git_engine_remote_plans() {
     // 批量三不之一：所有操作计划不含删除/prune/隐式 force 类命令。
     let all_ops = [
         Operation::Fetch,
-        Operation::Pull { strategy: PullStrategy::FfOnly },
-        Operation::Pull { strategy: PullStrategy::Rebase },
-        Operation::Pull { strategy: PullStrategy::Merge },
-        Operation::Push { force_with_lease: false },
-        Operation::Push { force_with_lease: true },
+        Operation::Pull {
+            strategy: PullStrategy::FfOnly,
+        },
+        Operation::Pull {
+            strategy: PullStrategy::Rebase,
+        },
+        Operation::Pull {
+            strategy: PullStrategy::Merge,
+        },
+        Operation::Push {
+            force_with_lease: false,
+        },
+        Operation::Push {
+            force_with_lease: true,
+        },
         Operation::Status,
         Operation::Stash,
     ];
     let forbidden = [
-        "--prune", "--delete", "--force", "--force-if-includes", "drop", "clear", "clean", "reset",
-        "rm", "-D",
+        "--prune",
+        "--delete",
+        "--force",
+        "--force-if-includes",
+        "drop",
+        "clear",
+        "clean",
+        "reset",
+        "rm",
+        "-D",
     ];
     for op in &all_ops {
         for command in op.plan() {
@@ -147,10 +223,30 @@ fn dry_run_lists_per_repo_commands_and_precheck_flags() {
 
     let engine = BatchEngine::new().unwrap();
     let request = BatchRequest::from_tasks(vec![
-        batch_engine::BatchTask::new(&repo_pull, Operation::Pull { strategy: PullStrategy::Rebase }),
-        batch_engine::BatchTask::new(&repo_push, Operation::Push { force_with_lease: false }),
-        batch_engine::BatchTask::new(&repo_force, Operation::Push { force_with_lease: true }),
-        batch_engine::BatchTask::new(&repo_dirty, Operation::Pull { strategy: PullStrategy::FfOnly }),
+        batch_engine::BatchTask::new(
+            &repo_pull,
+            Operation::Pull {
+                strategy: PullStrategy::Rebase,
+            },
+        ),
+        batch_engine::BatchTask::new(
+            &repo_push,
+            Operation::Push {
+                force_with_lease: false,
+            },
+        ),
+        batch_engine::BatchTask::new(
+            &repo_force,
+            Operation::Push {
+                force_with_lease: true,
+            },
+        ),
+        batch_engine::BatchTask::new(
+            &repo_dirty,
+            Operation::Pull {
+                strategy: PullStrategy::FfOnly,
+            },
+        ),
     ]);
     let report = engine.dry_run(&request);
     assert_eq!(report.len(), 4);
@@ -161,17 +257,36 @@ fn dry_run_lists_per_repo_commands_and_precheck_flags() {
     assert_eq!(pull.decision, PrecheckDecision::Run);
     assert_eq!(
         argv(&pull.commands),
-        vec![vec!["git", "pull", "--progress", "--no-edit", "--rebase", "origin"]]
+        vec![vec![
+            "git",
+            "pull",
+            "--progress",
+            "--no-edit",
+            "--rebase",
+            "origin"
+        ]]
     );
 
     let push = &report.rows[1];
     assert_eq!(push.decision, PrecheckDecision::Run);
-    assert!(!push.commands[0].argv.iter().any(|a| a.starts_with("--force")));
+    assert!(
+        !push.commands[0]
+            .argv
+            .iter()
+            .any(|a| a.starts_with("--force"))
+    );
 
     let force = &report.rows[2];
     assert_eq!(
         argv(&force.commands)[0],
-        vec!["git", "push", "--progress", "--force-with-lease", "origin", "HEAD"]
+        vec![
+            "git",
+            "push",
+            "--progress",
+            "--force-with-lease",
+            "origin",
+            "HEAD"
+        ]
     );
 
     let dirty = &report.rows[3];
@@ -229,25 +344,38 @@ fn precheck_classifier_covers_all_five_conditions_with_default_skip() {
     let bare_sub = root_sub.join("remote.git");
     std::fs::create_dir_all(&bare_sub).unwrap();
     git(&bare_sub, &["init", "--bare", "-q", "-b", "main"]);
-    git(&repo_sub, &["remote", "add", "origin", bare_sub.to_str().unwrap()]);
+    git(
+        &repo_sub,
+        &["remote", "add", "origin", bare_sub.to_str().unwrap()],
+    );
     git(&repo_sub, &["push", "-q", "-u", "origin", "main"]);
     write_file(&repo_sub.join("sm"), "s.txt", "dirty submodule\n");
 
     let engine = BatchEngine::new().unwrap();
 
     let pre_dirty = engine.precheck(&repo_dirty).unwrap();
-    assert!(pre_dirty.dirty && pre_dirty.modified && pre_dirty.untracked, "{pre_dirty:?}");
+    assert!(
+        pre_dirty.dirty && pre_dirty.modified && pre_dirty.untracked,
+        "{pre_dirty:?}"
+    );
     assert!(!pre_dirty.detached_head && pre_dirty.in_progress.is_none() && !pre_dirty.no_upstream);
     assert!(!pre_dirty.submodule_dirty);
 
     let pre_detached = engine.precheck(&repo_detached).unwrap();
     assert!(pre_detached.detached_head, "{pre_detached:?}");
     assert!(pre_detached.branch.is_none());
-    assert!(!pre_detached.no_upstream, "detached head is not double-reported as no_upstream");
+    assert!(
+        !pre_detached.no_upstream,
+        "detached head is not double-reported as no_upstream"
+    );
     assert!(!pre_detached.dirty && pre_detached.in_progress.is_none());
 
     let pre_rebase = engine.precheck(&repo_rebase).unwrap();
-    assert_eq!(pre_rebase.in_progress, Some(InProgress::RebaseMerge), "{pre_rebase:?}");
+    assert_eq!(
+        pre_rebase.in_progress,
+        Some(InProgress::RebaseMerge),
+        "{pre_rebase:?}"
+    );
     // git 在 rebase 过程中把 HEAD 置于 detached；两项预检标记同时成立。
     assert!(pre_rebase.detached_head, "{pre_rebase:?}");
 
@@ -258,12 +386,17 @@ fn precheck_classifier_covers_all_five_conditions_with_default_skip() {
 
     let pre_sub = engine.precheck(&repo_sub).unwrap();
     assert!(pre_sub.submodule_dirty, "{pre_sub:?}");
-    assert!(!pre_sub.dirty, "submodule-only dirt should be classified separately");
+    assert!(
+        !pre_sub.dirty,
+        "submodule-only dirt should be classified separately"
+    );
     assert!(!pre_sub.no_upstream);
 
     // 同一批量 Pull 默认全部跳过并标注原因（不执行任何 pull）。
     let request = BatchRequest::new(
-        Operation::Pull { strategy: PullStrategy::FfOnly },
+        Operation::Pull {
+            strategy: PullStrategy::FfOnly,
+        },
         vec![
             &repo_dirty,
             &repo_detached,
@@ -275,7 +408,10 @@ fn precheck_classifier_covers_all_five_conditions_with_default_skip() {
     let report = engine.run(&request);
     assert_eq!(report.outcomes.len(), 5);
     for outcome in &report.outcomes {
-        assert!(matches!(outcome.status, BatchStatus::Skipped { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome.status, BatchStatus::Skipped { .. }),
+            "{outcome:?}"
+        );
     }
     let reasons: Vec<&str> = report
         .outcomes
@@ -295,25 +431,38 @@ fn precheck_classifier_covers_all_five_conditions_with_default_skip() {
     // 逐仓策略：dirty Fail 不执行但记为 Failed；其余仓库不受影响。
     let fail_request = BatchRequest::single(
         &repo_dirty,
-        Operation::Pull { strategy: PullStrategy::FfOnly },
+        Operation::Pull {
+            strategy: PullStrategy::FfOnly,
+        },
         batch_engine::RepoPolicy::default().with_dirty(batch_engine::DirtyPolicy::Fail),
     );
     let fail_report = engine.run(&fail_request);
-    assert!(matches!(fail_report.outcomes[0].status, BatchStatus::Failed { .. }), "{:?}", fail_report.outcomes[0]);
+    assert!(
+        matches!(fail_report.outcomes[0].status, BatchStatus::Failed { .. }),
+        "{:?}",
+        fail_report.outcomes[0]
+    );
     if let BatchStatus::Failed { error } = &fail_report.outcomes[0].status {
         assert!(error.contains("dirty"), "{error}");
     }
-    assert_eq!(git(&repo_dirty, &["status", "--porcelain"]).lines().count(), 2);
+    assert_eq!(
+        git(&repo_dirty, &["status", "--porcelain"]).lines().count(),
+        2
+    );
 
     // 其他预检问题同样支持逐仓策略（no_upstream → Fail）。
     let no_upstream_fail = BatchRequest::single(
         &repo_no_upstream,
-        Operation::Pull { strategy: PullStrategy::FfOnly },
-        batch_engine::RepoPolicy::default()
-            .with_no_upstream(batch_engine::IssuePolicy::Fail),
+        Operation::Pull {
+            strategy: PullStrategy::FfOnly,
+        },
+        batch_engine::RepoPolicy::default().with_no_upstream(batch_engine::IssuePolicy::Fail),
     );
     let no_upstream_report = engine.run(&no_upstream_fail);
-    assert!(matches!(no_upstream_report.outcomes[0].status, BatchStatus::Failed { .. }));
+    assert!(matches!(
+        no_upstream_report.outcomes[0].status,
+        BatchStatus::Failed { .. }
+    ));
     if let BatchStatus::Failed { error } = &no_upstream_report.outcomes[0].status {
         assert!(error.contains("no_upstream"), "{error}");
     }
@@ -333,7 +482,9 @@ fn per_repo_dirty_policy_autostash_restores_and_skip_others() {
 
     let engine = BatchEngine::new().unwrap();
     let request = BatchRequest::new(
-        Operation::Pull { strategy: PullStrategy::FfOnly },
+        Operation::Pull {
+            strategy: PullStrategy::FfOnly,
+        },
         vec![&repo_auto, &repo_skip, &repo_fail],
     )
     .with_dirty_policy(&repo_auto, DirtyPolicy::AutoStash)
@@ -341,17 +492,35 @@ fn per_repo_dirty_policy_autostash_restores_and_skip_others() {
     .with_dirty_policy(&repo_fail, DirtyPolicy::Fail);
 
     let dry = engine.dry_run(&request);
-    assert!(matches!(dry.rows[0].decision, PrecheckDecision::RunWithAutoStash { .. }));
+    assert!(matches!(
+        dry.rows[0].decision,
+        PrecheckDecision::RunWithAutoStash { .. }
+    ));
     assert_eq!(dry.rows[0].commands.len(), 3);
-    assert_eq!(dry.rows[0].commands[0].argv[1..4], ["stash", "push", "--include-untracked"]);
+    assert_eq!(
+        dry.rows[0].commands[0].argv[1..4],
+        ["stash", "push", "--include-untracked"]
+    );
     assert_eq!(dry.rows[0].commands[1].argv[4], "--ff-only");
     assert_eq!(dry.rows[0].commands[2].argv[1..3], ["stash", "pop"]);
 
     let report = engine.run(&request);
     assert_eq!(report.outcomes.len(), 3);
-    assert!(matches!(report.outcomes[0].status, BatchStatus::Success), "{:?}", report.outcomes[0]);
-    assert!(matches!(report.outcomes[1].status, BatchStatus::Skipped { .. }), "{:?}", report.outcomes[1]);
-    assert!(matches!(report.outcomes[2].status, BatchStatus::Failed { .. }), "{:?}", report.outcomes[2]);
+    assert!(
+        matches!(report.outcomes[0].status, BatchStatus::Success),
+        "{:?}",
+        report.outcomes[0]
+    );
+    assert!(
+        matches!(report.outcomes[1].status, BatchStatus::Skipped { .. }),
+        "{:?}",
+        report.outcomes[1]
+    );
+    assert!(
+        matches!(report.outcomes[2].status, BatchStatus::Failed { .. }),
+        "{:?}",
+        report.outcomes[2]
+    );
 
     // AutoStash 仓库：pull 成功更新 HEAD，且本地改动/未跟踪文件恢复、stash 已弹回。
     assert_eq!(git(&repo_auto, &["rev-parse", "HEAD"]).trim(), upstream);
@@ -383,14 +552,22 @@ fn sync_placeholder_has_no_commands_and_skips() {
         }
     );
     let report = engine.run(&request);
-    assert!(matches!(&report.outcomes[0].status, BatchStatus::Skipped { reason } if reason.contains("#52")));
+    assert!(
+        matches!(&report.outcomes[0].status, BatchStatus::Skipped { reason } if reason.contains("#52"))
+    );
 }
 
 #[test]
 fn default_concurrency_and_timeout_constants_are_in_plan_range() {
     let engine = BatchEngine::new().unwrap();
     assert!((4..=8).contains(&engine.max_concurrency()));
-    assert_eq!(engine.max_concurrency(), batch_engine::DEFAULT_MAX_CONCURRENCY);
+    assert_eq!(
+        engine.max_concurrency(),
+        batch_engine::DEFAULT_MAX_CONCURRENCY
+    );
     assert_eq!(engine.event_window(), Duration::from_millis(33));
-    assert_eq!(batch_engine::DEFAULT_COMMAND_TIMEOUT, Duration::from_secs(300));
+    assert_eq!(
+        batch_engine::DEFAULT_COMMAND_TIMEOUT,
+        Duration::from_secs(300)
+    );
 }

@@ -161,9 +161,7 @@ pub fn host_from_prompt(prompt: &str) -> Option<String> {
     let scheme = prompt.find("://")?;
     let after = &prompt[scheme + 3..];
     let end = after
-        .find(|c: char| {
-            c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | ')' | '>')
-        })
+        .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | ')' | '>'))
         .unwrap_or(after.len());
     let authority = &after[..end];
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
@@ -202,7 +200,10 @@ mod tests {
             host_from_prompt("Password for 'http://127.0.0.1:51234': ").as_deref(),
             Some("127.0.0.1:51234")
         );
-        assert_eq!(host_from_prompt("Enter passphrase for key '/tmp/id': "), None);
+        assert_eq!(
+            host_from_prompt("Enter passphrase for key '/tmp/id': "),
+            None
+        );
     }
 
     #[test]
@@ -236,10 +237,7 @@ mod tests {
         for _ in 0..4 {
             let broker = broker.clone();
             threads.push(thread::spawn(move || {
-                broker.answer(&request(
-                    "Username for 'https://example.com': ",
-                    false,
-                ))
+                broker.answer(&request("Username for 'https://example.com': ", false))
             }));
         }
         for handle in threads {

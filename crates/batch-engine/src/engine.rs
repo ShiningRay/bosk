@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -40,8 +40,8 @@ use crate::operation::{
 };
 use crate::outcome::{BatchOutcome, BatchReport, BatchStatus, BatchSummary};
 use crate::precheck::{
-    Precheck, PrecheckDecision, PrecheckError, PrecheckOutcome, PrecheckRow, SYNC_PLACEHOLDER_REASON,
-    classify_repo, evaluate_precheck,
+    Precheck, PrecheckDecision, PrecheckError, PrecheckOutcome, PrecheckRow,
+    SYNC_PLACEHOLDER_REASON, classify_repo, evaluate_precheck,
 };
 use crate::request::{BatchRequest, BatchTask};
 
@@ -114,11 +114,7 @@ impl BatchEngineBuilder {
     }
 
     /// 追加 `-c key=value` 配置（如清空 credential.helper 隔离系统 GCM）。
-    pub fn extra_git_config(
-        mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
+    pub fn extra_git_config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.extra_config.push((key.into(), value.into()));
         self
     }
@@ -396,9 +392,15 @@ impl BatchRunHandle {
         self.finished = true;
         match self.report_rx.take() {
             Some(rx) => rx.recv().unwrap_or_else(|_| {
-                failed_spawn_report(&self.fallback_request, "batch coordinator ended without a report")
+                failed_spawn_report(
+                    &self.fallback_request,
+                    "batch coordinator ended without a report",
+                )
             }),
-            None => failed_spawn_report(&self.fallback_request, "batch report channel already consumed"),
+            None => failed_spawn_report(
+                &self.fallback_request,
+                "batch report channel already consumed",
+            ),
         }
     }
 }
@@ -496,9 +498,7 @@ fn commands_for_decision(
 ) -> Vec<GitCommand> {
     match decision {
         PrecheckDecision::Run => plan_with_config(&task.operation, extra_config),
-        PrecheckDecision::RunWithAutoStash { .. } => {
-            autostash_plan(&task.operation, extra_config)
-        }
+        PrecheckDecision::RunWithAutoStash { .. } => autostash_plan(&task.operation, extra_config),
         PrecheckDecision::Skip { .. }
         | PrecheckDecision::Fail { .. }
         | PrecheckDecision::Placeholder { .. } => Vec::new(),
@@ -567,15 +567,24 @@ fn run_coordinator(ctx: CoordContext) -> BatchReport {
             });
         } else {
             let (status, log) = match decision {
-                PrecheckDecision::Skip { reason, .. } => {
-                    (BatchStatus::Skipped { reason: reason.clone() }, reason)
-                }
-                PrecheckDecision::Fail { error, .. } => {
-                    (BatchStatus::Failed { error: error.clone() }, error)
-                }
-                PrecheckDecision::Placeholder { reason } => {
-                    (BatchStatus::Skipped { reason: reason.clone() }, reason)
-                }
+                PrecheckDecision::Skip { reason, .. } => (
+                    BatchStatus::Skipped {
+                        reason: reason.clone(),
+                    },
+                    reason,
+                ),
+                PrecheckDecision::Fail { error, .. } => (
+                    BatchStatus::Failed {
+                        error: error.clone(),
+                    },
+                    error,
+                ),
+                PrecheckDecision::Placeholder { reason } => (
+                    BatchStatus::Skipped {
+                        reason: reason.clone(),
+                    },
+                    reason,
+                ),
                 PrecheckDecision::Run | PrecheckDecision::RunWithAutoStash { .. } => {
                     unreachable!("runnable decision handled above")
                 }
@@ -834,8 +843,7 @@ fn execute_autostash_pull(
         cancel: token,
     };
     let push_command = commands.first().cloned().unwrap_or_else(|| {
-        GitCommand::new(AUTOSTASH_PUSH_ARGS.iter().copied())
-            .with_extra_config(&config.extra_config)
+        GitCommand::new(AUTOSTASH_PUSH_ARGS.iter().copied()).with_extra_config(&config.extra_config)
     });
     append_log(log, &format!("$ {push_command}"));
     let saved = match run_git_local(&task.repo, AUTOSTASH_PUSH_ARGS, &opts) {
@@ -867,7 +875,9 @@ fn execute_autostash_pull(
                 local_detail(&stdout, &stderr)
             );
             append_log(log, &error);
-            return BatchStatus::Failed { error: redact(&error) };
+            return BatchStatus::Failed {
+                error: redact(&error),
+            };
         }
         LocalOutcome::Cancelled => return BatchStatus::Cancelled,
         LocalOutcome::TimedOut { timeout } => {
@@ -922,7 +932,9 @@ fn execute_autostash_pull(
                         local_detail(&stdout, &stderr)
                     );
                     append_log(log, &error);
-                    BatchStatus::Failed { error: redact(&error) }
+                    BatchStatus::Failed {
+                        error: redact(&error),
+                    }
                 }
                 LocalOutcome::Cancelled => {
                     append_log(log, "auto-stash retained after cancellation during pop");
@@ -1081,7 +1093,9 @@ fn run_local_op(
                 local_detail(&stdout, &stderr)
             );
             append_log(log, &error);
-            BatchStatus::Failed { error: redact(&error) }
+            BatchStatus::Failed {
+                error: redact(&error),
+            }
         }
         LocalOutcome::Cancelled => BatchStatus::Cancelled,
         LocalOutcome::TimedOut { timeout } => BatchStatus::Failed {

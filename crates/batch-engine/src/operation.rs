@@ -20,14 +20,28 @@ pub const AUTOSTASH_MESSAGE: &str = "bosk-batch-autostash";
 pub const STASH_MESSAGE: &str = "bosk-batch-stash";
 
 /// `git status` 参数（预检与 Status 操作共用；只读，不修改工作区）。
-pub(crate) const STATUS_ARGS: &[&str] =
-    &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"];
+pub(crate) const STATUS_ARGS: &[&str] = &[
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "--untracked-files=normal",
+];
 /// `git stash push` 参数（Stash 操作；包含未跟踪文件，不删除任何文件）。
-pub(crate) const STASH_ARGS: &[&str] =
-    &["stash", "push", "--include-untracked", "--message", STASH_MESSAGE];
+pub(crate) const STASH_ARGS: &[&str] = &[
+    "stash",
+    "push",
+    "--include-untracked",
+    "--message",
+    STASH_MESSAGE,
+];
 /// AutoStash 预检策略的前置命令参数。
-pub(crate) const AUTOSTASH_PUSH_ARGS: &[&str] =
-    &["stash", "push", "--include-untracked", "--message", AUTOSTASH_MESSAGE];
+pub(crate) const AUTOSTASH_PUSH_ARGS: &[&str] = &[
+    "stash",
+    "push",
+    "--include-untracked",
+    "--message",
+    AUTOSTASH_MESSAGE,
+];
 /// AutoStash 预检策略的恢复命令参数（成功 pull 后执行）。
 pub(crate) const AUTOSTASH_POP_ARGS: &[&str] = &["stash", "pop"];
 
@@ -130,12 +144,16 @@ pub enum Operation {
 impl Operation {
     /// 构造不启用 force 的 Push。
     pub fn push() -> Self {
-        Self::Push { force_with_lease: false }
+        Self::Push {
+            force_with_lease: false,
+        }
     }
 
     /// 构造显式启用 `--force-with-lease` 的 Push（仅用于显式开启的仓库）。
     pub fn push_force_with_lease() -> Self {
-        Self::Push { force_with_lease: true }
+        Self::Push {
+            force_with_lease: true,
+        }
     }
 
     /// 构造 Pull。
@@ -234,8 +252,10 @@ pub(crate) fn autostash_plan(
     extra_config: &[(String, String)],
 ) -> Vec<GitCommand> {
     let mut commands = Vec::new();
-    commands.push(GitCommand::new(AUTOSTASH_PUSH_ARGS.iter().copied()).with_extra_config(extra_config));
+    commands
+        .push(GitCommand::new(AUTOSTASH_PUSH_ARGS.iter().copied()).with_extra_config(extra_config));
     commands.extend(plan_with_config(operation, extra_config));
-    commands.push(GitCommand::new(AUTOSTASH_POP_ARGS.iter().copied()).with_extra_config(extra_config));
+    commands
+        .push(GitCommand::new(AUTOSTASH_POP_ARGS.iter().copied()).with_extra_config(extra_config));
     commands
 }
