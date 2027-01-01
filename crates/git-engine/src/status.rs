@@ -5,7 +5,7 @@
 //!   --porcelain=v2 -z --untracked-files=normal`，argv 数组零 shell 拼接，
 //!   解析 `1`/`2`/`u`/`?`/`!` 记录（`#` head 行仅在 `--branch` 下出现，
 //!   遇到即跳过）；Windows 上复用 cat-file 池的「真 git」直连解析
-//!   （`cat_file::resolve_direct_git`）绕开 cmd\git.exe 包装进程。
+//!   （`crate::proc::resolve_direct_git`）绕开 cmd\git.exe 包装进程。
 //! - [`StatusImpl::Gix`]：gix status 平台（HEAD 树 vs index 与 index vs
 //!   worktree 并行），映射到同一模型；rename 跟踪与 git CLI 默认对齐
 //!   （tree-index 侧 `status.renames` 默认开启，index-worktree 侧关闭）。
@@ -368,7 +368,7 @@ fn direct_git_binary() -> &'static Path {
     DIRECT_GIT.get_or_init(|| {
         #[cfg(windows)]
         {
-            crate::cat_file::resolve_direct_git("git").unwrap_or_else(|| Path::new("git").into())
+            crate::proc::resolve_direct_git("git").unwrap_or_else(|| Path::new("git").into())
         }
         #[cfg(not(windows))]
         {

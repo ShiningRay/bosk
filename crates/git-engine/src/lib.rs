@@ -25,6 +25,12 @@
 //!   status 平台 / 系统 git CLI porcelain v2 -z）映射到统一
 //!   [`StatusEntry`] 模型；默认走基准胜者 [`StatusImpl::Gix`]，
 //!   [`GitEngine::status_with`] 配置切换（见 [`status`]）。
+//! - **remote 执行器**（issue #27，§6.2「所有写操作」行 + 凭据行、§8 R5）：
+//!   fetch/pull/push 一律经系统 `git` CLI 子进程（argv 数组，绝不拼 shell
+//!   字符串），流式进度（`--progress` stderr 的 `\r`/`\n` 行 → 结构化
+//!   [`RemoteEvent`]）、取消/超时（kill 进程树，无僵尸）、凭据
+//!   （`GIT_TERMINAL_PROMPT=0` + 自定义 `GIT_ASKPASS` 回调桥 + OS keychain
+//!   存储抽象；SSH 走系统 ssh-agent，本层不接管）。见 [`remote`]。
 //! - **公开 API 不暴露 gix 类型**：gix 只存在于 crate 内部（`gix_impl`）。
 //!
 //! # 用法
@@ -53,6 +59,7 @@
 pub mod cat_file;
 pub mod error;
 pub mod model;
+pub mod remote;
 pub mod status;
 pub mod stream;
 pub mod verify;
@@ -60,6 +67,7 @@ pub mod write;
 
 mod engine;
 mod gix_impl;
+mod proc;
 
 pub use cat_file::{CatFileConfig, CatFileMeta, CatFileObject, CatFilePool, CatFileType};
 pub use engine::{GitEngine, open};
@@ -76,3 +84,8 @@ pub use status::{
 };
 pub use stream::{CommitStream, DrainEvent, DrainOutcome, StreamEvent, drain_available};
 pub use write::{GitWriteEngine, WriteError, WriteErrorKind, WriteEvent, WriteOp, WriteOutcome};
+pub use remote::{
+    redact_url_credentials, AskpassRequest, CredentialProvider, CredentialStore, CredentialStoreError,
+    FetchOptions, GitRemote, KeyringCredentialStore, MemoryCredentialStore, ProgressEvent, ProgressPhase,
+    PullOptions, PullStrategy, PushOptions, RemoteError, RemoteEvent, RemoteOutcome, RunOptions,
+};

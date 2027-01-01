@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+task-scheduler = { path = "../task-scheduler" }
 # crates.io 最新可编译版本（2026-11-22 发布），rust_version 1.95 <= 本机
 # rustc 1.101.0。精确锁定（docs/plan.md §6.3 依赖纪律）。
 # basic = blob-diff + revision + index 的最小读路径集合；sha1 必带
@@ -18,4 +19,8 @@ publish.workspace = true
 # status（issue #12）：gix-status 0.38（worktree-rewrites = rename/copy
 # 检测）+ gix-dir（dirwalk/untracked）+ gix-diff/index（HEAD vs index 树比对）。
 gix = { version = "=0.91.0", default-features = false, features = ["basic", "sha1", "parallel", "status"] }
-
+# keyring 4.2.0（2026-08-29 发布，当前 max_stable；5.x 仍是 beta，不用）：
+# issue #27 凭据存储（OS keychain 抽象）。default 的 v1 组合 =
+# apple-native/keychain + windows-native + zbus secret service，
+# 是该 crate 官方维护、三平台均可编译的组合；凭据明文绝不写日志/错误。
+keyring = "=4.2.0"
