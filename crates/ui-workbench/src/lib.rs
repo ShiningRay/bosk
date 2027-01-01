@@ -15,6 +15,8 @@
 //! §4.3 实测教训）。Code Review 以此为门禁。
 
 pub mod panels;
+pub mod preferences;
+pub mod settings;
 pub mod state;
 pub mod virtual_list;
 pub mod workbench;
@@ -24,9 +26,11 @@ pub use panels::{
     StatusPanel,
 };
 pub use state::{LayoutStore, TabState, WorkbenchState, STATE_VERSION, default_state_dir};
+pub use preferences::{SettingsGlobal, open_preferences, preferences_pages};
+pub use settings::{SETTINGS_FILE_NAME, Settings, SettingsStore, keys as settings_keys};
 pub use virtual_list::{virtual_list_state, PlaceholderRows, RowProvider, VirtualListDelegate};
 pub use workbench::{
     ActivateRepoTab1, ActivateRepoTab2, ActivateRepoTab3, ActivateRepoTab4, ActivateRepoTab5,
-    ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, WINDOW_TITLE,
-    WorkbenchView, default_repos, tab_action_bindings,
+    ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, OpenPreferences,
+    WINDOW_TITLE, WorkbenchView, default_repos, preferences_key_bindings, tab_action_bindings,
 };
