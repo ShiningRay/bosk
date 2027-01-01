@@ -64,6 +64,11 @@ fn ssh_key_existence_and_non_file_checks() {
     assert_eq!(missing.issues, vec![SshKeyIssue::Missing]);
 
     let key_path = root.write("id_work", "synthetic key placeholder\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let existing = check_ssh_key(&key_path);
     assert!(existing.exists);
     assert!(existing.is_file);
