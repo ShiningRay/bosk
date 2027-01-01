@@ -167,6 +167,11 @@ fn scenario_submodules(name: &str) -> Fixture {
     // mysub2：子仓内新提交（SC.. 形态）。
     git(
         &dir.join("mysub2"),
+        &["config", "user.email", "test@bosk.local"],
+    );
+    git(&dir.join("mysub2"), &["config", "user.name", "Bosk Test"]);
+    git(
+        &dir.join("mysub2"),
         &["commit", "--allow-empty", "-m", "sm c2"],
     );
     f

@@ -278,12 +278,14 @@ fn main() {
             inproc_peak_mib = inproc_peak_mib.max(peak);
         }
 
-        let mut child_peak = None;
         #[cfg(windows)]
-        if matches!(backend, StatusImpl::GitCli) {
-            child_peak = job::measure_child_peak_commit(std::path::Path::new(&repo))
-                .map(|(peak, _bytes)| peak);
-        }
+        let child_peak = if matches!(backend, StatusImpl::GitCli) {
+            job::measure_child_peak_commit(std::path::Path::new(&repo)).map(|(peak, _bytes)| peak)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let child_peak: Option<u64> = None;
 
         let min = times_ms.iter().cloned().fold(f64::INFINITY, f64::min);
         let p50 = median(times_ms.clone());
