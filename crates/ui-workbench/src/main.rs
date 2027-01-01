@@ -4,7 +4,7 @@
 //! 用法：
 //! ```text
 //! ui-workbench [--state-dir <dir>] [--bench [--count N] [--repo <path>]]
-//!              [--diff-bench] [--sidebar-bench] [repo1 repo2 ...]
+//!              [--diff-bench] [--sidebar-bench] [--status-bench] [repo1 repo2 ...]
 //! ```
 //! - 位置参数：要打开的仓库路径（可多个，一个仓库一个标签）；
 //! - `--state-dir <dir>`：布局 JSON 存放目录（默认平台应用数据目录下的
@@ -23,6 +23,10 @@
 //!   （5,000 refs：2,500 本地分支 + 1,500 远程分支/3 remote + 1,000 标签 +
 //!   annotated tag），脚本化展开全部分组 → 虚拟 Tree 滚动采帧 → 过滤/清空
 //!   计时；SIDEBARBENCH 行打印到 stdout，报告后 2.5s 自动关窗。
+//! - `--status-bench`：issue #20 实测模式——默认打开 `dirty-50k` 夹具
+//!   （`--repo <path>` 覆盖），Status 面板后台扫描加载 → 虚拟列表脚本化
+//!   滚动采帧 → 打印 STATUSBENCH（条目/分组计数、加载耗时、滚动 p50/p99），
+//!   报告后保留窗口 8s 供外部截图。
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -32,12 +36,14 @@ use git_engine::Oid;
 use gpui_kit::{AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
 use ui_workbench::{
     BenchRun, COMMIT_GRAPH_WINDOW, DiffBenchRun, LayoutStore, SettingsGlobal, SettingsStore,
-    SidebarBenchRun, WINDOW_TITLE, WorkbenchView, default_state_dir, preferences_key_bindings,
-    register_workbench_panels, tab_action_bindings,
+    SidebarBenchRun, StatusBenchRun, WINDOW_TITLE, WorkbenchView, default_state_dir,
+    preferences_key_bindings, register_workbench_panels, tab_action_bindings,
 };
 
 /// bench 默认基准仓库（issue #18：repo-1m 合成基准仓，1,000,000 commits）。
 const BENCH_DEFAULT_REPO: &str = r"C:\Users\ShiningRay\bench-fixtures\repo-1m";
+/// status bench 默认夹具（issue #20：dirty-50k 脏工作区）。
+const STATUS_BENCH_DEFAULT_REPO: &str = r"C:\Users\ShiningRay\bench-fixtures\dirty-50k";
 
 struct Cli {
     repos: Vec<PathBuf>,
@@ -47,6 +53,7 @@ struct Cli {
     bench_repo: Option<PathBuf>,
     diff_bench: bool,
     sidebar_bench: bool,
+    status_bench: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -58,6 +65,7 @@ fn parse_cli() -> Cli {
         bench_repo: None,
         diff_bench: false,
         sidebar_bench: false,
+        status_bench: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -80,6 +88,7 @@ fn parse_cli() -> Cli {
             }
             "--diff-bench" => cli.diff_bench = true,
             "--sidebar-bench" => cli.sidebar_bench = true,
+            "--status-bench" => cli.status_bench = true,
             other => cli.repos.push(PathBuf::from(other)),
         }
     }
@@ -292,7 +301,13 @@ fn main() {
         );
     }
     let bench_repo = cli.bench_repo.clone().unwrap_or_else(|| PathBuf::from(BENCH_DEFAULT_REPO));
-    let repos = if let Some(dir) = &sidebar_bench_fixture {
+    let repos = if cli.status_bench {
+        // status bench：dirty-50k 夹具（--repo 可覆盖）。
+        vec![cli
+            .bench_repo
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(STATUS_BENCH_DEFAULT_REPO))]
+    } else if let Some(dir) = &sidebar_bench_fixture {
         vec![dir.clone()]
     } else if let Some((dir, ..)) = &diff_bench_fixture {
         // diff bench：单仓库标签（夹具仓库）。
@@ -308,10 +323,9 @@ fn main() {
         // 拿不到应用数据目录时退回临时目录，保持持久化可用、可观察。
         // bench 默认用一次性临时目录：不读用户已存布局（保证默认装配），
         // 也不污染真实布局文件。
-        None if cli.bench || cli.diff_bench || cli.sidebar_bench => std::env::temp_dir().join(format!(
-            "bosk-workbench-bench-{}",
-            std::process::id()
-        )),
+        None if cli.bench || cli.diff_bench || cli.sidebar_bench || cli.status_bench => {
+            std::env::temp_dir().join(format!("bosk-workbench-bench-{}", std::process::id()))
+        }
         None => default_state_dir().unwrap_or_else(|| std::env::temp_dir().join("bosk-workbench")),
     };
     let layout_store = LayoutStore::new(&state_dir);
@@ -334,16 +348,17 @@ fn main() {
     if !settings_store.resolve().general.remember_tabs {
         saved = None;
     }
-    if cli.bench || cli.diff_bench || cli.sidebar_bench {
+    if cli.bench || cli.diff_bench || cli.sidebar_bench || cli.status_bench {
         saved = None; // bench 永远默认装配
     }
     println!(
-        "ui-workbench: repos={:?} state_dir={} bench={} diff_bench={} sidebar_bench={} bench_count={}",
+        "ui-workbench: repos={:?} state_dir={} bench={} diff_bench={} sidebar_bench={} status_bench={} bench_count={}",
         repos,
         layout_store.dir().display(),
         cli.bench,
         cli.diff_bench,
         cli.sidebar_bench,
+        cli.status_bench,
         cli.bench_count,
     );
 
@@ -372,6 +387,9 @@ fn main() {
                 cx.set_global(SidebarBenchRun {
                     filter_query: "branch-125".to_string(),
                 });
+            }
+            if cli.status_bench {
+                cx.set_global(StatusBenchRun { hold_ms: 8000 });
             }
 
             let options = WindowOptions {

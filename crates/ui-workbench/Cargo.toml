@@ -35,6 +35,9 @@ git-engine = { path = "../git-engine" }
 git-graph = { path = "../git-graph" }
 task-scheduler = { path = "../task-scheduler" }
 diff-core = { path = "../diff-core" }
+# Status 面板（issue #20）：watcher::watch_repo 驱动防抖刷新（同仓 path
+# 依赖；watcher 自身只有已锁定的 notify = 9.0.1，不引入新第三方）。
+watcher = { path = "../watcher" }
 
 # dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
 # 不影响正常构建产物。

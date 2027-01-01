@@ -9,14 +9,15 @@
 //! 已挂载：#18 Commit Graph（[`CommitListPanel`] → [`CommitGraphView`]，接
 //! viewmodels `RepoSession`）、#17 Sidebar（[`SidebarView`]，refs 分组树 +
 //! 虚拟 Tree + 过滤 + 右键菜单骨架 + 跳转 Commit Graph）、#19 Diff
-//! ([`DiffPanel`])。后续挂载：#20 Status 替换底 dock 占位；Dock 位置由
-//! 布局 JSON 决定，不在面板内写死。
+//! ([`DiffPanel`])、#20 Status（[`StatusPanel`] → [`StatusView`]，分组
+//! 虚拟列表 + watcher 防抖刷新）。Dock 位置由布局 JSON 决定，不在面板内
+//! 写死。
 
 use gpui_kit::component::dock::{
     BasePanel, DockArea, DockLayout, DockPlacement, Panel as DockPanel, PanelEvent, panel_handle,
     register_panel,
 };
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, div, px,
@@ -26,6 +27,7 @@ use serde_json::json;
 use crate::commit_graph::{CommitGraphSession, CommitGraphView, SessionEntry, SessionRegistry};
 use crate::diff_view::DiffPanelView;
 use crate::sidebar::SidebarView;
+use crate::status_view::{StatusBenchRun, StatusView};
 
 /// 面板名（持久化契约，冻结）。
 pub const SIDEBAR_PANEL: &str = "SidebarPanel";
@@ -402,18 +404,87 @@ impl Render for DiffPanel {
 }
 
 // ---------------------------------------------------------------------------
-// Status（底 dock tab；#20 挂载点）
+// Status（底 dock tab；#20：工作区 status 文件列表 + watcher 刷新）
 // ---------------------------------------------------------------------------
 
+/// 底部 Status 面板（issue #20）。面板名冻结为 `StatusPanel`（持久化契约）；
+/// 内容实现见 [`StatusView`]（已暂存 / 未暂存 / 未跟踪 / 冲突分组 + 虚拟
+/// List + watcher 防抖刷新 + 手动刷新）。
 pub struct StatusPanel {
     focus: FocusHandle,
+    view: Option<StatusView>,
+    /// 无会话时的占位说明（注册表未命中 / 仓库打开失败的透出）。
+    placeholder: SharedString,
 }
 
 impl StatusPanel {
+    /// 不查注册表的构建（无仓库上下文路径）：占位视图。
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
+            view: None,
+            placeholder: SharedString::from("Status：未连接仓库会话（#20）"),
         }
+    }
+
+    /// 以显式会话构建（测试注入 / 特殊装配路径用）。
+    pub fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: std::sync::Arc<CommitGraphSession>,
+    ) -> Self {
+        Self::with_entry(
+            window,
+            cx,
+            SessionEntry {
+                session: Some(session),
+                error: None,
+                diff: None,
+            },
+        )
+    }
+
+    /// 面板构建的正式入口：按 DockArea EntityId 从注册表取该标签的会话
+    /// （与 [`SidebarPanel::for_area`] 同一装配纪律）。
+    pub fn for_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry(window, cx, entry)
+    }
+
+    fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+        let focus = cx.focus_handle();
+        match entry.session {
+            Some(session) => Self {
+                focus,
+                view: Some(StatusView::new(session, window, cx)),
+                placeholder: SharedString::from(""),
+            },
+            None => Self {
+                focus,
+                view: None,
+                placeholder: SharedString::from(
+                    entry
+                        .error
+                        .unwrap_or_else(|| "Status：未连接仓库会话（#20）".to_string()),
+                ),
+            },
+        }
+    }
+
+    /// Status 视图（会话已连接时）。
+    pub fn status_view(&self) -> Option<&StatusView> {
+        self.view.as_ref()
+    }
+
+    /// Status 视图（可变；刷新/轮询/切换后端入口，测试与泵共用）。
+    pub fn status_view_mut(&mut self) -> Option<&mut StatusView> {
+        self.view.as_mut()
     }
 }
 
@@ -425,7 +496,11 @@ impl BasePanel for StatusPanel {
 
 impl DockPanel for StatusPanel {
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        SharedString::from("Status 占位")
+        if self.view.is_some() {
+            SharedString::from("Status · 工作区")
+        } else {
+            SharedString::from("Status · 未连接仓库")
+        }
     }
 }
 
@@ -439,27 +514,20 @@ impl Focusable for StatusPanel {
 impl Render for StatusPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let files = [
-            ("M", "crates/ui-workbench/src/lib.rs"),
-            ("M", "crates/ui-workbench/src/workbench.rs"),
-            ("A", "crates/ui-workbench/Cargo.toml"),
-        ];
-        let mut col = v_flex().size_full().p_2().gap_1().text_size(px(12.0));
-        col = col.child(
-            div()
-                .text_color(muted)
-                .text_size(px(11.0))
-                .child("Status 占位（#20 将挂载工作区文件列表）"),
-        );
-        for (tag, path) in files {
-            col = col.child(
-                h_flex()
-                    .gap_2()
-                    .child(div().w(px(14.0)).flex_none().text_color(muted).child(tag))
-                    .child(div().overflow_hidden().text_ellipsis().child(path)),
-            );
+        match self.view.as_mut() {
+            Some(view) => view.render(cx),
+            None => v_flex()
+                .size_full()
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(self.placeholder.clone()),
+                ),
         }
-        col
     }
 }
 
@@ -481,7 +549,8 @@ pub fn install_default_layout(
     let sidebar = panel_handle(cx.new(|cx| SidebarPanel::for_area(window, cx, Some(area_id))));
     let commits = panel_handle(cx.new(|cx| CommitListPanel::for_area(window, cx, Some(area_id))));
     let diff = panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, Some(area_id))));
-    let status = panel_handle(cx.new(StatusPanel::new));
+    let status = panel_handle(cx.new(|cx| StatusPanel::for_area(window, cx, Some(area_id))));
+    let status_id = status.panel_id(cx);
 
     area.set_center(
         DockLayout::tabs().panel_view(commits, cx),
@@ -504,6 +573,12 @@ pub fn install_default_layout(
     );
     area.set_dock_size(DockPlacement::Left, LEFT_DOCK_SIZE, window, cx);
     area.set_dock_size(DockPlacement::Bottom, BOTTOM_DOCK_SIZE, window, cx);
+    // status bench：默认展开 Status 签并加高底 dock，保证面板真正布局/渲染
+    //（虚拟列表滚动需要实测可视区高度）；非 bench 路径保持默认形状。
+    if cx.has_global::<StatusBenchRun>() {
+        area.set_dock_size(DockPlacement::Bottom, px(360.0), window, cx);
+        area.select_panel(status_id, window, cx);
+    }
 }
 
 /// 注册四个面板的恢复 builder。必须在任何 `DockArea::load` 之前调用
@@ -524,8 +599,9 @@ pub fn register_workbench_panels(cx: &mut App) {
         let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
         panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, area_id)))
     });
-    register_panel(cx, STATUS_PANEL, |_ctx, _window, cx| {
-        panel_handle(cx.new(StatusPanel::new))
+    register_panel(cx, STATUS_PANEL, |_ctx, window, cx| {
+        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
+        panel_handle(cx.new(|cx| StatusPanel::for_area(window, cx, area_id)))
     });
 }
 

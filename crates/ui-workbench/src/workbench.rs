@@ -181,9 +181,15 @@ impl WorkbenchView {
         view.ensure_active_session_started();
         // 活动标签的 Sidebar refs 刷新（issue #17；切标签时同入口）。
         view.refresh_active_refs();
+        // 活动标签的 Status watcher 监听 + 首扫（issue #20：仅活动标签监听，
+        // 切标签停止旧监听、启动新监听）。
+        view.start_active_status_watch();
         // 注册表清理挂到视图释放：窗口关闭 → 会话 drop → 后台任务取消。
         cx.on_release(|view, cx| {
             for tab in &view.tabs {
+                if let Some(session) = &tab.session {
+                    session.stop_status_watch();
+                }
                 SessionRegistry::detach(cx, tab.area.entity_id());
             }
         })
@@ -307,12 +313,58 @@ impl WorkbenchView {
 
     fn activate_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.tabs.len() && ix != self.active {
+            // 切标签：停止旧标签 watcher（drop 即停/join），刷新并监听新标签。
+            if let Some(old) = self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.session.as_ref())
+            {
+                old.stop_status_watch();
+            }
             self.active = ix;
             self.ensure_active_session_started();
             self.refresh_active_refs();
+            if let Some(session) = self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.session.as_ref())
+            {
+                session.refresh_status();
+                if !session.start_status_watch()
+                    && let Some(err) = session.status_watch_error()
+                {
+                    eprintln!(
+                        "ui-workbench: start status watcher for {} failed: {err}",
+                        session.repo_path().display()
+                    );
+                }
+            }
             self.sync_settings_repo_path(cx);
             self.request_save(cx);
             cx.notify();
+        }
+    }
+
+    /// 活动标签的 Status watcher 启动（issue #20；面板构建时可能已触发首扫，
+    /// 若未触发则补一次；watcher 仅活动标签启动）。
+    fn start_active_status_watch(&mut self) {
+        if let Some(session) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.session.as_ref())
+        {
+            let snapshot = session.status_snapshot();
+            if snapshot.entries.is_none() && !snapshot.loading {
+                session.refresh_status();
+            }
+            if !session.start_status_watch()
+                && let Some(err) = session.status_watch_error()
+            {
+                eprintln!(
+                    "ui-workbench: start status watcher for {} failed: {err}",
+                    session.repo_path().display()
+                );
+            }
         }
     }
 

@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use git_engine::{CommitQuery, CommitRow, GitEngine, Oid, RefInfo, RefKind};
+use git_engine::{CommitQuery, CommitRow, GitEngine, Oid, RefInfo, RefKind, StatusImpl};
 use git_graph::{GraphBuilder, LaneRow};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListState};
@@ -46,6 +46,7 @@ use viewmodels::{ChangeNotice, CommitListSnapshot, CommitListStatus, RepoSession
 
 use crate::diff_view::{DiffBridge, SelectionHub};
 use crate::panels::CommitListPanel;
+use crate::status_view::{StatusHub, StatusSnapshot};
 use crate::virtual_list::{RowProvider, virtual_list_state};
 
 /// 默认加载窗口上限（issue #18「10 万提交预算」；§6.3.1 常驻内存几十 MB）。
@@ -487,12 +488,18 @@ pub struct CommitGraphSession {
     jump: JumpHub,
     /// Sidebar refs 后台加载状态（issue #17）。
     refs: Arc<RefsHub>,
+    /// Status 工作区扫描 + watcher 监听（issue #20）。
+    status: Arc<StatusHub>,
 }
 
 impl CommitGraphSession {
     /// 打开仓库并创建会话（尚未开始流式读取）。
     pub fn open(path: impl AsRef<Path>) -> Result<Self, git_engine::EngineError> {
         let session = RepoSession::open_repo(path.as_ref())?;
+        let status = Arc::new(StatusHub::new(
+            Arc::clone(session.engine()),
+            path.as_ref().to_path_buf(),
+        ));
         Ok(Self {
             repo_path: path.as_ref().to_path_buf(),
             session,
@@ -502,13 +509,16 @@ impl CommitGraphSession {
             stream_error: Mutex::new(None),
             jump: JumpHub::default(),
             refs: Arc::new(RefsHub::default()),
+            status,
         })
     }
 
     /// 已有引擎创建会话（测试注入用）。
     pub fn with_engine(engine: Arc<dyn GitEngine>) -> Self {
+        let repo_path = engine.repo_path().to_path_buf();
+        let status = Arc::new(StatusHub::new(Arc::clone(&engine), repo_path.clone()));
         Self {
-            repo_path: engine.repo_path().to_path_buf(),
+            repo_path,
             session: RepoSession::with_engine(engine),
             created: Instant::now(),
             stream_started: AtomicBool::new(false),
@@ -516,6 +526,7 @@ impl CommitGraphSession {
             stream_error: Mutex::new(None),
             jump: JumpHub::default(),
             refs: Arc::new(RefsHub::default()),
+            status,
         }
     }
 
@@ -618,6 +629,51 @@ impl CommitGraphSession {
             self.refs.finish(Err(format!("无法启动 refs 加载线程：{err}")));
         }
         true
+    }
+
+    // -----------------------------------------------------------------------
+    // Status 工作区列表（issue #20）
+    // -----------------------------------------------------------------------
+
+    /// Status 后台扫描快照（Status 面板数据源；无主线程 IO）。
+    pub fn status_snapshot(&self) -> StatusSnapshot {
+        self.status.snapshot()
+    }
+
+    /// 触发一次后台 status 扫描（切标签 / 手动刷新 / watcher 批次共用；
+    /// 在飞期间合并为一次 pending 重扫）。
+    pub fn refresh_status(&self) -> bool {
+        self.status.refresh()
+    }
+
+    /// 当前 status 后端（默认 [`StatusImpl::Gix`]；可配留后续界面）。
+    pub fn status_impl(&self) -> StatusImpl {
+        self.status.backend()
+    }
+
+    /// 切换 status 后端并触发重扫（`Gix` / `GitCli`）。
+    pub fn set_status_impl(&self, backend: StatusImpl) -> bool {
+        self.status.set_backend(backend)
+    }
+
+    /// 建立该标签仓库的 watcher 监听（幂等；切到该标签时调用）。
+    pub fn start_status_watch(&self) -> bool {
+        self.status.start_watch()
+    }
+
+    /// 停止该标签仓库的 watcher 监听（切走标签 / 关闭标签时调用；幂等）。
+    pub fn stop_status_watch(&self) {
+        self.status.stop_watch();
+    }
+
+    /// 该标签仓库的 watcher 是否在监听。
+    pub fn is_status_watching(&self) -> bool {
+        self.status.is_watching()
+    }
+
+    /// watcher 建立失败时的错误文本（None = 正常）。
+    pub fn status_watch_error(&self) -> Option<String> {
+        self.status.watch_error()
     }
 }
 

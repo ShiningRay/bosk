@@ -8,7 +8,9 @@
 //! - #17 Sidebar → 左 dock 的 [`panels::SidebarPanel`]（[`sidebar`]：
 //!   分支/远程/标签分组树 + 虚拟 Tree + 过滤搜索 + 右键菜单骨架 +
 //!   Commit Graph 跳转联动）
-//! - #20 Status → 底 dock 的 [`panels::StatusPanel`]（占位）
+//! - #20 Status → 底 dock 的 [`panels::StatusPanel`]（[`status_view`]：
+//!   工作区 status 文件列表 + staged/unstaged/untracked/unmerged 分组 +
+//!   虚拟列表 + watcher 防抖刷新 + 手动刷新）
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
 //!
@@ -25,6 +27,7 @@ pub mod preferences;
 pub mod settings;
 pub mod sidebar;
 pub mod state;
+pub mod status_view;
 pub mod virtual_list;
 pub mod workbench;
 
@@ -48,6 +51,11 @@ pub use sidebar::{
     SidebarTreeData, SidebarView, TAGS_GROUP_ID, leaf_id, remote_group_id,
 };
 pub use state::{LayoutStore, TabState, WorkbenchState, STATE_VERSION, default_state_dir};
+pub use status_view::{
+    FlatRow, STATUS_ROW_HEIGHT, StatusBenchRun, StatusCounts, StatusGroup, StatusHub, StatusRows,
+    StatusSnapshot, StatusView, StatusViewData, kind_letter, state_letter,
+};
+pub use status_view::StatusRow;
 pub use preferences::{SettingsGlobal, open_preferences, preferences_pages};
 pub use settings::{SETTINGS_FILE_NAME, Settings, SettingsStore, keys as settings_keys};
 pub use virtual_list::{virtual_list_state, PlaceholderRows, RowProvider, VirtualListDelegate};
