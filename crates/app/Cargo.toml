@@ -1,0 +1,13 @@
+[package]
+name = "bosk-app"
+description = "Bosk Phase 0 scaffold: minimal GPUI window + text input smoke shell"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# gpui 默认 features 保留（Windows 上包含 windows-manifest，用于嵌入应用清单）。
+gpui = { workspace = true }
+# Windows 桌面目标无需 platform features（见根 Cargo.toml 注释）。
+gpui_platform = { workspace = true }
+gpui-kit = { workspace = true }
