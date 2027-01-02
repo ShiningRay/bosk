@@ -10,7 +10,10 @@
 //!   Commit Graph 跳转联动）
 //! - #20 Status → 底 dock 的 [`panels::StatusPanel`]（[`status_view`]：
 //!   工作区 status 文件列表 + staged/unstaged/untracked/unmerged 分组 +
-//!   虚拟列表 + watcher 防抖刷新 + 手动刷新）
+//!   虚拟列表 + watcher 防抖刷新 + 手动刷新；#115 增加每行显式「暂存」/
+//!   「取消暂存」与工具栏「全部暂存」/「全部取消暂存」按钮，写路径全部经
+//!   `git-write` API，操作后刷新 Status / 提交面板，失败展示 `index.lock`
+//!   等错误并可重试）
 //! - #66 GitHub PR → 中间 center 区标签页 [`panels::PullRequestPanel`]
 //!   （[`github_pr`] + [`pr_panel`]：PR 列表过滤 / 分支↔PR 徽标 / 只读详情 /
 //!   checks / PR diff；#67 增加 checkout/worktree 与显式确认的 PR 写操作）
@@ -132,10 +135,11 @@ pub use signing_ui::{
     upsert_allowed_signer_action, verify_commit_details_blocking,
 };
 pub use state::{LayoutStore, STATE_VERSION, TabState, WorkbenchState, default_state_dir};
-pub use status_view::StatusRow;
 pub use status_view::{
-    FlatRow, STATUS_ROW_HEIGHT, StatusBenchRun, StatusCounts, StatusGroup, StatusHub, StatusRows,
-    StatusSnapshot, StatusView, StatusViewData, kind_letter, state_letter,
+    FlatRow, STATUS_ROW_HEIGHT, StageFailureKind, StageOperation, StageRowAction, StatusBenchRun,
+    StatusCounts, StatusGroup, StatusHub, StatusRow, StatusRows, StatusSnapshot, StatusView,
+    StatusViewData, classify_stage_error, describe_stage_error, kind_letter, row_stage_action,
+    row_stage_paths, state_letter,
 };
 pub use virtual_list::{PlaceholderRows, RowProvider, VirtualListDelegate, virtual_list_state};
 pub use workbench::{

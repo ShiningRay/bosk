@@ -37,6 +37,23 @@
 //! 停止监听并 join 线程（`RepoWatcher` drop 即停，无泄漏）；手动刷新按钮
 //! 走同一 `refresh()` 入口。
 //!
+//! # 暂存 / 取消暂存（issue #115 / #112 UI 部分）
+//!
+//! 每行右侧提供显式操作按钮：已暂存行「取消暂存」（`unstage_paths`），
+//! 未暂存 / 未跟踪 / 未解决冲突行「暂存」（`stage_paths`）；rename 行同时
+//! 传递 `orig_path` 与 `path`（git 的 rename 在索引中由「删旧 + 加新」两个
+//! 条目构成，只传一侧会留下半暂存状态）。工具栏提供「全部暂存」
+//! （`stage_all`）与「全部取消暂存」（`unstage_all`）。
+//!
+//! 写操作全部经 `git-write` 公开 API（后台线程执行，不拼 shell 字符串），
+//! 仅由用户显式点击触发，绝不自动暂存 / 取消暂存。操作在飞时禁用全部
+//! 暂存按钮并显示「正在暂存…」；成功后触发会话 status 重扫（Status 面板
+//! 与提交/Amend 面板共享同一 [`CommitGraphSession`] 的 status 快照，因此
+//! 提交面板的暂存列表同步刷新；暂存只改索引不改 refs / 提交历史，Commit
+//! Graph 无需重载）；失败（如 `index.lock` 冲突）以红色错误条展示并保留
+//! 可重试能力（`git-write` 的 `retry_on_lock` 对锁冲突退避重试，耗尽后
+//! 提示用户稍后重试，绝不自动删除别人的 `index.lock`）。
+//!
 //! # 生命周期
 //!
 //! 每仓库标签一份 [`StatusHub`]（挂在 `CommitGraphSession` 上）；监听线程
@@ -46,9 +63,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use git_engine::{GitEngine, StatusEntry, StatusImpl, StatusKind, StatusState};
+use git_engine::{GitEngine, StatusEntry, StatusImpl, StatusKind, StatusState, WriteErrorKind};
+use git_write::{GitCliWriteEngine, RetryPolicy, StageError, retry_on_lock};
 use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -181,6 +200,145 @@ impl StatusRow {
     /// 该行是否 rename/copy（`orig_path → path`）。
     pub fn is_rename(&self) -> bool {
         self.renamed && self.orig_path.is_some()
+    }
+}
+
+/// 单个 Status 行可执行的显式写操作（issue #115）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageRowAction {
+    /// `git-write::stage_paths`（未暂存 / 未跟踪 / 未解决冲突行）。
+    Stage,
+    /// `git-write::unstage_paths`（已暂存行）。
+    Unstage,
+}
+
+impl StageRowAction {
+    /// 按钮文案。
+    pub fn label(self) -> &'static str {
+        match self {
+            StageRowAction::Stage => "暂存",
+            StageRowAction::Unstage => "取消暂存",
+        }
+    }
+
+    /// 稳定键（元素 id / 测试 / 日志）。
+    pub fn key(self) -> &'static str {
+        match self {
+            StageRowAction::Stage => "stage",
+            StageRowAction::Unstage => "unstage",
+        }
+    }
+}
+
+/// 依据条目所在分组决定可用操作：
+/// - 已暂存（Staged）→ [`StageRowAction::Unstage`]；
+/// - 未暂存（Unstaged）/ 未跟踪（Untracked）/ 未解决冲突（Unmerged）
+///   → [`StageRowAction::Stage`]（对冲突文件执行 `git add` 即标记已解决）。
+///
+/// 同一文件的 staged + unstaged 两侧是两行，各自只提供对应方向的操作。
+pub fn row_stage_action(row: &StatusRow) -> Option<StageRowAction> {
+    match row.group {
+        StatusGroup::Staged => Some(StageRowAction::Unstage),
+        StatusGroup::Unstaged | StatusGroup::Untracked | StatusGroup::Unmerged => {
+            Some(StageRowAction::Stage)
+        }
+    }
+}
+
+/// 行操作传给 `git-write` 的路径集。
+///
+/// rename/copy 行同时包含 `orig_path` 与 `path`：git 索引中的 rename 是
+/// 删除旧路径 + 新增新路径两个条目，只传一侧会留下半暂存状态（例如只
+/// 取消暂存新路径会残留「旧路径已删除」的暂存项）。
+pub fn row_stage_paths(row: &StatusRow) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if row.is_rename()
+        && let Some(orig) = &row.orig_path
+        && orig != &row.path
+    {
+        paths.push(PathBuf::from(orig));
+    }
+    paths.push(PathBuf::from(&row.path));
+    paths
+}
+
+/// Status 面板发起的一次写操作（工具栏 / 行按钮共用后台任务槽）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageOperation {
+    /// 暂存指定路径集（`stage_paths`）。
+    StagePaths,
+    /// 取消暂存指定路径集（`unstage_paths`）。
+    UnstagePaths,
+    /// 暂存整个工作区（`stage_all`）。
+    StageAll,
+    /// 取消暂存整个工作区（`unstage_all`）。
+    UnstageAll,
+}
+
+impl StageOperation {
+    /// 操作进行中的提示文案。
+    pub fn progress_label(self) -> &'static str {
+        match self {
+            StageOperation::StagePaths => "正在暂存…",
+            StageOperation::UnstagePaths => "正在取消暂存…",
+            StageOperation::StageAll => "正在全部暂存…",
+            StageOperation::UnstageAll => "正在全部取消暂存…",
+        }
+    }
+
+    /// 操作失败时的动作名（拼入错误文案）。
+    pub fn label(self) -> &'static str {
+        match self {
+            StageOperation::StagePaths => "暂存",
+            StageOperation::UnstagePaths => "取消暂存",
+            StageOperation::StageAll => "全部暂存",
+            StageOperation::UnstageAll => "全部取消暂存",
+        }
+    }
+}
+
+/// 暂存 / 取消暂存失败类别（UI 展示 + 测试断言）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageFailureKind {
+    /// `index.lock` / git 锁冲突（`WriteErrorKind::LockConflict`），可重试。
+    LockConflict,
+    /// 路径被 git 拒绝（`StageError::PathsRejected` / `InvalidPath`）。
+    Rejected,
+    /// 其它失败（spawn / 权限 / 未知 git 错误）。
+    Failed,
+}
+
+/// 把 `StageError` 归类为 UI 失败类别。
+pub fn classify_stage_error(error: &StageError) -> StageFailureKind {
+    match error {
+        StageError::InvalidPath { .. } | StageError::PathsRejected { .. } => {
+            StageFailureKind::Rejected
+        }
+        StageError::Failed { error } => match error.kind {
+            WriteErrorKind::LockConflict => StageFailureKind::LockConflict,
+            WriteErrorKind::Precondition => StageFailureKind::Rejected,
+            _ => StageFailureKind::Failed,
+        },
+    }
+}
+
+/// 生成给用户看的失败说明（中文动作名 + git 原始错误 + 恢复建议）。
+pub fn describe_stage_error(error: &StageError, operation: StageOperation) -> String {
+    let write_error = error.to_write_error();
+    match classify_stage_error(error) {
+        StageFailureKind::LockConflict => format!(
+            "{}失败：仓库被 index.lock 锁定（LockConflict）——{}。请确认其它 git 操作已结束后重试（可重试；Bosk 不会自动删除锁文件）",
+            operation.label(),
+            write_error.message
+        ),
+        StageFailureKind::Rejected => {
+            format!("{}被 git 拒绝：{}", operation.label(), write_error.message)
+        }
+        StageFailureKind::Failed => format!(
+            "{}失败：{}（可重试）",
+            operation.label(),
+            write_error.message
+        ),
     }
 }
 
@@ -656,11 +814,14 @@ fn watch_loop(weak: Weak<StatusHub>, rx: std::sync::mpsc::Receiver<ChangeBatch>)
 struct StatusShared {
     flat: Arc<Vec<FlatRow>>,
     selected: Option<usize>,
+    /// 暂存写操作在飞时禁用所有行操作按钮。
+    busy: bool,
 }
 
 /// 虚拟 List 的行数据源：只对可视行被调用（虚拟化纪律 §8 R3）。
 pub struct StatusRows {
     shared: Arc<Mutex<StatusShared>>,
+    panel: WeakEntity<StatusPanel>,
 }
 
 impl RowProvider for StatusRows {
@@ -673,16 +834,16 @@ impl RowProvider for StatusRows {
     }
 
     fn render_row(&mut self, row: usize, cx: &App) -> AnyElement {
-        let flat_row = {
+        let (flat_row, busy) = {
             let shared = self
                 .shared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            shared.flat.get(row).cloned()
+            (shared.flat.get(row).cloned(), shared.busy)
         };
         match flat_row {
             Some(FlatRow::Header { group, count }) => render_header(group, count, cx),
-            Some(FlatRow::Entry(entry)) => render_entry(&entry, cx),
+            Some(FlatRow::Entry(entry)) => render_entry(row, &entry, &self.panel, busy, cx),
             None => div().h(px(STATUS_ROW_HEIGHT)).w_full().into_any_element(),
         }
     }
@@ -743,7 +904,13 @@ fn render_header(group: StatusGroup, count: usize, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn render_entry(row: &StatusRow, cx: &App) -> AnyElement {
+fn render_entry(
+    flat_row: usize,
+    row: &StatusRow,
+    panel: &WeakEntity<StatusPanel>,
+    busy: bool,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let color = row.group.color();
     let badge = div()
@@ -817,12 +984,89 @@ fn render_entry(row: &StatusRow, cx: &App) -> AnyElement {
                 .child("冲突"),
         );
     }
+    if let Some(action) = row_stage_action(row) {
+        let id = format!("status-row-{flat_row}-{}", action.key());
+        let aria_label = format!("{} {}", action.label(), row.display);
+        line = line.child(row_action_chip(
+            id,
+            action,
+            aria_label,
+            !busy,
+            panel.clone(),
+            row_stage_paths(row),
+            cx,
+        ));
+    }
     line.into_any_element()
+}
+
+/// 单行操作按钮（「暂存」/「取消暂存」）：显式点击才触发写操作。
+fn row_action_chip(
+    id: String,
+    action: StageRowAction,
+    aria_label: String,
+    enabled: bool,
+    panel: WeakEntity<StatusPanel>,
+    paths: Vec<PathBuf>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let border = theme.border;
+    let muted = theme.muted_foreground;
+    let accent: gpui_kit::Hsla = match action {
+        StageRowAction::Stage => rgb(0x2fbf71).into(),
+        StageRowAction::Unstage => rgb(0xe5b445).into(),
+    };
+    let label: SharedString = action.label().into();
+    let mut chip = div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .test_support()
+        .aria_label(aria_label)
+        .flex_none()
+        .px_1()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(border)
+        .text_size(px(10.0))
+        .text_color(if enabled { accent } else { muted })
+        .child(label);
+    if enabled {
+        chip = chip
+            .hover(|el| el.bg(rgb(0x1f2937)))
+            .on_click(move |_event, _window, cx| {
+                let paths = paths.clone();
+                panel
+                    .update(cx, |panel, cx| {
+                        if let Some(view) = panel.status_view_mut() {
+                            match action {
+                                StageRowAction::Stage => {
+                                    view.request_stage_paths(paths, cx);
+                                }
+                                StageRowAction::Unstage => {
+                                    view.request_unstage_paths(paths, cx);
+                                }
+                            }
+                        }
+                    })
+                    .ok();
+            });
+    }
+    chip.into_any_element()
 }
 
 // ---------------------------------------------------------------------------
 // StatusView：面板内容（工具栏 + 状态栏 + 虚拟列表）
 // ---------------------------------------------------------------------------
+
+/// 后台暂存任务槽：主线程发起，工作线程写回结果，泵轮询收尾。
+#[derive(Default)]
+struct StageJobSlot {
+    in_flight: bool,
+    result: Option<Result<String, StageError>>,
+}
+
+type StageJob = Arc<Mutex<StageJobSlot>>;
 
 fn backend_label(backend: StatusImpl) -> &'static str {
     match backend {
@@ -834,6 +1078,7 @@ fn backend_label(backend: StatusImpl) -> &'static str {
 /// StatusPanel 的真实内容（issue #20）。
 pub struct StatusView {
     session: Arc<CommitGraphSession>,
+    engine: GitCliWriteEngine,
     list: Entity<ListState<VirtualListDelegate<StatusRows>>>,
     shared: Arc<Mutex<StatusShared>>,
     revision_seen: u64,
@@ -850,6 +1095,11 @@ pub struct StatusView {
     status: SharedString,
     notice: Option<SharedString>,
     bench: Option<StatusBenchState>,
+    job: StageJob,
+    staging: bool,
+    staging_operation: Option<StageOperation>,
+    action_error: Option<String>,
+    action_failure_kind: Option<StageFailureKind>,
 }
 
 impl StatusView {
@@ -860,14 +1110,17 @@ impl StatusView {
         cx: &mut Context<StatusPanel>,
     ) -> Self {
         let shared = Arc::new(Mutex::new(StatusShared::default()));
+        let repo_path = session.repo_path().to_path_buf();
         let list = virtual_list_state(
             StatusRows {
                 shared: Arc::clone(&shared),
+                panel: cx.weak_entity(),
             },
             window,
             cx,
         );
         let mut view = Self {
+            engine: GitCliWriteEngine::new(repo_path),
             session,
             list,
             shared,
@@ -885,6 +1138,11 @@ impl StatusView {
             status: SharedString::from("正在加载 status…"),
             notice: None,
             bench: None,
+            job: Arc::new(Mutex::new(StageJobSlot::default())),
+            staging: false,
+            staging_operation: None,
+            action_error: None,
+            action_failure_kind: None,
         };
         view.session.refresh_status();
         view.poll_status(cx);
@@ -1033,6 +1291,213 @@ impl StatusView {
         changed
     }
 
+    /// 是否有暂存 / 取消暂存写操作在飞。
+    pub fn is_staging(&self) -> bool {
+        self.staging
+    }
+
+    /// 在飞的写操作类型（空闲时为 None）。
+    pub fn staging_operation(&self) -> Option<StageOperation> {
+        self.staging_operation
+    }
+
+    /// 最近一次暂存 / 取消暂存失败说明（成功或新操作开始时清空）。
+    pub fn action_error(&self) -> Option<&str> {
+        self.action_error.as_deref()
+    }
+
+    /// 最近一次暂存 / 取消暂存失败类别。
+    pub fn action_failure_kind(&self) -> Option<StageFailureKind> {
+        self.action_failure_kind
+    }
+
+    /// 显式暂存指定路径集（行按钮 / 测试共用；后台线程调 `stage_paths`）。
+    pub fn request_stage_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<StatusPanel>,
+    ) -> bool {
+        if paths.is_empty() {
+            self.action_failure_kind = Some(StageFailureKind::Rejected);
+            self.action_error = Some("暂存失败：路径列表为空".to_string());
+            self.refresh_status_text();
+            cx.notify();
+            return false;
+        }
+        let notice = if paths.len() == 1 {
+            format!("已暂存 {}", paths[0].as_os_str().to_string_lossy())
+        } else {
+            format!("已暂存 {} 个路径", paths.len())
+        };
+        self.start_stage_operation(StageOperation::StagePaths, paths, notice, cx)
+    }
+
+    /// 显式取消暂存指定路径集（行按钮 / 测试共用；后台线程调 `unstage_paths`）。
+    pub fn request_unstage_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<StatusPanel>,
+    ) -> bool {
+        if paths.is_empty() {
+            self.action_failure_kind = Some(StageFailureKind::Rejected);
+            self.action_error = Some("取消暂存失败：路径列表为空".to_string());
+            self.refresh_status_text();
+            cx.notify();
+            return false;
+        }
+        let notice = if paths.len() == 1 {
+            format!("已取消暂存 {}", paths[0].as_os_str().to_string_lossy())
+        } else {
+            format!("已取消暂存 {} 个路径", paths.len())
+        };
+        self.start_stage_operation(StageOperation::UnstagePaths, paths, notice, cx)
+    }
+
+    /// 「全部暂存」按钮：`git-write::stage_all`（遵守 `.gitignore`）。
+    pub fn request_stage_all(&mut self, cx: &mut Context<StatusPanel>) -> bool {
+        self.start_stage_operation(
+            StageOperation::StageAll,
+            Vec::new(),
+            "已全部暂存".to_string(),
+            cx,
+        )
+    }
+
+    /// 「全部取消暂存」按钮：`git-write::unstage_all`（保留工作区内容）。
+    pub fn request_unstage_all(&mut self, cx: &mut Context<StatusPanel>) -> bool {
+        self.start_stage_operation(
+            StageOperation::UnstageAll,
+            Vec::new(),
+            "已全部取消暂存".to_string(),
+            cx,
+        )
+    }
+
+    fn set_shared_busy(&mut self, busy: bool, cx: &mut Context<StatusPanel>) {
+        {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            shared.busy = busy;
+        }
+        self.list.update(cx, |_, cx| cx.notify());
+    }
+
+    fn start_stage_operation(
+        &mut self,
+        operation: StageOperation,
+        paths: Vec<PathBuf>,
+        notice: String,
+        cx: &mut Context<StatusPanel>,
+    ) -> bool {
+        if self.staging {
+            self.notice = Some(SharedString::from("已有暂存操作进行中，请稍候…"));
+            self.refresh_status_text();
+            cx.notify();
+            return false;
+        }
+        self.staging = true;
+        self.staging_operation = Some(operation);
+        self.action_error = None;
+        self.action_failure_kind = None;
+        self.notice = Some(SharedString::from(operation.progress_label()));
+        self.set_shared_busy(true, cx);
+        {
+            let mut slot = self
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.in_flight = true;
+            slot.result = None;
+        }
+
+        let engine = self.engine.clone();
+        let job = Arc::clone(&self.job);
+        let spawned = std::thread::Builder::new()
+            .name("bosk-status-stage".into())
+            .spawn(move || {
+                let result = run_stage_operation(&engine, operation, &paths, notice);
+                let mut slot = job.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                slot.result = Some(result);
+            });
+        if let Err(error) = spawned {
+            self.staging = false;
+            self.staging_operation = None;
+            self.action_failure_kind = Some(StageFailureKind::Failed);
+            self.action_error = Some(format!(
+                "{}失败：无法启动暂存线程（{error}）；可重试",
+                operation.label()
+            ));
+            self.notice = Some(SharedString::from("暂存未完成，可重试"));
+            self.set_shared_busy(false, cx);
+            {
+                let mut slot = self
+                    .job
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                slot.in_flight = false;
+                slot.result = None;
+            }
+            self.refresh_status_text();
+            cx.notify();
+            return false;
+        }
+        self.refresh_status_text();
+        cx.notify();
+        true
+    }
+
+    /// 取回后台暂存结果并更新 UI / 触发刷新；有结果返回 true（泵与测试共用）。
+    pub fn poll_action(&mut self, cx: &mut Context<StatusPanel>) -> bool {
+        let (result, in_flight) = {
+            let mut slot = self
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let result = slot.result.take();
+            if result.is_some() {
+                slot.in_flight = false;
+            }
+            (result, slot.in_flight)
+        };
+        let was_staging = self.staging;
+        self.staging = in_flight;
+        if !in_flight && was_staging {
+            self.set_shared_busy(false, cx);
+        }
+        let Some(result) = result else {
+            return false;
+        };
+        let operation = self.staging_operation.take();
+        match result {
+            Ok(notice) => {
+                self.action_error = None;
+                self.action_failure_kind = None;
+                self.notice = Some(SharedString::from(notice));
+                // 写后刷新：共享 status hub 重扫 → Status 面板与提交面板的
+                // staged 列表都会收到新快照；暂存不改变 refs / 提交历史。
+                self.session.refresh_status();
+                self.poll_status(cx);
+            }
+            Err(error) => {
+                let operation = operation.unwrap_or(StageOperation::StagePaths);
+                let failure = classify_stage_error(&error);
+                let message = describe_stage_error(&error, operation);
+                self.action_failure_kind = Some(failure);
+                self.action_error = Some(message);
+                self.notice = Some(SharedString::from("暂存操作未完成，可重试"));
+                // 失败后也重扫一次：若因工作区变化导致路径被拒绝，列表应
+                // 立即反映最新状态（错误条保留供用户查看）。
+                self.session.refresh_status();
+                self.poll_status(cx);
+            }
+        }
+        self.refresh_status_text();
+        cx.notify();
+        true
+    }
+
     fn refresh_status_text(&mut self) {
         let counts = self.counts;
         let mut status = format!(
@@ -1060,6 +1525,14 @@ impl StatusView {
             status.push_str(" · 监听失败：");
             status.push_str(error);
         }
+        if let Some(operation) = self.staging_operation {
+            status.push_str(" · ");
+            status.push_str(operation.progress_label());
+        }
+        if let Some(error) = &self.action_error {
+            status.push_str(" · 操作失败：");
+            status.push_str(error);
+        }
         if let Some(notice) = &self.notice {
             status.push_str(" · ");
             status.push_str(notice.as_ref());
@@ -1067,13 +1540,23 @@ impl StatusView {
         self.status = SharedString::from(status);
     }
 
-    /// 渲染面板内容：工具栏（汇总 + 后端 chip + 手动刷新）+ 虚拟列表。
+    /// 渲染面板内容：工具栏（汇总 + 全部暂存/取消暂存 + 后端 chip + 手动刷新）
+    /// + 错误条 + 虚拟列表。
     pub fn render(&mut self, cx: &mut Context<StatusPanel>) -> gpui_kit::Div {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
         let status = self.status.clone();
         let backend = backend_label(self.backend);
+        let busy = self.staging;
+        let can_stage_all =
+            !busy && (self.counts.unstaged + self.counts.untracked + self.counts.unmerged > 0);
+        let can_unstage_all = !busy && self.counts.staged > 0;
+        let staging_label = self
+            .staging_operation
+            .map(|operation| operation.progress_label());
+        let action_error = self.action_error.clone();
 
         let toolbar = h_flex()
             .w_full()
@@ -1085,6 +1568,9 @@ impl StatusView {
             .border_color(border)
             .child(
                 div()
+                    .id(ElementId::Name(SharedString::from("status-summary")))
+                    .test_support()
+                    .aria_label(status.clone())
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
@@ -1094,6 +1580,47 @@ impl StatusView {
                     .text_color(muted)
                     .child(status),
             )
+            .when_some(staging_label, |toolbar, label| {
+                toolbar.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from("status-staging")))
+                        .test_support()
+                        .aria_label(SharedString::from(label))
+                        .flex_none()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(0x4c8bf5))
+                        .text_size(px(10.0))
+                        .text_color(rgb(0x4c8bf5))
+                        .child(SharedString::from(label)),
+                )
+            })
+            .child(stage_toolbar_chip(
+                "status-stage-all",
+                "全部暂存",
+                can_stage_all,
+                rgb(0x2fbf71).into(),
+                cx,
+                |this, cx| {
+                    if let Some(view) = this.status_view_mut() {
+                        view.request_stage_all(cx);
+                    }
+                },
+            ))
+            .child(stage_toolbar_chip(
+                "status-unstage-all",
+                "全部取消暂存",
+                can_unstage_all,
+                rgb(0xe5b445).into(),
+                cx,
+                |this, cx| {
+                    if let Some(view) = this.status_view_mut() {
+                        view.request_unstage_all(cx);
+                    }
+                },
+            ))
             .child(
                 div()
                     .flex_none()
@@ -1118,7 +1645,7 @@ impl StatusView {
                     .border_color(border)
                     .text_size(px(11.0))
                     .text_color(muted)
-                    .hover(|el| el.bg(rgb(0x1f2937)).text_color(theme.foreground))
+                    .hover(|el| el.bg(rgb(0x1f2937)).text_color(foreground))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         if let Some(view) = this.status_view_mut() {
                             view.refresh_now(cx);
@@ -1152,11 +1679,87 @@ impl StatusView {
                 .into_any_element()
         };
 
-        v_flex()
-            .size_full()
-            .text_color(theme.foreground)
-            .child(toolbar)
-            .child(body)
+        let mut layout = v_flex().size_full().text_color(foreground).child(toolbar);
+        if let Some(error) = action_error {
+            layout = layout.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("status-action-error")))
+                    .test_support()
+                    .aria_label(SharedString::from(error.clone()))
+                    .w_full()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(0x2a1f1a))
+                    .border_b_1()
+                    .border_color(rgb(0xef6e5e))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xef6e5e))
+                    .whitespace_normal()
+                    .child(SharedString::from(error)),
+            );
+        }
+        layout.child(body)
+    }
+}
+
+/// 工具栏操作 chip（「全部暂存」/「全部取消暂存」）：禁用时不挂 on_click。
+fn stage_toolbar_chip(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    accent: gpui_kit::Hsla,
+    cx: &mut Context<StatusPanel>,
+    on_click: impl Fn(&mut StatusPanel, &mut Context<StatusPanel>) + 'static,
+) -> AnyElement {
+    let border = cx.theme().border;
+    let muted = cx.theme().muted_foreground;
+    let label: SharedString = label.into();
+    let mut chip = div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .test_support()
+        .aria_label(label.clone())
+        .flex_none()
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.0))
+        .text_color(if enabled { accent } else { muted })
+        .child(label);
+    if enabled {
+        chip = chip.hover(|el| el.bg(rgb(0x1f2937))).on_click(cx.listener(
+            move |this, _event, _window, cx| {
+                on_click(this, cx);
+            },
+        ));
+    }
+    chip.into_any_element()
+}
+
+/// 后台线程执行的写操作：全部经 `git-write` API（`retry_on_lock` 仅对
+/// `index.lock` / 锁冲突退避重试，其它错误立即返回；绝不删除锁文件）。
+fn run_stage_operation(
+    engine: &GitCliWriteEngine,
+    operation: StageOperation,
+    paths: &[PathBuf],
+    notice: String,
+) -> Result<String, StageError> {
+    let policy = RetryPolicy::default();
+    match operation {
+        StageOperation::StagePaths => {
+            retry_on_lock(|| engine.stage_paths(paths), policy).map(|_| notice.clone())
+        }
+        StageOperation::UnstagePaths => {
+            retry_on_lock(|| engine.unstage_paths(paths), policy).map(|_| notice.clone())
+        }
+        StageOperation::StageAll => {
+            retry_on_lock(|| engine.stage_all(), policy).map(|_| notice.clone())
+        }
+        StageOperation::UnstageAll => {
+            retry_on_lock(|| engine.unstage_all(), policy).map(|_| notice.clone())
+        }
     }
 }
 
@@ -1184,13 +1787,14 @@ fn spawn_status_pump(cx: &mut Context<StatusPanel>) {
                     return false;
                 };
                 view.poll_status(cx);
-                view.loading
+                view.poll_action(cx);
+                view.loading || view.staging
             });
-            let loading = match result {
-                Ok(loading) => loading,
+            let busy = match result {
+                Ok(busy) => busy,
                 Err(_) => return,
             };
-            let interval = if loading {
+            let interval = if busy {
                 STATUS_POLL_LOADING
             } else {
                 STATUS_POLL_IDLE
@@ -1699,5 +2303,137 @@ mod tests {
         let row = &data.unstaged[0];
         assert_eq!(row.letter, "M");
         assert!(row.submodule.expect("submodule state").content_modified);
+    }
+
+    #[test]
+    fn row_actions_and_paths_follow_group_and_rename() {
+        let data = StatusViewData::from_entries(&sample_entries());
+        let find = |rows: &[StatusRow], path: &str| {
+            rows.iter()
+                .find(|row| row.path == path)
+                .unwrap_or_else(|| panic!("missing row {path}"))
+                .clone()
+        };
+
+        let staged_mod = find(&data.staged, "staged-mod.txt");
+        assert_eq!(row_stage_action(&staged_mod), Some(StageRowAction::Unstage));
+        assert_eq!(
+            row_stage_paths(&staged_mod),
+            vec![PathBuf::from("staged-mod.txt")]
+        );
+
+        let staged_rename = find(&data.staged, "ren-new.txt");
+        assert_eq!(
+            row_stage_action(&staged_rename),
+            Some(StageRowAction::Unstage)
+        );
+        assert_eq!(
+            row_stage_paths(&staged_rename),
+            vec![PathBuf::from("ren-old.txt"), PathBuf::from("ren-new.txt")],
+            "rename 取消暂存必须同时恢复旧路径删除与新路径新增"
+        );
+
+        let staged_del = find(&data.staged, "staged-del.txt");
+        assert_eq!(row_stage_action(&staged_del), Some(StageRowAction::Unstage));
+
+        let unstaged_mod = find(&data.unstaged, "unstaged-mod.txt");
+        assert_eq!(row_stage_action(&unstaged_mod), Some(StageRowAction::Stage));
+        assert_eq!(
+            row_stage_paths(&unstaged_mod),
+            vec![PathBuf::from("unstaged-mod.txt")]
+        );
+        let unstaged_del = find(&data.unstaged, "unstaged-del.txt");
+        assert_eq!(row_stage_action(&unstaged_del), Some(StageRowAction::Stage));
+
+        let untracked = find(&data.untracked, "new.txt");
+        assert_eq!(row_stage_action(&untracked), Some(StageRowAction::Stage));
+        assert_eq!(row_stage_paths(&untracked), vec![PathBuf::from("new.txt")]);
+
+        let unmerged = find(&data.unmerged, "conflict.txt");
+        assert_eq!(row_stage_action(&unmerged), Some(StageRowAction::Stage));
+        assert_eq!(
+            row_stage_paths(&unmerged),
+            vec![PathBuf::from("conflict.txt")]
+        );
+
+        // 同一文件 staged + unstaged 两侧各自提供相反方向的操作。
+        let both_staged = find(&data.staged, "both.txt");
+        let both_unstaged = find(&data.unstaged, "both.txt");
+        assert_eq!(
+            row_stage_action(&both_staged),
+            Some(StageRowAction::Unstage)
+        );
+        assert_eq!(
+            row_stage_action(&both_unstaged),
+            Some(StageRowAction::Stage)
+        );
+
+        // 未暂存侧 rename 行同样带上旧路径。
+        let wt_rename = StatusViewData::from_entries(&[entry(
+            "new-name.txt",
+            Some("old-name.txt"),
+            None,
+            Some(StatusState::Renamed),
+            StatusKind::Renamed,
+        )]);
+        let row = &wt_rename.unstaged[0];
+        assert_eq!(row_stage_action(row), Some(StageRowAction::Stage));
+        assert_eq!(
+            row_stage_paths(row),
+            vec![PathBuf::from("old-name.txt"), PathBuf::from("new-name.txt")]
+        );
+    }
+
+    #[test]
+    fn stage_errors_classify_lock_conflict_and_rejections() {
+        let lock = StageError::Failed {
+            error: Box::new(git_engine::WriteError {
+                kind: WriteErrorKind::LockConflict,
+                context: "stage",
+                message: "git stage failed: fatal: Unable to create index.lock: File exists"
+                    .to_string(),
+                lock_conflict: true,
+                hook_rejected: None,
+                exit_code: Some(128),
+                stderr: "fatal: Unable to create index.lock: File exists".to_string(),
+            }),
+        };
+        assert_eq!(classify_stage_error(&lock), StageFailureKind::LockConflict);
+        let message = describe_stage_error(&lock, StageOperation::StagePaths);
+        assert!(message.contains("index.lock"), "{message}");
+        assert!(message.contains("LockConflict"), "{message}");
+        assert!(message.contains("可重试"), "{message}");
+        assert!(message.contains("不会自动删除锁文件"), "{message}");
+
+        let rejected = StageError::PathsRejected {
+            context: "stage",
+            paths: vec![PathBuf::from("ignored.log")],
+            stderr: "The following paths are ignored by one of your .gitignore files".to_string(),
+        };
+        assert_eq!(classify_stage_error(&rejected), StageFailureKind::Rejected);
+        let message = describe_stage_error(&rejected, StageOperation::StagePaths);
+        assert!(message.contains("被 git 拒绝"), "{message}");
+
+        let invalid = StageError::InvalidPath {
+            context: "unstage",
+            reason: "path list must not be empty".to_string(),
+        };
+        assert_eq!(classify_stage_error(&invalid), StageFailureKind::Rejected);
+
+        let spawn = StageError::Failed {
+            error: Box::new(git_engine::WriteError {
+                kind: WriteErrorKind::Spawn,
+                context: "unstage",
+                message: "failed to spawn git unstage: not found".to_string(),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            }),
+        };
+        assert_eq!(classify_stage_error(&spawn), StageFailureKind::Failed);
+        let message = describe_stage_error(&spawn, StageOperation::UnstageAll);
+        assert!(message.contains("全部取消暂存失败"), "{message}");
+        assert!(message.contains("可重试"), "{message}");
     }
 }
