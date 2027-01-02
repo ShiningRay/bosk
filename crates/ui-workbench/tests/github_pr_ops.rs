@@ -836,11 +836,13 @@ fn wait_write_done(hub: &Arc<PrHub>, action: PrActionKind) -> Arc<PrActionReport
                 .as_ref()
                 .is_some_and(|report| report.action == action)
     });
-    let snap = hub.snapshot();
     wait_until(
         "post-write refresh settled",
         Duration::from_secs(10),
         || {
+            // 每轮重新读取快照：finish_write 先置 write_busy=false 再触发
+            // refresh_all，用旧快照会偶发永远看不到刷新结束（Windows CI）。
+            let snap = hub.snapshot();
             !snap.list_loading
                 && !snap.branch_loading
                 && !snap.detail_loading
