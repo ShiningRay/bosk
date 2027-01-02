@@ -2383,7 +2383,10 @@ mod tests {
         let res = run_command(Path::new("git"), &["--version".to_string()], &opts).expect("git");
         assert!(res.natural_success());
         assert!(res.stdout.to_lowercase().contains("git version"));
-        assert!(res.peak_rss_bytes.is_some() || !rss::supported());
+        // 极快进程可能在首次采样前即退出；有样本时必须为正数（采样能力由 rss 测试与真实 bench 覆盖）。
+        if let Some(bytes) = res.peak_rss_bytes {
+            assert!(bytes > 0);
+        }
         assert!(!res.timed_out);
 
         let bad = run_command(
@@ -2422,7 +2425,8 @@ mod tests {
                 &opts,
             )
         } else {
-            let script = "echo 'BENCH done'; sleep 5";
+            // exec 让 sleep 替换 sh，避免 kill 后 sleep 子进程继续持有 stdout 管道。
+            let script = "echo 'BENCH done'; exec sleep 5";
             run_command(
                 Path::new("sh"),
                 &["-c".to_string(), script.to_string()],
