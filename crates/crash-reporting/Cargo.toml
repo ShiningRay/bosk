@@ -1,0 +1,13 @@
+# Bosk crash-reporting 核心（docs/plan.md §7 Phase 3、§10.9 红线 7、GitHub issue #42 核心部分）。
+# 纯 std 实现：日志分级 + 文件轮转 + 脱敏 + panic hook / 崩溃报告，零第三方依赖。
+[package]
+name = "crash-reporting"
+description = "Bosk crash reporting and redacted logging core: leveled rotating file logs, secret redaction, panic hook and crash reports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
