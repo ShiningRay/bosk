@@ -42,9 +42,10 @@ use gpui_kit::{
     size,
 };
 use ui_workbench::{
-    BenchRun, COMMIT_GRAPH_WINDOW, ConflictDemoRun, DiffBenchRun, LayoutStore, SettingsGlobal,
-    SettingsStore, SidebarBenchRun, StatusBenchRun, WINDOW_TITLE, WorkbenchView, default_state_dir,
-    preferences_key_bindings, register_workbench_panels, tab_action_bindings,
+    BenchRun, COMMIT_GRAPH_WINDOW, ConflictDemoRun, DiffBenchRun, LayoutStore, RepoListAutoFocus,
+    SettingsGlobal, SettingsStore, SidebarBenchRun, StatusBenchRun, WINDOW_TITLE, WorkbenchView,
+    WorkspaceHub, default_state_dir, install_workspace_hub, preferences_key_bindings,
+    register_workbench_panels, tab_action_bindings,
 };
 
 /// bench 默认基准仓库（issue #18：repo-1m 合成基准仓，1,000,000 commits）。
@@ -62,6 +63,7 @@ struct Cli {
     sidebar_bench: bool,
     status_bench: bool,
     conflict_demo: bool,
+    workspace_roots: Vec<PathBuf>,
 }
 
 fn parse_cli() -> Cli {
@@ -75,6 +77,7 @@ fn parse_cli() -> Cli {
         sidebar_bench: false,
         status_bench: false,
         conflict_demo: false,
+        workspace_roots: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -99,6 +102,11 @@ fn parse_cli() -> Cli {
             "--sidebar-bench" => cli.sidebar_bench = true,
             "--status-bench" => cli.status_bench = true,
             "--conflict-demo" => cli.conflict_demo = true,
+            "--workspace-root" => {
+                if let Some(dir) = it.next() {
+                    cli.workspace_roots.push(PathBuf::from(dir));
+                }
+            }
             other => cli.repos.push(PathBuf::from(other)),
         }
     }
@@ -427,6 +435,21 @@ fn main() {
         None => default_state_dir().unwrap_or_else(|| std::env::temp_dir().join("bosk-workbench")),
     };
     let layout_store = LayoutStore::new(&state_dir);
+    let workspace_hub = WorkspaceHub::new(&state_dir);
+    for root in &cli.workspace_roots {
+        match workspace_hub.add_root(root) {
+            Ok(true) => println!("ui-workbench: workspace root added: {}", root.display()),
+            Ok(false) => println!(
+                "ui-workbench: workspace root already present: {}",
+                root.display()
+            ),
+            Err(err) => eprintln!(
+                "ui-workbench: add workspace root {} failed: {err}",
+                root.display()
+            ),
+        }
+    }
+    workspace_hub.start();
     let mut saved = match layout_store.load() {
         Ok(state) => state,
         Err(err) => {
@@ -475,6 +498,10 @@ fn main() {
             cx.bind_keys(tab_action_bindings());
             cx.bind_keys(preferences_key_bindings());
             register_workbench_panels(cx);
+            install_workspace_hub(cx, workspace_hub.clone());
+            if !cli.workspace_roots.is_empty() {
+                cx.set_global(RepoListAutoFocus);
+            }
             cx.set_global(SettingsGlobal {
                 store: settings_store,
             });

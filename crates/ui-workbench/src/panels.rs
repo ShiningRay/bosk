@@ -35,10 +35,12 @@ use crate::commit_graph::{CommitGraphSession, CommitGraphView, SessionEntry, Ses
 use crate::commit_panel::CommitView;
 use crate::conflict_panel::{ConflictDemoRun, ConflictView};
 use crate::diff_view::DiffPanelView;
+use crate::repo_list::RepoListAutoFocus;
 use crate::sidebar::SidebarView;
 use crate::status_view::{StatusBenchRun, StatusView};
 
 pub use crate::pr_panel::{PR_PANEL, PullRequestPanel};
+pub use crate::repo_list::{REPO_LIST_PANEL, RepoListPanel};
 
 /// 面板名（持久化契约，冻结）。
 pub const SIDEBAR_PANEL: &str = "SidebarPanel";
@@ -49,7 +51,7 @@ pub const COMMIT_PANEL: &str = "CommitPanel";
 pub const CONFLICT_PANEL: &str = "ConflictPanel";
 
 /// 默认 Dock 布局的区域尺寸（逻辑像素）。
-pub const LEFT_DOCK_SIZE: Pixels = px(260.0);
+pub const LEFT_DOCK_SIZE: Pixels = px(300.0);
 pub const BOTTOM_DOCK_SIZE: Pixels = px(220.0);
 
 // ---------------------------------------------------------------------------
@@ -153,6 +155,44 @@ pub fn activate_pr_panel(area: Option<&WeakEntity<DockArea>>, window: &mut Windo
     };
     let panel_id = gpui_kit::component::dock::PanelId::from(panel_entity_id);
     area.update(cx, |area, cx| area.select_panel(panel_id, window, cx));
+}
+
+// ---------------------------------------------------------------------------
+// 仓库列表面板注册表（#87；测试与跨面板定位用）
+// ---------------------------------------------------------------------------
+
+/// DockArea EntityId → RepoListPanel 弱实体（每标签一份；面板恢复 / 默认
+/// 装配时 attach，窗口释放时 detach）。
+#[derive(Default)]
+pub struct RepoListPanelRegistry {
+    entries: std::collections::HashMap<EntityId, WeakEntity<RepoListPanel>>,
+}
+
+impl gpui_kit::Global for RepoListPanelRegistry {}
+
+impl RepoListPanelRegistry {
+    pub fn attach(cx: &mut App, area_id: EntityId, panel: WeakEntity<RepoListPanel>) {
+        cx.default_global::<RepoListPanelRegistry>()
+            .entries
+            .insert(area_id, panel);
+    }
+
+    pub fn lookup(cx: &App, area_id: EntityId) -> Option<WeakEntity<RepoListPanel>> {
+        cx.try_global::<RepoListPanelRegistry>()
+            .and_then(|registry| registry.entries.get(&area_id).cloned())
+    }
+
+    pub fn entity(cx: &App, area_id: EntityId) -> Option<Entity<RepoListPanel>> {
+        Self::lookup(cx, area_id).and_then(|weak| weak.upgrade())
+    }
+
+    pub fn detach(cx: &mut App, area_id: EntityId) {
+        if cx.has_global::<RepoListPanelRegistry>() {
+            cx.global_mut::<RepoListPanelRegistry>()
+                .entries
+                .remove(&area_id);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -958,9 +998,9 @@ impl Render for ConflictPanel {
 // 默认布局
 // ---------------------------------------------------------------------------
 
-/// 装配默认布局：center=CommitList / GitHub PR 双签、left dock=Sidebar、
-/// bottom dock=Diff/Status/Commit/Conflict 四签。运行时与 GPUI 测试共用，保证
-/// 「默认布局 ⇔ 持久化默认结构」单一事实来源。
+/// 装配默认布局：center=CommitList / GitHub PR 双签、left dock=Sidebar /
+/// 仓库列表双签、bottom dock=Diff/Status/Commit/Conflict 四签。运行时与
+/// GPUI 测试共用，保证「默认布局 ⇔ 持久化默认结构」单一事实来源。
 pub fn install_default_layout(
     area: &mut DockArea,
     window: &mut Window,
@@ -980,6 +1020,10 @@ pub fn install_default_layout(
         cx.new(|cx| PullRequestPanel::for_area(window, cx, Some(area_id), Some(area_weak.clone())));
     PrPanelRegistry::attach(cx, area_id, pr_entity.entity_id());
     let sidebar = panel_handle(sidebar_entity);
+    let repo_list_entity = cx.new(|cx| RepoListPanel::new(window, cx));
+    RepoListPanelRegistry::attach(cx, area_id, repo_list_entity.downgrade());
+    let repo_list = panel_handle(repo_list_entity);
+    let repo_list_id = repo_list.panel_id(cx);
     let commits = panel_handle(commits_entity);
     let pr = panel_handle(pr_entity);
     let diff = panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, Some(area_id))));
@@ -1000,7 +1044,9 @@ pub fn install_default_layout(
     );
     area.set_dock(
         DockPlacement::Left,
-        DockLayout::tabs().panel_view(sidebar, cx),
+        DockLayout::tabs()
+            .panel_view(sidebar, cx)
+            .panel_view(repo_list, cx),
         window,
         cx,
     );
@@ -1016,6 +1062,12 @@ pub fn install_default_layout(
     );
     area.set_dock_size(DockPlacement::Left, LEFT_DOCK_SIZE, window, cx);
     area.set_dock_size(DockPlacement::Bottom, BOTTOM_DOCK_SIZE, window, cx);
+    // CLI 传入 --workspace-root 等场景：默认切到仓库列表并加宽左 dock，
+    // 让仓库行（名称 / 路径 / 多个 chips）有足够展示宽度。
+    if cx.has_global::<RepoListAutoFocus>() {
+        area.set_dock_size(DockPlacement::Left, px(440.0), window, cx);
+        area.select_panel(repo_list_id, window, cx);
+    }
     // status bench：默认展开 Status 签并加高底 dock，保证面板真正布局/渲染
     //（虚拟列表滚动需要实测可视区高度）；非 bench 路径保持默认形状。
     if cx.has_global::<StatusBenchRun>() {
@@ -1039,6 +1091,15 @@ pub fn register_workbench_panels(cx: &mut App) {
         panel_handle(
             cx.new(|cx| SidebarPanel::for_area_in_area(window, cx, area_id, Some(area_weak))),
         )
+    });
+    register_panel(cx, REPO_LIST_PANEL, |ctx, window, cx| {
+        let area_weak = ctx.dock_area();
+        let area_id = area_weak.upgrade().map(|area| area.entity_id());
+        let entity = cx.new(|cx| RepoListPanel::new(window, cx));
+        if let Some(area_id) = area_id {
+            RepoListPanelRegistry::attach(cx, area_id, entity.downgrade());
+        }
+        panel_handle(entity)
     });
     register_panel(cx, COMMIT_LIST_PANEL, |_ctx, window, cx| {
         // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。
@@ -1085,8 +1146,9 @@ pub fn register_workbench_panels(cx: &mut App) {
 pub fn expected_default_shape() -> serde_json::Value {
     json!({
         "center": { "panel_name": "StackPanel" },
-        "panels": [COMMIT_LIST_PANEL, PR_PANEL, SIDEBAR_PANEL, DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL, CONFLICT_PANEL],
+        "panels": [COMMIT_LIST_PANEL, PR_PANEL, SIDEBAR_PANEL, REPO_LIST_PANEL, DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL, CONFLICT_PANEL],
         "center_tabs": [COMMIT_LIST_PANEL, PR_PANEL],
+        "left_tabs": [SIDEBAR_PANEL, REPO_LIST_PANEL],
         "bottom_tabs": [DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL, CONFLICT_PANEL],
     })
 }

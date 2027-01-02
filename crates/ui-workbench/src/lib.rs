@@ -54,6 +54,7 @@ pub mod panels;
 pub mod pr_ops;
 pub mod pr_panel;
 pub mod preferences;
+pub mod repo_list;
 pub mod settings;
 pub mod sidebar;
 pub mod signing_ui;
@@ -100,9 +101,9 @@ pub use my_work::{
 };
 pub use panels::{
     COMMIT_PANEL, CONFLICT_PANEL, CommitListPanel, CommitPanel, ConflictPanel,
-    ConflictPanelRegistry, DiffPanel, PR_PANEL, PrPanelRegistry, PullRequestPanel, SidebarPanel,
-    StatusPanel, activate_conflict_panel, activate_pr_panel, install_default_layout,
-    register_workbench_panels,
+    ConflictPanelRegistry, DiffPanel, PR_PANEL, PrPanelRegistry, PullRequestPanel,
+    RepoListPanelRegistry, SidebarPanel, StatusPanel, activate_conflict_panel, activate_pr_panel,
+    install_default_layout, register_workbench_panels,
 };
 pub use pr_ops::{
     PrCheckoutError, PrCheckoutOptions, PrCheckoutOutcome, default_pr_worktree_path,
@@ -114,6 +115,16 @@ pub use pr_panel::{
     PrFileRows, PrListRows, PrViewMode, filter_label,
 };
 pub use preferences::{SettingsGlobal, open_preferences, preferences_pages};
+pub use repo_list::{
+    DEFAULT_STATUS_WORKERS, GroupRow, REPO_LIST_PANEL, REPO_LIST_ROW_HEIGHT, RemoveRepoOutcome,
+    RepoEntry, RepoListAutoFocus, RepoListOptions, RepoListPanel, RepoListProjection, RepoListRow,
+    RepoListRows, RepoListView, RepoRowAction, RepoSnapshot, RepoSort, RepoStatusInfo,
+    RepoStatusPhase, RootScanPhase, STATUS_REFRESH_MIN_INTERVAL, ScanDiffSummary,
+    StatusGateDecision, StatusRefreshGate, WORKSPACE_CACHE_DIR, WORKSPACE_STATE_VERSION,
+    WORKSPACES_FILE_NAME, WorkspaceHub, WorkspaceHubConfig, WorkspaceHubGlobal,
+    WorkspaceRootSnapshot, WorkspaceSnapshot, WorkspaceStore, build_repo_projection, display_path,
+    install_workspace_hub, normalize_absolute_path, path_key, row_element_id, workspace_cache_path,
+};
 pub use settings::{SETTINGS_FILE_NAME, Settings, SettingsStore, keys as settings_keys};
 pub use sidebar::{
     LOCAL_GROUP_ID, REMOTES_GROUP_ID, RefLeaf, RemoteGroup, SIDEBAR_ROW_HEIGHT, SidebarBenchRun,
@@ -147,5 +158,5 @@ pub use workbench::{
     ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, MyWorkRows,
     NotificationCenterEntry, NotificationCenterRows, OpenPreferences, WINDOW_TITLE,
     WorkbenchOpener, WorkbenchView, default_repos, open_repo_in_workbench,
-    preferences_key_bindings, tab_action_bindings,
+    open_repo_in_workbench_with_window, preferences_key_bindings, tab_action_bindings,
 };

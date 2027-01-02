@@ -62,6 +62,26 @@ pub fn open_repo_in_workbench(path: PathBuf, cx: &mut gpui_kit::App) -> bool {
     .is_ok()
 }
 
+/// 与 [`open_repo_in_workbench`] 相同，但在调用方已持有 `&mut Window` 时
+/// 直接使用（例如右键菜单 / 点击回调运行在 window update 栈内）——避免
+/// `WeakEntity::update_in` 在窗口已在更新栈时找不到可用窗口。
+pub fn open_repo_in_workbench_with_window(
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> bool {
+    let weak = cx
+        .try_global::<WorkbenchOpener>()
+        .and_then(|opener| opener.view.clone());
+    let Some(weak) = weak else {
+        return false;
+    };
+    weak.update(cx, |view, cx| {
+        view.open_repo_tab(path, window, cx);
+    })
+    .is_ok()
+}
+
 // Ctrl/Cmd+1..9 → 激活第 N 个仓库标签（rustdoc 不为宏展开生成文档，
 // 故用普通注释）。
 gpui_kit::actions!(
@@ -553,6 +573,7 @@ impl WorkbenchView {
                 SessionRegistry::detach(cx, tab.area.entity_id());
                 crate::panels::PrPanelRegistry::detach(cx, tab.area.entity_id());
                 ConflictPanelRegistry::detach(cx, tab.area.entity_id());
+                crate::panels::RepoListPanelRegistry::detach(cx, tab.area.entity_id());
             }
         })
         .detach();
