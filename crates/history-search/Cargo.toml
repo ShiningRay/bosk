@@ -1,0 +1,15 @@
+# Bosk 历史搜索核心（docs/plan.md §7 Phase 4、GitHub issue #44 核心部分）。
+# 后台 `git log` 子进程（argv 数组 + 流式解析 + 取消时 kill 进程树）。
+# 仅依赖 workspace 内 task-scheduler（path），零新增第三方依赖。
+[package]
+name = "history-search"
+description = "Bosk history search core: author/path/message/-S/-G git log search with streaming hits, cancellation and truncation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+task-scheduler = { path = "../task-scheduler" }
+
+[dev-dependencies]
