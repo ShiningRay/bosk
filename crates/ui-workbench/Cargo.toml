@@ -55,6 +55,10 @@ batch-engine = { path = "../batch-engine" }
 # git config plan/apply、本地 `%G?` / verify-commit 验证。只读公开 API，
 # 不改动该 crate（#69 已交付）；同仓 path 依赖，不引入新第三方。
 signing = { path = "../signing" }
+# Git LFS 检测 / InstallHint（issue #126 / #37 UI 部分）：只读复用 `lfs` 公开接口
+# （`repo_lfs_usage_with` / `LfsOptions` 注入 / `InstallHint`），绝不自动安装 LFS；
+# 同仓 path 依赖精确 `=` 锁定版本，不引入任何新第三方 crate。
+lfs = { version = "=0.1.0", path = "../lfs" }
 # 多身份与仓库级配置（issue #92 / docs/plan.md §10.16）：profile / 目录与 remote
 # 规则 / 仓库显式绑定 / SSH key 检查 / includeIf 同步 plan·apply·revert 全部经
 # `identity` 公开 API，不重写解析逻辑、不修改该 crate；同仓 path 依赖，零新第三方。

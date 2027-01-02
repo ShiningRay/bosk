@@ -8,6 +8,9 @@
 //! provider 配置 + API key 只进 keychain + 脱敏规则 + 每仓库同意管理）。
 //! 新增 AI 页追加在末尾（索引 9），不改变既有页签索引（Commit Signing=2、Identities=3、
 //! Repository=7）。
+//! #126 不新增页签、不改既有页签索引：Commit Signing 页追加 SSH 公钥/agent 与 GPG
+//! 环境只读检查分组；Accounts & Profiles 页并入 `AccountManager` 多账号凭据管理；
+//! Repository 页追加 Git LFS 检测详情与 InstallHint 展示。
 //!
 //! - 每个字段经 [`SettingField`] 的 get/set 闭包直接读写
 //!   [`SettingsGlobal`]（`cx.global`）：get 读合并后的有效值，
@@ -700,12 +703,14 @@ pub fn preferences_pages() -> Vec<SettingPage> {
     vec![
         general_page(),
         git_page(),
-        crate::signing_ui::signing_page(),
+        crate::signing_ui::signing_page()
+            .group(crate::ssh_keys_ui::ssh_key_agent_group())
+            .group(crate::ssh_keys_ui::gpg_environment_group()),
         crate::identity_ui::page::identity_page(),
         accounts_page(),
         external_tools_page(),
         appearance_page(),
-        repository_page(),
+        repository_page().group(crate::lfs_ui::repository_lfs_group()),
         advanced_page(),
         crate::ai_settings::ai_page(),
     ]
@@ -1583,7 +1588,8 @@ fn accounts_page() -> SettingPage {
     SettingPage::new("Accounts & Profiles")
         .description(
             "GitHub 账号连接（#65：OAuth Device Flow / Fine-grained PAT / gh CLI；\
-             token 只存 OS keychain，settings JSON 只存 host/login 元数据）；Profiles 与 SSH 密钥管理仍为 P2 占位。",
+             token 只存 OS keychain，settings JSON 只存 host/login 元数据）+ 多账号凭据管理（#126：AccountManager）；\
+             SSH 公钥 / ssh-agent 管理已接入 Commit Signing 页下方分组，Profiles 仍为 P2 占位。",
         )
         .groups([
             SettingGroup::new().title("GitHub 账号").items([
@@ -1592,6 +1598,7 @@ fn accounts_page() -> SettingPage {
                 github_pat_item(),
                 github_gh_cli_item(),
             ]),
+            crate::accounts_ui::multi_account_group(),
             SettingGroup::new()
                 .title("GitHub host 与 OAuth App")
                 .items([
@@ -1608,9 +1615,8 @@ fn accounts_page() -> SettingPage {
                          留空则读取环境变量 `BOSK_GITHUB_CLIENT_ID`。仓库不内置真实 OAuth App，未配置时无法发起 Device Flow。",
                     ),
                 ]),
-            SettingGroup::new().title("占位（P2）").items([
+            SettingGroup::new().title("Profiles（P2 占位）").items([
                 placeholder_item_profiles(),
-                placeholder_item_ssh(),
             ]),
         ])
 }
@@ -1620,14 +1626,6 @@ fn placeholder_item_profiles() -> SettingItem {
         "placeholder-profiles",
         "Profiles",
         "身份 / 集成 / 标签按 profile 隔离（GitKraken 风格）。",
-    )
-}
-
-fn placeholder_item_ssh() -> SettingItem {
-    placeholder_button_item(
-        "placeholder-ssh",
-        "SSH 密钥管理",
-        "生成 / 浏览 / 使用本机 ssh-agent。",
     )
 }
 
@@ -1846,6 +1844,32 @@ pub fn open_preferences(window: &mut Window, cx: &mut App) {
 
 /// 「AI」页在 `preferences_pages()` 中的索引（追加在末尾，索引 9）。
 pub const AI_PREFERENCES_PAGE_INDEX: usize = 9;
+/// Commit Signing 页索引（#126 SSH key / agent / GPG 检查分组挂载在该页下方）。
+pub const COMMIT_SIGNING_PREFERENCES_PAGE_INDEX: usize = 2;
+/// Accounts & Profiles 页索引（#126 多账号凭据分组挂载在该页）。
+pub const ACCOUNTS_PREFERENCES_PAGE_INDEX: usize = 4;
+/// Repository 页索引（#126 LFS 详情分组挂载在该页）。
+pub const REPOSITORY_PREFERENCES_PAGE_INDEX: usize = 7;
+
+/// 打开 Preferences 并定位到任意指定页签与设置项（供 #126 演示/截图入口与「去设置」使用）。
+pub fn open_preferences_section(window: &mut Window, cx: &mut App, page_ix: usize, item_id: &str) {
+    let label = match page_ix {
+        COMMIT_SIGNING_PREFERENCES_PAGE_INDEX => "Commit Signing",
+        ACCOUNTS_PREFERENCES_PAGE_INDEX => "Accounts",
+        REPOSITORY_PREFERENCES_PAGE_INDEX => "Repository",
+        AI_PREFERENCES_PAGE_INDEX => "AI",
+        _ => "Preferences",
+    };
+    open_preferences_tab_inner(
+        window,
+        cx,
+        page_ix,
+        "bosk-preferences-section-tab-state",
+        "bosk-preferences-section",
+        format!("Preferences · {label}"),
+        Some(item_id.to_string()),
+    );
+}
 
 /// 打开 Preferences 并直接定位到「AI」页（供 `--ai-conflict-demo` 截图与后续
 /// 「去设置」入口使用）。
@@ -1859,26 +1883,42 @@ pub fn open_preferences_ai_section(window: &mut Window, cx: &mut App, item_id: &
 }
 
 fn open_preferences_ai_inner(window: &mut Window, cx: &mut App, reveal_id: Option<String>) {
+    open_preferences_tab_inner(
+        window,
+        cx,
+        AI_PREFERENCES_PAGE_INDEX,
+        "bosk-preferences-ai-tab-state",
+        "bosk-preferences-ai",
+        "Preferences · AI".to_string(),
+        reveal_id,
+    );
+}
+
+fn open_preferences_tab_inner(
+    window: &mut Window,
+    cx: &mut App,
+    page_ix: usize,
+    state_key: &'static str,
+    control_id: &'static str,
+    dialog_title: String,
+    reveal_id: Option<String>,
+) {
     window.open_dialog(cx, move |dialog, window, cx| {
-        let state = window.use_keyed_state(
-            SharedString::from("bosk-preferences-ai-tab-state"),
-            cx,
-            |window, cx| {
-                let mut state = SettingsState::new(window, cx);
-                state.set_selected_index(
-                    SelectIndex {
-                        page_ix: AI_PREFERENCES_PAGE_INDEX,
-                        group_ix: None,
-                    },
-                    cx,
-                );
-                state
-            },
-        );
+        let state = window.use_keyed_state(SharedString::from(state_key), cx, |window, cx| {
+            let mut state = SettingsState::new(window, cx);
+            state.set_selected_index(
+                SelectIndex {
+                    page_ix,
+                    group_ix: None,
+                },
+                cx,
+            );
+            state
+        });
         let scheduled = Rc::new(std::cell::RefCell::new(false));
         let reveal_for_content = reveal_id.clone();
         dialog
-            .title("Preferences · AI")
+            .title(dialog_title.clone())
             .width(px(1020.0))
             .overlay_closable(true)
             .content(move |content, window, cx| {
@@ -1903,7 +1943,7 @@ fn open_preferences_ai_inner(window: &mut Window, cx: &mut App, reveal_id: Optio
                 }
                 content.child(
                     div().h(px(680.0)).w_full().child(
-                        Settings::new("bosk-preferences-ai")
+                        Settings::new(control_id)
                             .pages(preferences_pages())
                             .state(&state),
                     ),
