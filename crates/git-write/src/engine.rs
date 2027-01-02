@@ -281,20 +281,6 @@ fn path_arg(path: &Path) -> String {
     path.as_os_str().to_string_lossy().into_owned()
 }
 
-fn op_name(op: &WriteOp) -> &'static str {
-    match op {
-        WriteOp::Stage { .. } => "Stage",
-        WriteOp::Unstage { .. } => "Unstage",
-        WriteOp::Commit { .. } => "Commit",
-        WriteOp::CheckoutBranch { .. } => "CheckoutBranch",
-        WriteOp::CreateBranch { .. } => "CreateBranch",
-        WriteOp::DeleteBranch { .. } => "DeleteBranch",
-        WriteOp::Stash { .. } => "Stash",
-        WriteOp::StashPop { .. } => "StashPop",
-        WriteOp::Tag { .. } => "Tag",
-    }
-}
-
 impl GitWriteEngine for GitCliWriteEngine {
     fn run(
         &self,
@@ -302,6 +288,20 @@ impl GitWriteEngine for GitCliWriteEngine {
         on_event: &mut dyn FnMut(WriteEvent),
     ) -> Result<WriteOutcome, WriteError> {
         match op {
+            WriteOp::Stage { paths } => {
+                let outcome = self.execute_stage_paths(&paths, on_event)?;
+                Ok(WriteOutcome {
+                    new_head: None,
+                    stdout: outcome.stdout,
+                })
+            }
+            WriteOp::Unstage { paths } => {
+                let outcome = self.execute_unstage_paths(&paths, on_event)?;
+                Ok(WriteOutcome {
+                    new_head: None,
+                    stdout: outcome.stdout,
+                })
+            }
             WriteOp::Commit {
                 message_file,
                 allow_empty,
@@ -402,23 +402,17 @@ impl GitWriteEngine for GitCliWriteEngine {
                     stdout: outcome.stdout,
                 })
             }
-            other => Err(WriteError {
-                kind: WriteErrorKind::Other,
-                context: "run",
-                message: format!(
-                    "write op {} is not implemented in git-write yet (Stage/Unstage await a later issue)",
-                    op_name(&other)
-                ),
-                lock_conflict: false,
-                hook_rejected: None,
-                exit_code: None,
-                stderr: String::new(),
-            }),
         }
     }
 
     fn plan(&self, op: &WriteOp) -> Vec<Vec<String>> {
         match op {
+            WriteOp::Stage { paths } => crate::stage::stage_plan_argv(&self.repo, paths)
+                .into_iter()
+                .collect(),
+            WriteOp::Unstage { paths } => crate::stage::unstage_plan_argv(&self.repo, paths)
+                .into_iter()
+                .collect(),
             WriteOp::Commit {
                 message_file,
                 allow_empty,
@@ -465,7 +459,6 @@ impl GitWriteEngine for GitCliWriteEngine {
                 *annotate,
                 message_file.as_deref(),
             )],
-            _ => Vec::new(),
         }
     }
 }

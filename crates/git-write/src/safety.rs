@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use git_engine::{WriteError, WriteErrorKind};
 
-use crate::error::{BranchError, CommitError, MergeRebaseError, ReflogError, StashError, TagError};
+use crate::error::{
+    BranchError, CommitError, MergeRebaseError, ReflogError, StageError, StashError, TagError,
+};
 use crate::git;
 
 /// 默认最大尝试次数（包含首次尝试）。
@@ -170,6 +172,21 @@ impl LockConflictError for TagError {
 }
 
 impl LockConflictError for ReflogError {
+    fn is_lock_conflict(&self) -> bool {
+        self.kind() == WriteErrorKind::LockConflict
+    }
+
+    fn with_retry_exhausted(self, attempts: u32) -> Self {
+        match self {
+            Self::Failed { error } => Self::Failed {
+                error: Box::new(error.with_retry_exhausted(attempts)),
+            },
+            other => other,
+        }
+    }
+}
+
+impl LockConflictError for StageError {
     fn is_lock_conflict(&self) -> bool {
         self.kind() == WriteErrorKind::LockConflict
     }
