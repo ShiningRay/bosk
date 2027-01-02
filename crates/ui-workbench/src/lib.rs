@@ -49,6 +49,7 @@
 //! notify → 重跑视图构建」，非虚拟大列表会把帧率拖到 12fps（plan.md
 //! §4.3 实测教训）。Code Review 以此为门禁。
 
+pub mod batch_ui;
 pub mod columns;
 pub mod commit_graph;
 pub mod commit_panel;
@@ -70,6 +71,12 @@ pub mod status_view;
 pub mod virtual_list;
 pub mod workbench;
 
+pub use batch_ui::{
+    BATCH_EVENT_CALLBACKS_PER_SECOND, BATCH_PANEL, BatchDemoRun, BatchPanel, BatchPhase,
+    BatchUiConfig, BatchUiModel, BatchView, ConflictNotice, IssueKind, OperationChoice,
+    PrecheckDisplayRow, ResultDisplayRow, batch_repo_display, commands_for_decision, conflict_kind,
+    default_csv_path, dirty_policy_label, issue_policy_label, operation_display,
+};
 pub use columns::{
     AddColumnResult, COLUMN_RESIZE_HANDLE_WIDTH, ColumnEntry, ColumnLoadEvent, ColumnLoadKind,
     ColumnLoadStats, ColumnModel, ColumnProject, ColumnScheduler, ColumnTier, ColumnsOptions,
@@ -115,7 +122,7 @@ pub use my_work::{
     MyWorkOptions, MyWorkPhase, MyWorkSnapshot,
 };
 pub use panels::{
-    COMMIT_PANEL, CONFLICT_PANEL, CommitListPanel, CommitPanel, ConflictPanel,
+    BatchPanelRegistry, COMMIT_PANEL, CONFLICT_PANEL, CommitListPanel, CommitPanel, ConflictPanel,
     ConflictPanelRegistry, DiffPanel, PR_PANEL, PrPanelRegistry, PullRequestPanel,
     RepoListPanelRegistry, SidebarPanel, StatusPanel, activate_conflict_panel, activate_pr_panel,
     install_default_layout, register_workbench_panels,

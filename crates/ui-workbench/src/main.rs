@@ -34,6 +34,11 @@
 //! - `--columns-demo`：issue #50 真机演示/截图模式——构造 6 个真实 git
 //!   夹具仓库并直接进入分列视图（每仓库一列，首列焦点加载提交列表 + Diff，
 //!   其余列仅轻量状态行），窗口保持打开供人工操作/外部截图。
+//! - `--batch-demo`：issue #89 真机演示/截图模式——构造 4 个真实 git 夹具
+//!   仓库（clean / dirty / no-upstream / broken-remote，本地 bare 远端），
+//!   默认布局展开并选中底 dock 的批量操作面板，面板自动全选 → dry-run
+//!   预检 → 运行一次 Pull(rebase)（结果含 success / skipped / failed），
+//!   窗口保持打开供人工操作/外部截图。
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -45,8 +50,8 @@ use gpui_kit::{
     size,
 };
 use ui_workbench::{
-    BenchRun, COMMIT_GRAPH_WINDOW, ColumnsDemoRun, ConflictDemoRun, DiffBenchRun, LayoutStore,
-    RepoListAutoFocus, SettingsGlobal, SettingsStore, SidebarBenchRun, StatusBenchRun,
+    BatchDemoRun, BenchRun, COMMIT_GRAPH_WINDOW, ColumnsDemoRun, ConflictDemoRun, DiffBenchRun,
+    LayoutStore, RepoListAutoFocus, SettingsGlobal, SettingsStore, SidebarBenchRun, StatusBenchRun,
     WINDOW_TITLE, WorkbenchView, WorkspaceHub, default_state_dir, install_workspace_hub,
     preferences_key_bindings, register_workbench_panels, tab_action_bindings,
 };
@@ -67,6 +72,7 @@ struct Cli {
     status_bench: bool,
     conflict_demo: bool,
     columns_demo: bool,
+    batch_demo: bool,
     workspace_roots: Vec<PathBuf>,
 }
 
@@ -82,6 +88,7 @@ fn parse_cli() -> Cli {
         status_bench: false,
         conflict_demo: false,
         columns_demo: false,
+        batch_demo: false,
         workspace_roots: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -108,6 +115,7 @@ fn parse_cli() -> Cli {
             "--status-bench" => cli.status_bench = true,
             "--conflict-demo" => cli.conflict_demo = true,
             "--columns-demo" => cli.columns_demo = true,
+            "--batch-demo" => cli.batch_demo = true,
             "--workspace-root" => {
                 if let Some(dir) = it.next() {
                     cli.workspace_roots.push(PathBuf::from(dir));
@@ -181,6 +189,120 @@ fn build_conflict_demo_fixture() -> PathBuf {
         dir.display()
     );
     dir
+}
+
+// ---------------------------------------------------------------------------
+// --batch-demo 夹具（issue #89：真实多仓 + 本地 bare 远端，供预检/运行截图）
+// ---------------------------------------------------------------------------
+
+fn git_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .env("GIT_AUTHOR_NAME", "Bosk Batch Demo")
+        .env("GIT_AUTHOR_EMAIL", "demo@bosk.local")
+        .env("GIT_COMMITTER_NAME", "Bosk Batch Demo")
+        .env("GIT_COMMITTER_EMAIL", "demo@bosk.local")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn git in batch demo fixture")
+}
+
+fn git_ok_in(dir: &std::path::Path, args: &[&str]) {
+    let out = git_in(dir, args);
+    assert!(
+        out.status.success(),
+        "batch demo git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// 构造 batch demo 工作区根，返回 `(workspace_root, active_repo)`。
+fn build_batch_demo_fixture() -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("bosk-batch-demo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create batch demo workspace");
+
+    let bare = root.join("remote.git");
+    std::fs::create_dir_all(&bare).expect("create batch demo bare");
+    git_ok_in(&bare, &["init", "--bare", "-b", "main"]);
+    let seed = root.join("seed");
+    std::fs::create_dir_all(&seed).expect("create batch demo seed");
+    git_ok_in(&seed, &["init", "-b", "main"]);
+    git_ok_in(&seed, &["config", "user.email", "demo@bosk.local"]);
+    git_ok_in(&seed, &["config", "user.name", "Bosk Batch Demo"]);
+    git_ok_in(&seed, &["config", "core.autocrlf", "false"]);
+    git_ok_in(&seed, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(seed.join("base.txt"), "base\n").expect("write demo base");
+    git_ok_in(&seed, &["add", "."]);
+    git_ok_in(&seed, &["commit", "-m", "base commit", "-q"]);
+    git_ok_in(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_ok_in(&seed, &["push", "-u", "origin", "main"]);
+
+    let clone_repo = |name: &str| -> PathBuf {
+        let dir = workspace.join(name);
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                "clone",
+                "-q",
+                bare.to_str().unwrap(),
+                dir.to_str().unwrap(),
+            ])
+            .current_dir(&workspace)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("spawn git clone in batch demo fixture");
+        assert!(
+            out.status.success(),
+            "batch demo clone failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        git_ok_in(&dir, &["config", "user.email", "demo@bosk.local"]);
+        git_ok_in(&dir, &["config", "user.name", "Bosk Batch Demo"]);
+        git_ok_in(&dir, &["config", "core.autocrlf", "false"]);
+        git_ok_in(&dir, &["config", "commit.gpgsign", "false"]);
+        dir
+    };
+
+    let clean = clone_repo("repo-clean");
+    let dirty = clone_repo("repo-dirty");
+    let broken = clone_repo("repo-broken");
+    std::fs::write(dirty.join("dirty.txt"), "uncommitted demo change\n")
+        .expect("write demo dirty file");
+    git_ok_in(
+        &broken,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            root.join("missing-remote.git").to_str().unwrap(),
+        ],
+    );
+    let no_upstream = workspace.join("repo-no-upstream");
+    std::fs::create_dir_all(&no_upstream).expect("create no-upstream repo");
+    git_ok_in(&no_upstream, &["init", "-b", "main"]);
+    git_ok_in(&no_upstream, &["config", "user.email", "demo@bosk.local"]);
+    git_ok_in(&no_upstream, &["config", "user.name", "Bosk Batch Demo"]);
+    git_ok_in(&no_upstream, &["config", "core.autocrlf", "false"]);
+    git_ok_in(&no_upstream, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(no_upstream.join("local.txt"), "local only\n").expect("write local demo file");
+    git_ok_in(&no_upstream, &["add", "."]);
+    git_ok_in(&no_upstream, &["commit", "-m", "local commit", "-q"]);
+
+    println!(
+        "BATCHDEMO fixture ready workspace={} active={}",
+        workspace.display(),
+        clean.display()
+    );
+    (workspace, clean)
 }
 
 // ---------------------------------------------------------------------------
@@ -479,6 +601,11 @@ fn main() {
     } else {
         None
     };
+    let batch_demo_fixture = if cli.batch_demo {
+        Some(build_batch_demo_fixture())
+    } else {
+        None
+    };
     if diff_bench_fixture.is_some() {
         println!(
             "DIFFBENCH fixture built in {:.1}s",
@@ -500,6 +627,8 @@ fn main() {
         vec![dir.clone()]
     } else if let Some(repos) = &columns_demo_fixture {
         repos.clone()
+    } else if let Some((_, active)) = &batch_demo_fixture {
+        vec![active.clone()]
     } else if let Some(dir) = &sidebar_bench_fixture {
         vec![dir.clone()]
     } else if let Some((dir, ..)) = &diff_bench_fixture {
@@ -521,7 +650,8 @@ fn main() {
             || cli.sidebar_bench
             || cli.status_bench
             || cli.conflict_demo
-            || cli.columns_demo =>
+            || cli.columns_demo
+            || cli.batch_demo =>
         {
             std::env::temp_dir().join(format!("bosk-workbench-bench-{}", std::process::id()))
         }
@@ -529,6 +659,9 @@ fn main() {
     };
     let layout_store = LayoutStore::new(&state_dir);
     let workspace_hub = WorkspaceHub::new(&state_dir);
+    if let Some((workspace, _)) = &batch_demo_fixture {
+        let _ = workspace_hub.add_root(workspace);
+    }
     for root in &cli.workspace_roots {
         match workspace_hub.add_root(root) {
             Ok(true) => println!("ui-workbench: workspace root added: {}", root.display()),
@@ -566,6 +699,9 @@ fn main() {
         saved = None; // bench 永远默认装配
     }
     if cli.columns_demo {
+        saved = None;
+    }
+    if cli.batch_demo {
         saved = None;
     }
     println!(
@@ -622,6 +758,12 @@ fn main() {
             }
             if cli.columns_demo {
                 cx.set_global(ColumnsDemoRun { hold_ms: 60_000 });
+            }
+            if cli.batch_demo {
+                cx.set_global(BatchDemoRun {
+                    hold_ms: 60_000,
+                    auto: true,
+                });
             }
 
             let options = WindowOptions {
