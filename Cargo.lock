@@ -220,6 +220,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai-resolver"
+version = "0.1.0"
+dependencies = [
+ "conflict",
+ "crash-reporting",
+ "keyring",
+ "reqwest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
