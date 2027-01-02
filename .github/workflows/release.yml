@@ -1,0 +1,245 @@
+name: Release Packages
+
+# Bosk 三平台打包分发工作流（issue #40 / docs/plan.md §7 Phase 3）。
+# - push tag v*：三平台构建 + 打包 + （有 secrets 时）代码签名/公证 + 上传 workflow artifacts + 创建 draft GitHub Release。
+# - workflow_dispatch：手动试跑打包流水线；unsigned=true 时强制跳过签名/公证。
+# - pull_request（仅分发相关路径）：三平台 unsigned 打包演练并上传 artifacts，签名/公证步骤一律不运行。
+# 不改 ci.yml；签名/公证凭据只从 GitHub Secrets 注入环境变量，绝不入库，PR 事件不导入签名步骤。
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "scripts/package/**"
+      - ".github/workflows/release.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/ui-workbench/**"
+  workflow_dispatch:
+    inputs:
+      unsigned:
+        description: "强制产出未签名包（跳过代码签名与 Apple 公证）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-packages-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # PR 强制 unsigned；workflow_dispatch 由 inputs.unsigned 决定；tag push 默认允许按 secrets 签名。
+  BOSK_UNSIGNED: ${{ github.event_name == 'pull_request' || inputs.unsigned || false }}
+
+jobs:
+  package:
+    name: package (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      # Windows 代码签名（WINDOWS_CERT_PFX 支持 base64 pfx 或 runner 本地路径）
+      WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+      WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+      # macOS 代码签名与临时 keychain 导入
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      # Apple 公证方式 A：App Store Connect API Key（APPLE_NOTARY_KEY 支持 .p8 路径或 base64）
+      APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+      # Apple 公证方式 B：Apple ID + App-specific password
+      APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+      APPLE_NOTARY_APP_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
+      APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies (same as ci.yml)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libx11-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libfontconfig1-dev \
+            libfreetype-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version from release tag (v* -> version)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          echo "BOSK_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Build release binary (ui-workbench)
+        run: cargo build --release -p ui-workbench
+
+      # ---------------- Windows ----------------
+      - name: Sign ui-workbench.exe (optional, requires WINDOWS_CERT_PFX)
+        if: runner.os == 'Windows' && github.event_name != 'pull_request' && env.BOSK_UNSIGNED != 'true' && env.WINDOWS_CERT_PFX != ''
+        shell: pwsh
+        run: ./scripts/package/windows.ps1 -SkipBuild -SignOnly
+
+      - name: Package Windows (portable zip + sha256 + version.json + optional MSI/NSIS)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package/windows.ps1 -SkipBuild -Installer auto
+
+      # ---------------- macOS ----------------
+      - name: Import macOS signing certificate into temporary keychain (optional)
+        if: runner.os == 'macOS' && github.event_name != 'pull_request' && env.BOSK_UNSIGNED != 'true' && env.APPLE_CERTIFICATE != ''
+        shell: bash
+        run: bash scripts/package/macos-keychain.sh prepare
+
+      - name: Assemble Bosk.app (unsigned staging)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/package/macos.sh --assemble-only
+
+      - name: Sign Bosk.app with codesign (optional, requires MACOS_SIGN_IDENTITY)
+        if: runner.os == 'macOS' && github.event_name != 'pull_request' && env.BOSK_UNSIGNED != 'true' && env.MACOS_SIGN_IDENTITY != ''
+        shell: bash
+        run: bash scripts/package/macos.sh --sign
+
+      - name: Notarize and staple Bosk.app (optional, requires notary credentials)
+        if: runner.os == 'macOS' && github.event_name != 'pull_request' && env.BOSK_UNSIGNED != 'true' && env.MACOS_SIGN_IDENTITY != '' && (env.APPLE_NOTARY_KEY_ID != '' || env.APPLE_NOTARY_APPLE_ID != '')
+        shell: bash
+        run: bash scripts/package/macos.sh --notarize
+
+      - name: Archive macOS zip / DMG + SHA256 + version.json
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/package/macos.sh --archive
+
+      - name: Cleanup temporary macOS keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/package/macos-keychain.sh cleanup
+
+      # ---------------- Linux ----------------
+      - name: Fetch appimagetool (optional; failure falls back to AppDir tarball)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          TOOL_DIR="$RUNNER_TEMP/appimage-tool"
+          mkdir -p "$TOOL_DIR"
+          TOOL="$TOOL_DIR/appimagetool"
+          if curl -fL --retry 3 --connect-timeout 15 -o "$TOOL" \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage; then
+            chmod +x "$TOOL"
+            echo "APPIMAGETOOL=$TOOL" >> "$GITHUB_ENV"
+            echo "appimagetool downloaded to $TOOL"
+          else
+            echo "::warning::appimagetool download failed; linux.sh will emit AppDir tarball and skip .AppImage"
+          fi
+
+      - name: Package Linux (tar.gz + deb + AppDir/AppImage + Flatpak manifest)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/package/linux.sh --skip-build
+
+      # ---------------- Common summary & upload ----------------
+      - name: Write packaging summary to job summary
+        if: success()
+        shell: bash
+        run: |
+          {
+            echo "## Bosk package (${{ matrix.os }})"
+            echo ""
+            echo "- \`BOSK_UNSIGNED=${BOSK_UNSIGNED:-false}\`（PR 恒为 unsigned；tag/dispatch 无 secrets 时对应签名/公证脚本会明确注明跳过）"
+            echo "- 产物目录 \`dist/\`："
+            echo ""
+            echo '```text'
+            ls -lh dist
+            if [ -d dist/flatpak ]; then ls -lh dist/flatpak; fi
+            echo '```'
+            echo ""
+            echo "\`version.json\`（签名/公证状态与 SHA-256 以此文件及各 \`*.sha256\` 为准）："
+            echo '```json'
+            cat dist/version.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload package artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bosk-packages-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-draft-release:
+    name: publish draft GitHub Release (tags only)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download all platform package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Flatten packages and build combined SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-flat
+          find release-artifacts -type f \
+            \( -name '*.zip' -o -name '*.dmg' -o -name '*.tar.gz' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.msi' -o -name '*-setup.exe' \) \
+            -exec cp {} release-flat/ \;
+          shopt -s nullglob
+          files=(release-flat/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No package files collected from artifacts" >&2
+            exit 1
+          fi
+          (
+            cd release-flat
+            for f in $(printf '%s\n' * | LC_ALL=C sort); do
+              sha256sum "$f"
+            done > SHA256SUMS
+          )
+          ls -lh release-flat
+
+      - name: Create or reuse draft release and upload assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --generate-notes --title "Bosk $TAG"
+          else
+            echo "Release $TAG already exists; keeping its draft/published state and uploading assets."
+          fi
+          gh release upload "$TAG" release-flat/* --clobber
