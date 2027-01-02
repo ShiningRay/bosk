@@ -6,6 +6,9 @@
 //!   gpui-base 的可序列化 [`DockAreaState`]，随 [`WorkbenchState`] 一起
 //!   落盘；布局变化经 `DockEvent::LayoutChanged` 订阅做 400ms 去抖保存；
 //! - 启动恢复语义见 [`WorkbenchView::new`] 文档。
+//! - #126：活动标签仓库含 LFS 而 `git lfs` 缺失时，在仓库区顶部显示 `InstallHint`
+//!   横幅并在底部状态栏显示 LFS 状态（只读检测、绝不自动安装）；切标签/打开新仓库
+//!   时按活动仓库刷新缓存，多标签互不串提示。
 
 use std::{path::Path, path::PathBuf, time::Duration};
 
@@ -502,6 +505,8 @@ pub struct WorkbenchView {
     identity_display: Option<ActiveIdentityDisplay>,
     /// 已消费的 IdentityUi 修改代数（Preferences 改动身份后刷新活动标签）。
     identity_revision_seen: u64,
+    /// 已消费的 LFS 扫描缓存 revision（后台扫描完成或手动刷新后重绘状态栏/横幅）。
+    lfs_revision_seen: u64,
 }
 
 impl WorkbenchView {
@@ -590,6 +595,7 @@ impl WorkbenchView {
             conflict_banner: None,
             identity_display: None,
             identity_revision_seen: 0,
+            lfs_revision_seen: 0,
         };
         for (ix, (path, tab_state)) in entries.into_iter().enumerate() {
             view.tabs
@@ -640,6 +646,8 @@ impl WorkbenchView {
         // 活动标签仓库的 resolved identity（#92）：命中目录/remote 规则时自动
         // 套用并在顶部提示条（workspace_notice）提示；状态栏显示身份名称与来源。
         view.refresh_active_identity(true, cx);
+        // 活动标签仓库的 LFS 检测（#126）：只读扫描，绝不自动安装 git lfs。
+        view.refresh_active_lfs(true, cx);
         // `--blame-demo`：自动打开夹具文件的文件历史与 Blame 面板供截图。
         let blame_demo = cx.try_global::<crate::panels::BlameDemoRun>().cloned();
         if let Some(run) = blame_demo
@@ -868,6 +876,20 @@ impl WorkbenchView {
         self.identity_display.as_ref()
     }
 
+    /// 活动标签仓库的 LFS 轻量摘要（纯内存缓存读取；测试与状态栏/横幅用）。
+    pub fn active_lfs_summary(&self, cx: &App) -> Option<crate::lfs_ui::LfsStatusSummary> {
+        let repo = self.tabs.get(self.active).map(|tab| tab.path.as_path())?;
+        crate::lfs_ui::lfs_summary_for_repo(cx, repo)
+    }
+
+    /// 切标签 / 打开仓库 / 手动请求时刷新活动仓库的 LFS 状态（缓存先展示，后台重扫）。
+    fn refresh_active_lfs(&mut self, force: bool, cx: &mut Context<Self>) {
+        if let Some(repo) = self.tabs.get(self.active).map(|tab| tab.path.clone()) {
+            crate::lfs_ui::request_lfs_scan(cx, repo, force);
+        }
+        self.lfs_revision_seen = crate::lfs_ui::lfs_runtime_revision(cx);
+    }
+
     /// 重新解析活动标签仓库的生效身份（标签切换 / 新打开仓库 / 身份配置改动）。
     /// `announce = true` 时，命中目录规则或 remote 规则会写入顶部提示（自动套用提示）。
     fn refresh_active_identity(&mut self, announce: bool, cx: &mut Context<Self>) {
@@ -972,6 +994,11 @@ impl WorkbenchView {
         }
         if identity_ui_revision(cx) != self.identity_revision_seen {
             self.refresh_active_identity(false, cx);
+            changed = true;
+        }
+        let lfs_revision = crate::lfs_ui::lfs_runtime_revision(cx);
+        if lfs_revision != self.lfs_revision_seen {
+            self.lfs_revision_seen = lfs_revision;
             changed = true;
         }
         if changed {
@@ -1269,6 +1296,7 @@ impl WorkbenchView {
             }
             self.sync_settings_repo_path(cx);
             self.refresh_active_identity(false, cx);
+            self.refresh_active_lfs(true, cx);
             if self.refresh_conflict_banner(cx) {
                 cx.notify();
             }
@@ -1531,6 +1559,32 @@ impl WorkbenchView {
             .as_ref()
             .map(ActiveIdentityDisplay::status_label)
             .unwrap_or_else(|| "Identity: 未配置".to_string());
+        let lfs_chip = if self.tabs.get(self.active).is_some() {
+            let summary = self.active_lfs_summary(cx);
+            let label = summary
+                .as_ref()
+                .map(crate::lfs_ui::LfsStatusSummary::status_bar_label)
+                .unwrap_or_else(|| "LFS：检测中…".to_string());
+            let aria = summary
+                .as_ref()
+                .map(crate::lfs_ui::LfsStatusSummary::status_bar_aria)
+                .unwrap_or_else(|| label.clone());
+            Some(
+                div()
+                    .id(ElementId::Name(SharedString::from("workbench-status-lfs")))
+                    .test_support()
+                    .aria_label(aria)
+                    .flex_none()
+                    .text_color(if summary.as_ref().is_some_and(|s| s.hint_text.is_some()) {
+                        rgb(0xf0b44c).into()
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(SharedString::from(label)),
+            )
+        } else {
+            None
+        };
         h_flex()
             .id(ElementId::Name(SharedString::from("workbench-status-bar")))
             .test_support()
@@ -1554,6 +1608,7 @@ impl WorkbenchView {
                     .aria_label(status.clone())
                     .child(SharedString::from(status)),
             )
+            .children(lfs_chip)
             .child(
                 div()
                     .text_size(px(10.0))
@@ -1983,6 +2038,11 @@ impl gpui_kit::Render for WorkbenchView {
                             .child("打开冲突面板"),
                     ),
             );
+        }
+        if let Some(lfs_summary) = self.active_lfs_summary(cx)
+            && lfs_summary.hint_text.is_some()
+        {
+            root = root.child(crate::lfs_ui::render_lfs_hint_banner(&lfs_summary, cx));
         }
         if self.show_notifications {
             root = root.child(self.render_notification_center(cx));

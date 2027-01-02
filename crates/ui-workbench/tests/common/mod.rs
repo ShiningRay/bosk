@@ -5,6 +5,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -263,4 +264,192 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+// ---------------------------------------------------------------------------
+// #126 LFS / SSH / 凭据测试夹具：跨平台可执行脚本 shim 与真实 git 路径解析
+// ---------------------------------------------------------------------------
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn cmd_escape(text: &str) -> String {
+    text.replace('%', "%%")
+}
+
+/// 解析真实 `git` 可执行文件绝对路径（脚本 shim 内直接调用，避免 PATH 注入后找不到 git）。
+pub fn real_git_program() -> PathBuf {
+    #[cfg(windows)]
+    let output = std::process::Command::new("where.exe").arg("git").output();
+    #[cfg(not(windows))]
+    let output = std::process::Command::new("which").arg("git").output();
+    if let Ok(out) = output
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let candidate = PathBuf::from(line);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("git")
+}
+
+/// 写出跨平台可执行脚本并返回其路径（Windows `.cmd`；Unix 无扩展名 + `0o755`）。
+pub fn write_executable_script(
+    dir: &Path,
+    stem: &str,
+    windows_lines: &[String],
+    unix_lines: &[String],
+) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("create script dir");
+    #[cfg(windows)]
+    {
+        let _ = unix_lines;
+        let path = dir.join(format!("{stem}.cmd"));
+        let mut content = String::from("@echo off\r\n");
+        for line in windows_lines {
+            content.push_str(line);
+            content.push_str("\r\n");
+        }
+        std::fs::write(&path, content).expect("write cmd script");
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = windows_lines;
+        let path = dir.join(stem);
+        let mut content = String::from("#!/bin/sh\n");
+        for line in unix_lines {
+            content.push_str(line);
+            content.push('\n');
+        }
+        std::fs::write(&path, content).expect("write unix script");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod script");
+        path
+    }
+}
+
+/// 模拟「已安装 git、但未安装 git-lfs」的 git 包装器：非 lfs 参数转交真实 git，
+/// `lfs` 子命令返回真实 git 的典型报错与退出码 1。绝不调用任何安装命令。
+pub fn write_git_without_lfs_shim(dir: &Path) -> PathBuf {
+    let real_git = real_git_program();
+    let git_win = real_git.display().to_string();
+    let git_unix = real_git.to_string_lossy().replace('\\', "/");
+    write_executable_script(
+        dir,
+        "git-no-lfs",
+        &[
+            "setlocal".to_string(),
+            "if \"%~1\"==\"lfs\" goto nolfs".to_string(),
+            "if \"%~3\"==\"lfs\" goto nolfs".to_string(),
+            format!("\"{git_win}\" %*"),
+            "exit /b %ERRORLEVEL%".to_string(),
+            ":nolfs".to_string(),
+            "echo git: 'lfs' is not a git command. See 'git --help'. 1>&2".to_string(),
+            "exit /b 1".to_string(),
+        ],
+        &[
+            "for arg in \"$@\"; do".to_string(),
+            "  if [ \"$arg\" = \"lfs\" ]; then".to_string(),
+            "    echo \"git: 'lfs' is not a git command. See 'git --help'.\" >&2".to_string(),
+            "    exit 1".to_string(),
+            "  fi".to_string(),
+            "done".to_string(),
+            format!("exec {} \"$@\"", shell_quote(&git_unix)),
+        ],
+    )
+}
+
+/// 模拟已安装 git-lfs 的 git 包装器（`lfs version` / `lfs ls-files` 由参数给定，其余转交真实 git）。
+pub fn write_git_with_fake_lfs_shim(
+    dir: &Path,
+    version_line: &str,
+    ls_files_lines: &[&str],
+) -> PathBuf {
+    let real_git = real_git_program();
+    let git_win = real_git.display().to_string();
+    let git_unix = real_git.to_string_lossy().replace('\\', "/");
+
+    let mut win = vec![
+        "if \"%~1\"==\"lfs\" if \"%~2\"==\"version\" goto lfsver".to_string(),
+        "if \"%~3\"==\"lfs\" if \"%~4\"==\"ls-files\" goto lsfiles".to_string(),
+        format!("\"{git_win}\" %*"),
+        "exit /b %ERRORLEVEL%".to_string(),
+        ":lfsver".to_string(),
+        format!("echo {}", cmd_escape(version_line)),
+        "exit /b 0".to_string(),
+        ":lsfiles".to_string(),
+    ];
+    for line in ls_files_lines {
+        win.push(format!("echo {}", cmd_escape(line)));
+    }
+    win.push("exit /b 0".to_string());
+
+    let mut unix = vec![
+        "prev=\"\"".to_string(),
+        "is_ver=0".to_string(),
+        "is_ls=0".to_string(),
+        "for arg in \"$@\"; do".to_string(),
+        "  if [ \"$prev\" = \"lfs\" ] && [ \"$arg\" = \"version\" ]; then is_ver=1; fi".to_string(),
+        "  if [ \"$prev\" = \"lfs\" ] && [ \"$arg\" = \"ls-files\" ]; then is_ls=1; fi".to_string(),
+        "  prev=\"$arg\"".to_string(),
+        "done".to_string(),
+        format!(
+            "if [ \"$is_ver\" = \"1\" ]; then printf '%s\\n' {}; exit 0; fi",
+            shell_quote(version_line)
+        ),
+        "if [ \"$is_ls\" = \"1\" ]; then".to_string(),
+    ];
+    for line in ls_files_lines {
+        unix.push(format!("  printf '%s\\n' {}", shell_quote(line)));
+    }
+    unix.push("  exit 0".to_string());
+    unix.push("fi".to_string());
+    unix.push(format!("exec {} \"$@\"", shell_quote(&git_unix)));
+    write_executable_script(dir, "git-with-lfs", &win, &unix)
+}
+
+/// 写一个模拟 `ssh-add -l` 的可执行脚本（按指定 stdout/stderr 与退出码响应）。
+pub fn write_fake_ssh_add(
+    dir: &Path,
+    stem: &str,
+    stdout_lines: &[String],
+    stderr_lines: &[String],
+    exit_code: i32,
+) -> PathBuf {
+    let mut win = Vec::new();
+    let mut unix = Vec::new();
+    for line in stdout_lines {
+        win.push(format!("echo {}", cmd_escape(line)));
+        unix.push(format!("printf '%s\\n' {}", shell_quote(line)));
+    }
+    for line in stderr_lines {
+        win.push(format!("echo {} 1>&2", cmd_escape(line)));
+        unix.push(format!("printf '%s\\n' {} >&2", shell_quote(line)));
+    }
+    win.push(format!("exit /b {exit_code}"));
+    unix.push(format!("exit {exit_code}"));
+    write_executable_script(dir, stem, &win, &unix)
+}
+
+/// 写一个模拟 `gpg --version` 的可执行脚本。
+pub fn write_fake_gpg_version(dir: &Path, stem: &str, version_output: &str) -> PathBuf {
+    let win: Vec<String> = version_output
+        .lines()
+        .map(|line| format!("echo {}", cmd_escape(line)))
+        .chain(std::iter::once("exit /b 0".to_string()))
+        .collect();
+    let mut unix: Vec<String> = version_output
+        .lines()
+        .map(|line| format!("printf '%s\\n' {}", shell_quote(line)))
+        .collect();
+    unix.push("exit 0".to_string());
+    write_executable_script(dir, stem, &win, &unix)
 }

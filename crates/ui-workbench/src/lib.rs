@@ -48,6 +48,12 @@
 //!   上限 6、watcher 三档降频（焦点实时 / 可见 ≥2s 慢轮询防抖合并 / 隐藏按需）、
 //!   非焦点列仅轻量状态不加载历史与 Diff、列级错误边界；仓库列表面板右键
 //!   「打开为分列」真实接入列视图）
+//! - #126 LFS / SSH / 凭据助手 UI → [`lfs_ui`]（真实仓库 LFS 检测：缺失 git-lfs 时
+//!   Workbench 横幅 + 状态栏 + Repository 详情显示 `InstallHint`，绝不自动安装；
+//!   多标签按活动仓库刷新）、[`ssh_keys_ui`]（Commit Signing 页下方 SSH 公钥/agent
+//!   合并列表 `in_agent` + GPG 路径/版本/可用性只读检查 + 显式刷新）、[`accounts_ui`]
+//!   （Accounts 页多账号 `AccountManager`：token 只进 keychain / masked 输入 / 保存即清空 /
+//!   列表仅「已配置/未配置」、添加/移除/Forget all/刷新/在线检查连接、未连接/错误态）。
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
 //!
@@ -57,6 +63,7 @@
 //! notify → 重跑视图构建」，非虚拟大列表会把帧率拖到 12fps（plan.md
 //! §4.3 实测教训）。Code Review 以此为门禁。
 
+pub mod accounts_ui;
 pub mod ai_commit;
 pub mod ai_conflict;
 pub mod ai_settings;
@@ -70,6 +77,7 @@ pub mod diff_view;
 pub mod file_history_view;
 pub mod github_pr;
 pub mod identity_ui;
+pub mod lfs_ui;
 pub mod my_work;
 pub mod panels;
 pub mod pr_ops;
@@ -79,11 +87,21 @@ pub mod repo_list;
 pub mod settings;
 pub mod sidebar;
 pub mod signing_ui;
+pub mod ssh_keys_ui;
 pub mod state;
 pub mod status_view;
 pub mod virtual_list;
 pub mod workbench;
 
+pub use accounts_ui::{
+    AccountConnectionStatus, AccountCredentialsSnapshot, AccountCredentialsTestOverrides,
+    AccountCredentialsUi, AccountRowView, INPUT_FIELD_HOST, INPUT_FIELD_LOGIN, INPUT_FIELD_TOKEN,
+    MAX_ACCOUNT_ROWS, account_check_button_id, account_connection_status_dom_id,
+    account_remove_button_id, account_row_dom_id, account_token_status_dom_id,
+    add_multi_account_from_inputs, check_multi_account_connection, forget_all_multi_accounts,
+    multi_account_group, multi_account_index_path, multi_account_input_entity,
+    multi_account_snapshot, refresh_multi_accounts, remove_multi_account,
+};
 pub use ai_commit::{
     AiCommitConsentPrompt, AiCommitController, AiCommitMsgDemoRun, COMMIT_AI_KEY_CONTEXT,
     CommitAiProbe, CommitVariant, GenerateCommitMessage, commit_key_bindings,
@@ -159,6 +177,12 @@ pub use identity_ui::{
     ProfileDraft, ProfileField, RepoIdentityView, ResolvedIdentityView, RuleKind,
     active_identity_display, identity_snapshot, identity_ui_revision, source_label,
 };
+pub use lfs_ui::{
+    LfsRepoDetails, LfsStatusSummary, LfsTestOverrides, LfsUiRuntime, MAX_LFS_DETAIL_ROWS,
+    configure_lfs_test_overrides, lfs_details_for_repo, lfs_install_hint_text,
+    lfs_runtime_revision, lfs_summary_for_repo, render_lfs_hint_banner, repository_lfs_group,
+    request_lfs_scan,
+};
 pub use my_work::{
     GitHubMyWorkApi, MY_WORK_AUTO_REFRESH_INTERVAL, MyWorkApi, MyWorkApiFactory, MyWorkHub,
     MyWorkOptions, MyWorkPhase, MyWorkSnapshot,
@@ -183,8 +207,10 @@ pub use pr_panel::{
     PrFileRows, PrListRows, PrViewMode, filter_label,
 };
 pub use preferences::{
-    AI_PREFERENCES_PAGE_INDEX, SettingsGlobal, open_preferences, open_preferences_ai,
-    open_preferences_ai_section, preferences_pages,
+    ACCOUNTS_PREFERENCES_PAGE_INDEX, AI_PREFERENCES_PAGE_INDEX,
+    COMMIT_SIGNING_PREFERENCES_PAGE_INDEX, REPOSITORY_PREFERENCES_PAGE_INDEX, SettingsGlobal,
+    open_preferences, open_preferences_ai, open_preferences_ai_section, open_preferences_section,
+    preferences_pages,
 };
 pub use repo_list::{
     DEFAULT_STATUS_WORKERS, GroupRow, REPO_LIST_PANEL, REPO_LIST_ROW_HEIGHT, RemoveRepoOutcome,
@@ -215,6 +241,13 @@ pub use signing_ui::{
     refresh_signing_keys, request_delete_github_key, resolve_gpg_selection, resolve_ssh_selection,
     signing_page, signing_snapshot, upload_gpg_key_to_github, upload_ssh_key_to_github,
     upsert_allowed_signer_action, verify_commit_details_blocking,
+};
+pub use ssh_keys_ui::{
+    GpgEnvironmentStatus, MAX_SSH_KEY_ROWS, MAX_SSH_WARNING_ROWS, SshManagerSnapshot,
+    SshManagerTestOverrides, SshManagerUi, configure_ssh_manager_test_overrides,
+    effective_gpg_program, effective_ssh_dir, ensure_ssh_manager_loaded, gpg_environment_group,
+    probe_ssh_and_gpg_blocking, refresh_ssh_manager, ssh_agent_state_label, ssh_agent_unavailable,
+    ssh_entry_name, ssh_key_agent_group, ssh_manager_snapshot,
 };
 pub use state::{LayoutStore, STATE_VERSION, TabState, WorkbenchState, default_state_dir};
 pub use status_view::{

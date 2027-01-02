@@ -42,8 +42,14 @@
 //! - `--blame-demo`：issue #117 真机演示/截图模式——构造多作者 + rename +
 //!   12k 行大文件的真实 git 夹具仓库，自动打开该文件的文件历史与 Blame
 //!   面板（底 dock 展开），窗口保持打开供人工操作/外部截图。
+//! - `--lfs-ssh-cred-demo <scene>`：issue #126 真机演示/截图模式，scene ∈
+//!   `lfs` / `lfs-prefs` / `ssh` / `ssh-unavailable` / `gpg-missing` /
+//!   `gpg-available` / `accounts`。
+//!   构造真实 git LFS 夹具仓库（缺失 git-lfs 用脚本 shim + PATH 隔离注入）、真实
+//!   `ssh-keygen` 密钥 + fake agent 脚本、多账号 MemoryTokenStore + 真实
+//!   `github-accounts.json`；可选自动打开对应 Preferences 分组，窗口保持打开供外部截图。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -80,6 +86,7 @@ struct Cli {
     columns_demo: bool,
     batch_demo: bool,
     blame_demo: bool,
+    lfs_ssh_cred_demo: Option<String>,
     workspace_roots: Vec<PathBuf>,
 }
 
@@ -108,6 +115,7 @@ fn parse_cli() -> Cli {
         columns_demo: false,
         batch_demo: false,
         blame_demo: false,
+        lfs_ssh_cred_demo: None,
         workspace_roots: Vec::new(),
     };
     let mut it = std::env::args().skip(1).peekable();
@@ -163,6 +171,24 @@ fn parse_cli() -> Cli {
             "--columns-demo" => cli.columns_demo = true,
             "--batch-demo" => cli.batch_demo = true,
             "--blame-demo" => cli.blame_demo = true,
+            "--lfs-ssh-cred-demo" => {
+                const SCENES: [&str; 7] = [
+                    "lfs",
+                    "lfs-prefs",
+                    "ssh",
+                    "ssh-unavailable",
+                    "gpg-missing",
+                    "gpg-available",
+                    "accounts",
+                ];
+                let scene = match it.peek() {
+                    Some(next) if SCENES.contains(&next.as_str()) => {
+                        it.next().unwrap_or_else(|| "lfs".to_string())
+                    }
+                    _ => "lfs".to_string(),
+                };
+                cli.lfs_ssh_cred_demo = Some(scene);
+            }
             "--workspace-root" => {
                 if let Some(dir) = it.next() {
                     cli.workspace_roots.push(PathBuf::from(dir));
@@ -1008,6 +1034,415 @@ fn build_columns_demo_fixture() -> Vec<PathBuf> {
     repos
 }
 
+// ---------------------------------------------------------------------------
+// --lfs-ssh-cred-demo 夹具（issue #126：真实 LFS 仓库 / 真实 ssh-keygen 密钥 /
+// fake agent 脚本 / 多账号 MemoryTokenStore + 真实 github-accounts.json）
+// ---------------------------------------------------------------------------
+
+struct LfsSshCredDemoFixture {
+    scene: String,
+    root: PathBuf,
+    state_dir: PathBuf,
+    repos: Vec<PathBuf>,
+    lfs_options: Option<lfs::LfsOptions>,
+    ssh_overrides: Option<ui_workbench::SshManagerTestOverrides>,
+    signing_git_config: Option<PathBuf>,
+    accounts_store: Option<std::sync::Arc<github::MemoryTokenStore>>,
+    prefs_section: Option<(usize, &'static str)>,
+}
+
+fn demo_real_git_program() -> PathBuf {
+    #[cfg(windows)]
+    let output = Command::new("where.exe").arg("git").output();
+    #[cfg(not(windows))]
+    let output = Command::new("which").arg("git").output();
+    if let Ok(out) = output
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let candidate = PathBuf::from(line);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("git")
+}
+
+fn write_demo_script(
+    dir: &Path,
+    stem: &str,
+    windows_lines: &[String],
+    unix_lines: &[String],
+) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("create demo script dir");
+    #[cfg(windows)]
+    {
+        let _ = unix_lines;
+        let path = dir.join(format!("{stem}.cmd"));
+        let mut content = String::from("@echo off\r\n");
+        for line in windows_lines {
+            content.push_str(line);
+            content.push_str("\r\n");
+        }
+        std::fs::write(&path, content).expect("write demo cmd script");
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = windows_lines;
+        let path = dir.join(stem);
+        let mut content = String::from("#!/bin/sh\n");
+        for line in unix_lines {
+            content.push_str(line);
+            content.push('\n');
+        }
+        std::fs::write(&path, content).expect("write demo shell script");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod demo script");
+        path
+    }
+}
+
+fn demo_shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn demo_git_cmd(
+    dir: &Path,
+    global_config: &Path,
+    args: &[&str],
+    extra_args: &[&str],
+) -> std::process::Output {
+    Command::new(demo_real_git_program())
+        .args(extra_args)
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_GLOBAL", global_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Bosk Demo")
+        .env("GIT_AUTHOR_EMAIL", "demo@bosk.local")
+        .env("GIT_COMMITTER_NAME", "Bosk Demo")
+        .env("GIT_COMMITTER_EMAIL", "demo@bosk.local")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn git in lfs/ssh/cred demo fixture")
+}
+
+fn demo_git_ok(dir: &Path, global_config: &Path, args: &[&str]) {
+    let out = demo_git_cmd(
+        dir,
+        global_config,
+        args,
+        &["-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge="],
+    );
+    assert!(
+        out.status.success(),
+        "demo git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_demo_repo(dir: &Path, global_config: &Path) {
+    std::fs::create_dir_all(dir).expect("create demo repo dir");
+    demo_git_ok(dir, global_config, &["init", "-q", "-b", "main"]);
+    demo_git_ok(
+        dir,
+        global_config,
+        &["config", "user.email", "demo@bosk.local"],
+    );
+    demo_git_ok(dir, global_config, &["config", "user.name", "Bosk Demo"]);
+    demo_git_ok(dir, global_config, &["config", "core.autocrlf", "false"]);
+    demo_git_ok(dir, global_config, &["config", "commit.gpgsign", "false"]);
+    // 避免宿主全局 git-lfs filter-process 介入 fixture 的 git status（与集成测试同一隔离思路）。
+    demo_git_ok(dir, global_config, &["config", "filter.lfs.clean", ""]);
+    demo_git_ok(dir, global_config, &["config", "filter.lfs.smudge", ""]);
+    demo_git_ok(dir, global_config, &["config", "filter.lfs.process", ""]);
+}
+
+fn make_demo_plain_repo(dir: &Path, global_config: &Path, title: &str) {
+    init_demo_repo(dir, global_config);
+    std::fs::write(
+        dir.join("README.md"),
+        format!("# {title}\n\nReal git fixture repo.\n"),
+    )
+    .expect("write demo README");
+    demo_git_ok(dir, global_config, &["add", "."]);
+    demo_git_ok(
+        dir,
+        global_config,
+        &["commit", "-q", "--no-gpg-sign", "-m", title],
+    );
+}
+
+fn make_demo_lfs_repo(dir: &Path, global_config: &Path) {
+    init_demo_repo(dir, global_config);
+    std::fs::write(
+        dir.join(".gitattributes"),
+        "*.psd filter=lfs diff=lfs merge=lfs -text\n*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .expect("write .gitattributes");
+    std::fs::create_dir_all(dir.join("assets")).expect("mkdir assets");
+    std::fs::write(
+        dir.join("assets/hero.psd"),
+        format!(
+            "{}\noid sha256:{}\nsize 10485760\n",
+            lfs::LFS_POINTER_HEADER,
+            "a".repeat(64)
+        ),
+    )
+    .expect("write psd pointer");
+    std::fs::write(
+        dir.join("assets/model.bin"),
+        format!(
+            "{}\noid sha256:{}\nsize 5242880\n",
+            lfs::LFS_POINTER_HEADER,
+            "b".repeat(64)
+        ),
+    )
+    .expect("write bin pointer");
+    std::fs::write(dir.join("README.md"), "# LFS fixture\n").expect("write lfs README");
+    demo_git_ok(dir, global_config, &["add", "."]);
+    demo_git_ok(
+        dir,
+        global_config,
+        &[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "add LFS attributes and pointers",
+        ],
+    );
+}
+
+fn demo_git_without_lfs_shim(root: &Path) -> (PathBuf, PathBuf) {
+    let real_git = demo_real_git_program();
+    let git_win = real_git.display().to_string();
+    let git_unix = real_git.to_string_lossy().replace('\\', "/");
+    let empty_path = root.join("empty-path");
+    std::fs::create_dir_all(&empty_path).expect("create empty path dir");
+    let shim = write_demo_script(
+        &root.join("bin"),
+        "git-no-lfs",
+        &[
+            "if \"%~1\"==\"lfs\" goto nolfs".to_string(),
+            "if \"%~3\"==\"lfs\" goto nolfs".to_string(),
+            format!("\"{git_win}\" %*"),
+            "exit /b %ERRORLEVEL%".to_string(),
+            ":nolfs".to_string(),
+            "echo git: 'lfs' is not a git command. See 'git --help'. 1>&2".to_string(),
+            "exit /b 1".to_string(),
+        ],
+        &[
+            "for arg in \"$@\"; do".to_string(),
+            "  if [ \"$arg\" = \"lfs\" ]; then".to_string(),
+            "    echo \"git: 'lfs' is not a git command. See 'git --help'.\" >&2".to_string(),
+            "    exit 1".to_string(),
+            "  fi".to_string(),
+            "done".to_string(),
+            format!("exec {} \"$@\"", demo_shell_quote(&git_unix)),
+        ],
+    );
+    (shim, empty_path)
+}
+
+fn generate_demo_ssh_key(home: &Path, stem: &str, comment: &str) -> (PathBuf, String) {
+    let ssh_dir = home.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("create demo .ssh");
+    let keygen =
+        signing::detect_ssh_keygen_program().unwrap_or_else(|| PathBuf::from("ssh-keygen"));
+    let private_path = ssh_dir.join(stem);
+    let out = Command::new(&keygen)
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", comment])
+        .arg("-f")
+        .arg(&private_path)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn real ssh-keygen for demo");
+    assert!(
+        out.status.success(),
+        "demo ssh-keygen {stem} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pub_path = ssh_dir.join(format!("{stem}.pub"));
+    let fingerprint = signing::ssh_key_fingerprint(&pub_path, &keygen.to_string_lossy())
+        .expect("real ssh-keygen -lf in demo");
+    (pub_path, fingerprint)
+}
+
+fn demo_fake_ssh_add(
+    dir: &Path,
+    stem: &str,
+    stdout_lines: &[String],
+    stderr_lines: &[String],
+    exit_code: i32,
+) -> PathBuf {
+    let mut win = Vec::new();
+    let mut unix = Vec::new();
+    for line in stdout_lines {
+        win.push(format!("echo {}", line.replace('%', "%%")));
+        unix.push(format!("printf '%s\\n' {}", demo_shell_quote(line)));
+    }
+    for line in stderr_lines {
+        win.push(format!("echo {} 1>&2", line.replace('%', "%%")));
+        unix.push(format!("printf '%s\\n' {} >&2", demo_shell_quote(line)));
+    }
+    win.push(format!("exit /b {exit_code}"));
+    unix.push(format!("exit {exit_code}"));
+    write_demo_script(dir, stem, &win, &unix)
+}
+
+fn build_lfs_ssh_cred_demo_fixture(scene: &str) -> LfsSshCredDemoFixture {
+    let root = std::env::temp_dir().join(format!("bosk-lfs-ssh-cred-demo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create demo root");
+    let state_dir = root.join("state");
+    let global_config = root.join("demo-global.gitconfig");
+    std::fs::write(&global_config, b"").expect("write demo global gitconfig");
+    let repo_bg = root.join("repo-bg");
+    make_demo_plain_repo(&repo_bg, &global_config, "Bosk Background Repo");
+
+    let mut fixture = LfsSshCredDemoFixture {
+        scene: scene.to_string(),
+        root: root.clone(),
+        state_dir,
+        repos: vec![repo_bg.clone()],
+        lfs_options: None,
+        ssh_overrides: None,
+        signing_git_config: None,
+        accounts_store: None,
+        prefs_section: None,
+    };
+
+    match scene {
+        "lfs" | "lfs-prefs" => {
+            let repo_lfs = root.join("repo-lfs");
+            make_demo_lfs_repo(&repo_lfs, &global_config);
+            let repo_plain = root.join("repo-plain");
+            make_demo_plain_repo(&repo_plain, &global_config, "Plain Repo (No LFS)");
+            let (shim, empty_path) = demo_git_without_lfs_shim(&root);
+            fixture.lfs_options = Some(
+                lfs::LfsOptions::new()
+                    .with_git_program(shim)
+                    .with_env("PATH", empty_path),
+            );
+            if scene == "lfs" {
+                fixture.repos = vec![repo_lfs, repo_plain];
+            } else {
+                fixture.repos = vec![repo_lfs];
+                fixture.prefs_section = Some((7, "repository-lfs-item"));
+            }
+        }
+        "ssh" | "ssh-unavailable" | "gpg-missing" | "gpg-available" => {
+            let home = root.join("home");
+            let (_, fp_id) = generate_demo_ssh_key(&home, "id_ed25519", "alice@example.com");
+            let (agent_script, gpg_program) = if scene == "ssh" || scene == "gpg-available" {
+                let (_, fp_work) =
+                    generate_demo_ssh_key(&home, "work_ed25519", "work-team@example.com");
+                let _ = fp_work;
+                let script = demo_fake_ssh_add(
+                    &root.join("bin"),
+                    "ssh-add-fixture",
+                    &[
+                        format!("256 {fp_id} alice@example.com (ED25519)"),
+                        "256 SHA256:DemoAgentOnlyFingerprint0000000000000000000 agent-only@example.com (ED25519)"
+                            .to_string(),
+                    ],
+                    &[],
+                    0,
+                );
+                (script, None)
+            } else if scene == "ssh-unavailable" {
+                let script = demo_fake_ssh_add(
+                    &root.join("bin"),
+                    "ssh-add-fixture",
+                    &[],
+                    &["Error connecting to agent: No such file or directory".to_string()],
+                    2,
+                );
+                (script, None)
+            } else {
+                let script = demo_fake_ssh_add(
+                    &root.join("bin"),
+                    "ssh-add-fixture",
+                    &[format!("256 {fp_id} alice@example.com (ED25519)")],
+                    &[],
+                    0,
+                );
+                let missing_gpg = root.join("bin").join("bosk-missing-gpg");
+                let cfg_out = Command::new(demo_real_git_program())
+                    .args(["config", "--global", "gpg.program", "/opt/bosk-missing-gpg"])
+                    .env("GIT_CONFIG_GLOBAL", &global_config)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .output()
+                    .expect("git config gpg.program for demo");
+                assert!(cfg_out.status.success());
+                (script, Some(missing_gpg.to_string_lossy().into_owned()))
+            };
+            fixture.ssh_overrides = Some(ui_workbench::SshManagerTestOverrides {
+                ssh_dir: None,
+                home_dir: Some(home.clone()),
+                ssh_keygen_program: signing::detect_ssh_keygen_program(),
+                ssh_add_program: Some(agent_script),
+                auth_sock: Some(home.join("agent.sock")),
+                gpg_program,
+                git_config_global: Some(global_config.clone()),
+            });
+            fixture.signing_git_config = Some(global_config.clone());
+            fixture.repos = vec![repo_bg.clone()];
+            fixture.prefs_section = Some((
+                2,
+                if scene == "gpg-missing" || scene == "gpg-available" {
+                    "gpg-environment-item"
+                } else {
+                    "ssh-agent-manager-item"
+                },
+            ));
+        }
+        "accounts" => {
+            use github::{
+                AccountManager, GITHUB_KEYCHAIN_SERVICE, GitHubHost, SecretToken, TokenStore,
+            };
+            let store = std::sync::Arc::new(github::MemoryTokenStore::new());
+            {
+                let manager = AccountManager::in_state_dir(store.as_ref(), &fixture.state_dir);
+                manager
+                    .add_account(
+                        &GitHubHost::github_com(),
+                        "octocat",
+                        &SecretToken::new("ghp_demo_fake_token_only_in_memory_1"),
+                    )
+                    .expect("seed demo account octocat");
+                let ghe = GitHubHost::parse("ghe.example.com").expect("demo GHE host");
+                let record = manager
+                    .add_account(
+                        &ghe,
+                        "release-bot",
+                        &SecretToken::new("ghp_demo_fake_token_only_in_memory_2"),
+                    )
+                    .expect("seed demo account release-bot");
+                // 移除第二个 token，让演示截图同时展示「已配置」与「未配置 / 未连接」两种状态。
+                store
+                    .delete(GITHUB_KEYCHAIN_SERVICE, &record.keychain_account())
+                    .expect("delete demo token for release-bot");
+            }
+            fixture.accounts_store = Some(store);
+            fixture.repos = vec![repo_bg.clone()];
+            fixture.prefs_section = Some((4, "multi-account-overview-item"));
+        }
+        other => panic!("unknown --lfs-ssh-cred-demo scene: {other}"),
+    }
+    fixture
+}
+
 fn main() {
     let cli = parse_cli();
     let fixture_started = Instant::now();
@@ -1041,6 +1476,10 @@ fn main() {
     } else {
         None
     };
+    let lfs_ssh_cred_fixture = cli
+        .lfs_ssh_cred_demo
+        .as_ref()
+        .map(|scene| build_lfs_ssh_cred_demo_fixture(scene));
     let ai_demo_fixture = cli
         .ai_conflict_demo
         .as_ref()
@@ -1059,7 +1498,9 @@ fn main() {
         .bench_repo
         .clone()
         .unwrap_or_else(|| PathBuf::from(BENCH_DEFAULT_REPO));
-    let repos = if cli.status_bench {
+    let repos = if let Some(fixture) = &lfs_ssh_cred_fixture {
+        fixture.repos.clone()
+    } else if cli.status_bench {
         // status bench：dirty-50k 夹具（--repo 可覆盖）。
         vec![
             cli.bench_repo
@@ -1089,25 +1530,32 @@ fn main() {
     } else {
         cli.repos
     };
-    let state_dir = match cli.state_dir {
-        Some(dir) => dir,
-        // 拿不到应用数据目录时退回临时目录，保持持久化可用、可观察。
-        // bench 默认用一次性临时目录：不读用户已存布局（保证默认装配），
-        // 也不污染真实布局文件。
-        None if cli.bench
-            || cli.diff_bench
-            || cli.sidebar_bench
-            || cli.status_bench
-            || cli.conflict_demo
-            || cli.ai_conflict_demo.is_some()
-            || cli.ai_commit_demo.is_some()
-            || cli.columns_demo
-            || cli.batch_demo
-            || cli.blame_demo =>
-        {
-            std::env::temp_dir().join(format!("bosk-workbench-bench-{}", std::process::id()))
+    let state_dir = if let Some(fixture) = &lfs_ssh_cred_fixture {
+        fixture.state_dir.clone()
+    } else {
+        match cli.state_dir {
+            Some(dir) => dir,
+            // 拿不到应用数据目录时退回临时目录，保持持久化可用、可观察。
+            // bench 默认用一次性临时目录：不读用户已存布局（保证默认装配），
+            // 也不污染真实布局文件。
+            None if cli.bench
+                || cli.diff_bench
+                || cli.sidebar_bench
+                || cli.status_bench
+                || cli.conflict_demo
+                || cli.ai_conflict_demo.is_some()
+                || cli.ai_commit_demo.is_some()
+                || cli.columns_demo
+                || cli.batch_demo
+                || cli.blame_demo
+                || cli.lfs_ssh_cred_demo.is_some() =>
+            {
+                std::env::temp_dir().join(format!("bosk-workbench-bench-{}", std::process::id()))
+            }
+            None => {
+                default_state_dir().unwrap_or_else(|| std::env::temp_dir().join("bosk-workbench"))
+            }
         }
-        None => default_state_dir().unwrap_or_else(|| std::env::temp_dir().join("bosk-workbench")),
     };
     let layout_store = LayoutStore::new(&state_dir);
     let workspace_hub = WorkspaceHub::new(&state_dir);
@@ -1191,11 +1639,38 @@ fn main() {
     if cli.ai_conflict_demo.is_some() || cli.ai_commit_demo.is_some() {
         saved = None;
     }
+    if cli.lfs_ssh_cred_demo.is_some() {
+        saved = None;
+    }
     let ai_demo_scene = cli.ai_conflict_demo.clone();
     let ai_demo_repo = ai_demo_fixture.clone();
     let ai_commit_demo_scene = cli.ai_commit_demo.clone();
     let ai_commit_demo_repo = ai_commit_demo_fixture.clone();
     let ai_commit_consent_path = state_dir.join("ai-consent.json");
+    let lfs_ssh_demo_lfs = lfs_ssh_cred_fixture
+        .as_ref()
+        .and_then(|fixture| fixture.lfs_options.clone());
+    let lfs_ssh_demo_ssh = lfs_ssh_cred_fixture
+        .as_ref()
+        .and_then(|fixture| fixture.ssh_overrides.clone());
+    let lfs_ssh_demo_signing_cfg = lfs_ssh_cred_fixture
+        .as_ref()
+        .and_then(|fixture| fixture.signing_git_config.clone());
+    let lfs_ssh_demo_accounts = lfs_ssh_cred_fixture
+        .as_ref()
+        .and_then(|fixture| fixture.accounts_store.clone());
+    let lfs_ssh_demo_prefs = lfs_ssh_cred_fixture
+        .as_ref()
+        .and_then(|fixture| fixture.prefs_section);
+    if let Some(fixture) = &lfs_ssh_cred_fixture {
+        println!(
+            "LFS_SSH_CRED_DEMO scene={} root={} state_dir={} repos={:?}",
+            fixture.scene,
+            fixture.root.display(),
+            fixture.state_dir.display(),
+            fixture.repos
+        );
+    }
     println!(
         "ui-workbench: repos={:?} state_dir={} bench={} diff_bench={} sidebar_bench={} status_bench={} conflict_demo={} bench_count={}",
         repos,
@@ -1229,6 +1704,27 @@ fn main() {
             cx.set_global(SettingsGlobal {
                 store: settings_store,
             });
+            if let Some(options) = lfs_ssh_demo_lfs.clone() {
+                ui_workbench::configure_lfs_test_overrides(cx, options);
+            }
+            if let Some(overrides) = lfs_ssh_demo_ssh.clone() {
+                ui_workbench::configure_ssh_manager_test_overrides(cx, overrides);
+            }
+            if let Some(global_cfg) = lfs_ssh_demo_signing_cfg.clone() {
+                cx.set_global(ui_workbench::SigningTestOverrides {
+                    git_config_global: Some(global_cfg),
+                    gpg_keys: Some(Vec::new()),
+                    ssh_keys: Some(Vec::new()),
+                    ..ui_workbench::SigningTestOverrides::default()
+                });
+            }
+            if let Some(store) = lfs_ssh_demo_accounts.clone() {
+                cx.set_global(ui_workbench::AccountCredentialsTestOverrides {
+                    token_store: Some(store),
+                    index_path: None,
+                    connection_host: None,
+                });
+            }
             if let Some(scene) = &ai_demo_scene {
                 use ai_resolver::AiProvider as _;
                 use std::sync::Arc;
@@ -1413,6 +1909,18 @@ fn main() {
                                 cx,
                                 "ai-rule-template-fallback-item",
                             );
+                        });
+                    }
+                })
+                .detach();
+            } else if let Some((page_ix, item_id)) = lfs_ssh_demo_prefs {
+                cx.spawn(async move |cx| {
+                    if let Ok((handle, _)) = open_task.await {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(700))
+                            .await;
+                        let _ = handle.update(cx, |_view, window, cx| {
+                            ui_workbench::open_preferences_section(window, cx, page_ix, item_id);
                         });
                     }
                 })
