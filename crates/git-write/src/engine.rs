@@ -138,6 +138,12 @@ impl GitCliWriteEngine {
             allow_empty,
             sign,
         } = request;
+        if let Err(error) = crate::safety::preflight_write(&self.repo, "commit") {
+            return Err(CommitError::Failed {
+                error: Box::new(error),
+                draft: message,
+            });
+        }
         let temp = match TempMessageFile::write(&self.temp_dir_path(), &message) {
             Ok(temp) => temp,
             Err(error) => {
@@ -301,6 +307,7 @@ impl GitWriteEngine for GitCliWriteEngine {
                 allow_empty,
             } => {
                 let argv = commit_argv_for(&self.repo, &message_file, false, allow_empty, None);
+                crate::safety::preflight_write(&self.repo, "commit")?;
                 on_event(WriteEvent::Command { argv: argv.clone() });
                 let started = Instant::now();
                 let (outcome, stdout) = self.execute_commit_argv(&argv)?;

@@ -406,6 +406,7 @@ impl GitCliWriteEngine {
         options: MergeOptions,
     ) -> Result<MergeResult, MergeRebaseError> {
         validate_revision(target, "merge target")?;
+        preflight_lock(self.repo(), "merge")?;
         self.preflight_operation(options.allow_dirty)?;
         let target_oid = self.resolve_commit(target, "merge target")?;
         let old_head = self.read_head("merge preflight")?;
@@ -428,6 +429,7 @@ impl GitCliWriteEngine {
     /// `GIT_MERGE_AUTOEDIT=no` 与 `GIT_EDITOR=true`，使用 git 自动生成的
     /// merge 提交消息（不打开编辑器）。
     pub fn continue_merge(&self) -> Result<MergeResult, MergeRebaseError> {
+        preflight_lock(self.repo(), "merge continue")?;
         self.require_operation(OperationKind::Merge)?;
         self.reject_unresolved_conflicts(OperationKind::Merge)?;
         let argv = self.continue_merge_argv();
@@ -456,6 +458,7 @@ impl GitCliWriteEngine {
     ///
     /// 必须恰有 merge 进行中，否则返回 `NotInProgress` / `OperationMismatch`。
     pub fn abort_merge(&self) -> Result<AbortOutcome, MergeRebaseError> {
+        preflight_lock(self.repo(), "merge abort")?;
         self.require_operation(OperationKind::Merge)?;
         let argv = self.abort_merge_argv();
         let (output, failed_hooks) =
@@ -486,6 +489,7 @@ impl GitCliWriteEngine {
         options: RebaseOptions,
     ) -> Result<RebaseResult, MergeRebaseError> {
         validate_revision(upstream, "rebase upstream")?;
+        preflight_lock(self.repo(), "rebase")?;
         self.preflight_operation(options.allow_dirty)?;
         self.resolve_commit(upstream, "rebase upstream")?;
         let argv = self.rebase_argv(upstream);
@@ -500,6 +504,7 @@ impl GitCliWriteEngine {
     /// [`Self::interactive_rebase`] 启动，会继续使用其持久化的 todo 编辑器
     /// 状态（包括尚未执行的 reword 消息）。
     pub fn continue_rebase(&self) -> Result<RebaseResult, MergeRebaseError> {
+        preflight_lock(self.repo(), "rebase continue")?;
         self.require_operation(OperationKind::Rebase)?;
         self.reject_unresolved_conflicts(OperationKind::Rebase)?;
         let argv = self.continue_rebase_argv();
@@ -518,6 +523,7 @@ impl GitCliWriteEngine {
     /// 显式中止暂停中的 rebase（`git rebase --abort`），恢复到 rebase 前分支
     /// 与工作区状态，并清理交互式 rebase 的临时编辑状态。
     pub fn abort_rebase(&self) -> Result<AbortOutcome, MergeRebaseError> {
+        preflight_lock(self.repo(), "rebase abort")?;
         self.require_operation(OperationKind::Rebase)?;
         let argv = self.abort_rebase_argv();
         let (output, failed_hooks) =
@@ -567,6 +573,7 @@ impl GitCliWriteEngine {
     ) -> Result<RebaseResult, MergeRebaseError> {
         validate_revision(base, "rebase base")?;
         validate_todo(&todo)?;
+        preflight_lock(self.repo(), "interactive rebase")?;
         self.preflight_operation(options.allow_dirty)?;
         self.resolve_commit(base, "rebase base")?;
         let state_dir = self.rebase_state_dir()?;
@@ -822,6 +829,12 @@ fn base_argv(repo: &Path, subcommand: &str) -> Vec<String> {
         repo.to_string_lossy().into_owned(),
         subcommand.to_owned(),
     ]
+}
+
+fn preflight_lock(repo: &Path, context: &'static str) -> Result<(), MergeRebaseError> {
+    crate::safety::preflight_write(repo, context).map_err(|error| MergeRebaseError::Failed {
+        error: Box::new(error),
+    })
 }
 
 fn run_operation(
@@ -1118,11 +1131,20 @@ fn classify_operation_failure(
         .or_else(|| git::first_nonempty_line(&output.stdout))
         .unwrap_or("no output")
         .to_owned();
+    let lock = git::is_lock_conflict(&lower);
+    let permission = !lock && git::is_permission_failure(&lower);
+    let hint = if lock {
+        git::lock_conflict_hint(git::extract_lock_path(&output.stdout, &output.stderr).as_deref())
+    } else if permission {
+        git::permission_hint().to_owned()
+    } else {
+        String::new()
+    };
     let message = format!(
-        "git {context} failed{}: {summary}",
+        "git {context} failed{}: {summary}{hint}",
         exit_suffix(output.exit_code)
     );
-    if git::is_lock_conflict(&lower) {
+    if lock {
         return write_failure(
             WriteErrorKind::LockConflict,
             context,
@@ -1131,7 +1153,9 @@ fn classify_operation_failure(
             output.stderr,
         );
     }
-    let kind = if is_precondition(&lower) {
+    let kind = if permission {
+        WriteErrorKind::Other
+    } else if is_precondition(&lower) {
         WriteErrorKind::Precondition
     } else {
         WriteErrorKind::Other

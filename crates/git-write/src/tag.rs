@@ -310,6 +310,8 @@ impl GitCliWriteEngine {
     /// 删除本地 tag（`git tag -d <name>`）；不存在返回 [`TagError::NotFound`]。
     pub fn delete_tag(&self, name: &str) -> Result<TagDeleteOutcome, TagError> {
         validate_tag_name(self.repo(), name)?;
+        crate::safety::preflight_write(self.repo(), "tag delete")
+            .map_err(failed_from_write_error)?;
         let argv = self.delete_tag_argv(name);
         let output =
             git::run_write_command(&argv).map_err(|error| spawn_failure("tag delete", error))?;
@@ -326,6 +328,7 @@ impl GitCliWriteEngine {
     pub fn push_tag(&self, remote: &str, name: &str) -> Result<WriteOutcome, TagError> {
         validate_remote(remote, "tag push")?;
         validate_tag_name(self.repo(), name)?;
+        crate::safety::preflight_write(self.repo(), "tag push").map_err(failed_from_write_error)?;
         let argv = self.push_tag_argv(remote, name);
         let output =
             git::run_write_command(&argv).map_err(|error| spawn_failure("tag push", error))?;
@@ -344,6 +347,8 @@ impl GitCliWriteEngine {
     pub fn delete_remote_tag(&self, remote: &str, name: &str) -> Result<WriteOutcome, TagError> {
         validate_remote(remote, "remote tag delete")?;
         validate_tag_name(self.repo(), name)?;
+        crate::safety::preflight_write(self.repo(), "remote tag delete")
+            .map_err(failed_from_write_error)?;
         let argv = self.delete_remote_tag_argv(remote, name);
         let output = git::run_write_command(&argv)
             .map_err(|error| spawn_failure("remote tag delete", error))?;
@@ -363,6 +368,8 @@ impl GitCliWriteEngine {
         annotate: bool,
         on_event: &mut dyn FnMut(WriteEvent),
     ) -> Result<TagOutcome, TagError> {
+        crate::safety::preflight_write(self.repo(), "tag create")
+            .map_err(failed_from_write_error)?;
         on_event(WriteEvent::Command {
             argv: argv.to_vec(),
         });
@@ -659,6 +666,7 @@ fn failed_from_write_error(error: WriteError) -> TagError {
 fn capture_failure(context: &'static str, capture: &git::GitCapture) -> TagError {
     let lower = format!("{}\n{}", capture.stderr, capture.stdout).to_ascii_lowercase();
     let lock = git::is_lock_conflict(&lower);
+    let permission = !lock && git::is_permission_failure(&lower);
     let kind = if lock {
         WriteErrorKind::LockConflict
     } else {
@@ -667,11 +675,18 @@ fn capture_failure(context: &'static str, capture: &git::GitCapture) -> TagError
     let summary = git::first_nonempty_line(&capture.stderr)
         .or_else(|| git::first_nonempty_line(&capture.stdout))
         .unwrap_or("no output");
+    let hint = if lock {
+        git::lock_conflict_hint(git::extract_lock_path(&capture.stdout, &capture.stderr).as_deref())
+    } else if permission {
+        git::permission_hint().to_owned()
+    } else {
+        String::new()
+    };
     failed_from_write_error(WriteError {
         kind,
         context,
         message: format!(
-            "git {context} failed{}: {summary}",
+            "git {context} failed{}: {summary}{hint}",
             exit_suffix(capture.exit_code)
         ),
         lock_conflict: lock,
@@ -698,11 +713,19 @@ fn failed_from_output(
     label: &str,
     output: &git::WriteCommandOutput,
 ) -> TagError {
+    let lower = combined_lower(output);
+    let hint = if kind == WriteErrorKind::LockConflict {
+        git::lock_conflict_hint(git::extract_lock_path(&output.stdout, &output.stderr).as_deref())
+    } else if git::is_permission_failure(&lower) {
+        git::permission_hint().to_owned()
+    } else {
+        String::new()
+    };
     failed_from_write_error(WriteError {
         kind,
         context,
         message: format!(
-            "git {label} failed{}: {}",
+            "git {label} failed{}: {}{hint}",
             exit_suffix(output.exit_code),
             failure_summary(output)
         ),
@@ -719,6 +742,14 @@ fn classify_tag_create_failure(name: &str, output: &git::WriteCommandOutput) -> 
         return failed_from_output(
             "tag create",
             WriteErrorKind::LockConflict,
+            &format!("tag create '{name}'"),
+            output,
+        );
+    }
+    if git::is_permission_failure(&lower) {
+        return failed_from_output(
+            "tag create",
+            WriteErrorKind::Other,
             &format!("tag create '{name}'"),
             output,
         );
@@ -784,6 +815,14 @@ fn classify_tag_delete_failure(name: &str, output: &git::WriteCommandOutput) -> 
             output,
         );
     }
+    if git::is_permission_failure(&lower) {
+        return failed_from_output(
+            "tag delete",
+            WriteErrorKind::Other,
+            &format!("tag -d '{name}'"),
+            output,
+        );
+    }
     if lower.contains("not found") || lower.contains("not a valid tag name") {
         return TagError::NotFound {
             name: name.to_owned(),
@@ -808,6 +847,14 @@ fn classify_tag_push_failure(
         return failed_from_output(
             "tag push",
             WriteErrorKind::LockConflict,
+            &format!("push of tag '{name}' to '{remote}'"),
+            output,
+        );
+    }
+    if git::is_permission_failure(&lower) {
+        return failed_from_output(
+            "tag push",
+            WriteErrorKind::Other,
             &format!("push of tag '{name}' to '{remote}'"),
             output,
         );
@@ -839,6 +886,14 @@ fn classify_remote_delete_failure(
         return failed_from_output(
             "remote tag delete",
             WriteErrorKind::LockConflict,
+            &format!("delete of remote tag '{name}' on '{remote}'"),
+            output,
+        );
+    }
+    if git::is_permission_failure(&lower) {
+        return failed_from_output(
+            "remote tag delete",
+            WriteErrorKind::Other,
             &format!("delete of remote tag '{name}' on '{remote}'"),
             output,
         );

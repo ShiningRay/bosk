@@ -78,6 +78,11 @@
 //!   [`TagError::SigningFailed`]（带 [`SigningFailureKind`] 分类与提示），绝不
 //!   自动降级为未签名。密钥发现、git config 计划/应用与本地验证在
 //!   `crates/signing`。
+//! - 写操作安全（issue #31）：写操作前预检当前 worktree 的 `index.lock`
+//!   （含 linked worktree gitdir 解析），存在即返回带锁路径与恢复建议的
+//!   [`WriteErrorKind::LockConflict`]；[`retry_on_lock`] 按 [`RetryPolicy`]
+//!   对锁冲突退避重试；[`remove_stale_index_lock`] 仅在显式调用时删除锁，
+//!   默认绝不自动清理别人的 `index.lock`；权限拒绝与锁冲突准确区分。
 //!
 //! 自定义 author 留给后续 issue。
 
@@ -86,6 +91,7 @@ mod engine;
 mod error;
 mod git;
 mod merge_rebase;
+mod safety;
 mod stash;
 mod tag;
 
@@ -95,6 +101,10 @@ pub use error::{BranchError, CommitError, MergeRebaseError, StashError, TagError
 pub use merge_rebase::{
     AbortOutcome, ConflictInfo, MergeOptions, MergeResult, MergeStatus, MergeStrategy,
     MergeSuccess, RebaseOptions, RebaseResult, RebaseSuccess, TodoItem,
+};
+pub use safety::{
+    DEFAULT_LOCK_RETRY_ATTEMPTS, DEFAULT_LOCK_RETRY_BACKOFF, LockConflictError, RetryPolicy,
+    detect_index_lock, index_lock_path, remove_stale_index_lock, retry_on_lock,
 };
 pub use signing::SigningFailureKind;
 pub use stash::{

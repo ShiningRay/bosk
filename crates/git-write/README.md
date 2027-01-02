@@ -1,7 +1,8 @@
-# git-write — Bosk 提交 / Amend、分支管理、merge / rebase、stash / tag 与签名写路径执行器（#24 / #25 / #26 / #28 / #69 核心部分）
+# git-write — Bosk 提交 / Amend、分支管理、merge / rebase、stash / tag 与签名写路径执行器（#24 / #25 / #26 / #28 / #69 核心部分 + #31 写操作安全）
 
 对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、§10.15、GitHub issue #24、
-issue #25、issue #26、issue #28 与 issue #69（核心部分）的 crate。只做写路径执行器：提交面板、
+issue #25、issue #26、issue #28、issue #69（核心部分）与 issue #31（写操作安全）的 crate。
+只做写路径执行器：提交面板、
 分支菜单、交互式 rebase 拖拽排序与 stash/tag 列表/详情视图 UI 拆为后续独立
 issue；本 crate 不改 `crates/git-engine`、`crates/ui-workbench`、`crates/github`、
 根 `Cargo.toml`、`docs/`、`LICENSE`。
@@ -284,6 +285,116 @@ tag：
    `LockConflict` + `lock_conflict: true`；无暂存改动、空消息、无可 amend 提交、
    无法读取消息文件等 → `Precondition`；钩子非零退出 → `HookRejected`；
    spawn 失败 → `Spawn`；其余 → `Other`。
+
+## 写操作安全（issue #31）
+
+### index.lock 检测、错误提示与 worktree 解析
+
+- 所有已实现的写操作（commit / branch create·delete·rename（含远端删除）/
+  checkout / merge / rebase / stash push·apply·pop·drop / tag create·delete
+  （含 push / remote delete），以及显式 `WriteOp` 路径）在 spawn `git` 之前先
+  解析当前 worktree 的 `index.lock`：
+  `git -C <repo> rev-parse --git-path index.lock`。普通仓库得到
+  `<repo>/.git/index.lock`；linked worktree 得到
+  `<common-git-dir>/worktrees/<name>/index.lock`（每个 worktree 的 index 独立，
+  主 worktree 的 `.git/index.lock` 不会阻断 linked worktree，反之亦然）。
+- 检测到 lock 存在立即返回 `WriteErrorKind::LockConflict` + `lock_conflict: true`，
+  不执行 git、不发 `WriteEvent::Command`、不改 index/HEAD/worktree、不遗留临时文件。
+  错误消息包含解析后的完整 lock 路径，以及可能占用者（运行中的 git 命令、IDE/GUI
+  刷新、watcher、后台 fetch 或崩溃进程留下的 stale lock）、确认方式（等待当前
+  git 操作结束、检查进程列表 / `git status`）与手工清理步骤；并明确说明
+  `git-write never deletes index.lock automatically`。
+- 若预检通过但 git 仍报告锁冲突（竞态或 ref 锁如 `refs/heads/<name>.lock`，
+  `Unable to create '<path>': File exists` / `Another git process seems to be
+  running`），同样映射 `LockConflict`，并从输出提取 lock 路径附上同样的恢复建议。
+- 权限拒绝（`Permission denied` / `Access is denied` / 只读文件系统）**不会**被误判
+  为 `LockConflict`：`lock_conflict=false`，映射 `Other` 并在消息中附加恢复写权限
+  的建议（保留原始 stderr）。预检也会识别 index 文件或 gitdir 的只读权限/属性
+  （Windows `attrib +R` 等价于 Rust `set_readonly`；Unix `chmod`），在 spawn 前直接
+  返回同样的清晰权限错误，避免只读 index 在 Unix rename 语义下被静默替换。
+- 公开 API：`index_lock_path(repo) -> Result<PathBuf, WriteError>`、
+  `detect_index_lock(repo) -> Option<PathBuf>`（存在时返回解析后的路径）。
+
+### 重试策略 `retry_on_lock`
+
+```rust
+let policy = RetryPolicy { attempts: 3, backoff: Duration::from_millis(100) };
+let result = retry_on_lock(|| engine.commit(request), policy);
+```
+
+- `RetryPolicy { attempts, backoff }`：`attempts` 为总尝试次数（含首次；0 按 1 处理），
+  `backoff` 为两次尝试之间的固定等待间隔；默认
+  `DEFAULT_LOCK_RETRY_ATTEMPTS = 3`、`DEFAULT_LOCK_RETRY_BACKOFF = 100ms`，可用
+  `RetryPolicy::new(attempts, backoff)` / `.with_attempts()` / `.with_backoff()` 配置。
+- 仅对 `LockConflict`（实现 `LockConflictError` 的 `WriteError` / `CommitError` /
+  `BranchError` / `MergeRebaseError` / `StashError` / `TagError`，`kind() ==
+  LockConflict`）退避重试；非锁错误立即返回、不重试。
+- 尝试耗尽时返回最后一次错误，消息追加
+  `retry exhausted after N attempt(s)`；错误仍保留 lock 路径、恢复建议与原始上下文。
+- `retry_on_lock` **绝不**删除 `index.lock`，也不在重试之间修改仓库。
+
+### 显式清理 `remove_stale_index_lock`（默认绝不自动清理）
+
+- `remove_stale_index_lock(repo) -> Result<Option<PathBuf>, WriteError>` 只在调用方
+  **显式**调用时删除当前 worktree 的 `index.lock`（返回被删路径；不存在返回
+  `Ok(None)`）。本 crate 的任何写操作、`retry_on_lock`、错误恢复路径都不会自动调用它。
+- **风险**：该函数不判断锁的年龄/持有者，也不检查是否有其他 git 进程或 IDE 正在写入；
+  在另一个进程持有锁时删除可能导致 index 损坏或并发写交错。调用前必须确认没有 git
+  操作进行中（等待 IDE/后台 fetch 结束、检查进程列表），手工清理命令等价于：
+  `rm <git-path>/index.lock`（Windows 删除 `<git-path>\index.lock`）。函数文档注释
+  已写明该风险；仅在确认 stale 后调用。
+
+### 失败不损坏不变量
+
+- 所有写操作只通过系统 `git` CLI 的原子锁/临时文件机制落盘；本 crate 的预检、重试与
+  显式解 lock 不写 index/worktree。commit 在预检失败（含 lock）时甚至不创建临时消息
+  文件；成功或失败都会清理临时消息/trace2 文件。
+- 失败（lock / 权限拒绝 / 钩子拒绝 / 签名失败 / 进程中途 kill）后：HEAD 不变、
+  `git ls-files -s` 条目一致、工作区文件内容与 `git status --porcelain` 一致、
+  仓库仍可读；钩子拒绝/签名失败时用户提交草稿原样保留，签名失败绝不降级为未签名提交。
+  注：git 自身在进入 hook/签名阶段可能刷新 index 的 cache-tree（TREE）等内部扩展，
+  字节可能变化，但缓存树不改变任何条目语义；测试按 `git ls-files -s` 校验语义完整性
+  （lock / 权限失败路径则校验 `.git/index` 字节完全不变）。
+- 崩溃后自查与恢复建议：
+  1. 确认没有 git/IDE 进程正在使用该仓库；
+  2. 若有 `<git-path>/index.lock` 残留，确认 stale 后用
+     `remove_stale_index_lock(repo)` 或手工删除 lock（不要在有进程写入时删除）；
+  3. 运行 `git status`（应可正常读取 index/worktree）与
+     `git fsck --no-progress`（应无损坏对象/引用报错），必要时 `git ls-files -s`
+     与操作前输出对比；
+  4. 重新发起写操作（或先 `retry_on_lock` 自动等待重试）。
+
+### 故障注入测试与磁盘满说明
+
+- `crates/git-write/tests/write_safety_e2e.rs`（10 项，全部真实临时 git 仓库，不 mock）：
+  - index.lock 手工创建 → commit / `WriteOp::Commit` / branch create·delete·rename /
+    checkout branch·commit / stash push·apply·pop·drop / tag create·delete / merge /
+    rebase / interactive rebase / continue·abort 全部返回 `LockConflict`（含路径与恢复
+    建议）、不发事件、index 字节与 HEAD/worktree 不变、lock 原样保留；删除 lock 后重试成功；
+  - linked worktree：`index_lock_path` 解析到 `.git/worktrees/<name>/index.lock`；
+    主 worktree lock 不阻断 linked worktree；linked lock 阻断并带出该路径；
+  - `retry_on_lock`：锁定后后台释放 → 重试成功；始终锁定 → 尝试次数耗尽、错误含
+    lock 路径与 `retry exhausted after 3 attempt(s)`、lock 仍在且仓库不变；非锁错误不重试；
+    默认策略值与 `RetryPolicy` 归一化；
+  - `remove_stale_index_lock` 仅显式调用生效、二次调用返回 `None`、失败写操作不自动删除；
+  - 权限拒绝（Windows `icacls` 拒绝 `.git` 写/追加 ACL；Unix 非 root 下
+    `chmod 0555 .git`）：commit / branch / stash 失败映射清晰权限错误（不是
+    `LockConflict`），index 字节/HEAD/worktree 不变；恢复权限后 commit/branch/stash 正常；
+  - index 文件只读（Rust `set_readonly(true)`，Windows 即只读属性、Unix 去写位）：
+    commit 预检即返回清晰权限错误（非 `LockConflict`），index 字节/HEAD/worktree
+    不变；恢复权限后提交成功；
+  - 钩子拒绝（`pre-commit exit 9`）与签名失败（缺失 gpg program）后 index 语义、
+    HEAD、工作区不变，`git status` / `git fsck --no-progress` 正常，失败后仓库可继续提交；
+  - 进程中途 kill：测试二进制子进程执行 commit，`pre-commit` 长睡眠 hook 写 marker 后
+    父进程 kill 整个进程树（Windows `taskkill /T /F`；Unix 进程组 `kill -9 -<pgid>`）；
+    确认无残留锁（若有则显式清理）后 `git status`、`git fsck --no-progress`、
+    `git ls-files -s`、HEAD 与工作区一致，随后提交成功。
+- **磁盘满：未做真磁盘满注入**（避免在本机填满磁盘的真实风险）。本仓库未用 mock
+  冒充该用例。可选替代验证（均需额外权限/环境，本次未执行）：把仓库放到小容量
+  loopback 文件系统（Linux `mkfs.ext4` + `mount`）、小配额 tmpfs/APFS 卷、Windows
+  小 VHD 卷，或用写失败的 FUSE/文件系统配额；也可在只读挂载上验证写失败不损坏
+  （与权限拒绝同类的失败路径，但不等价于 ENOSPC 中途失败）。若要精确注入 ENOSPC，
+  需要外部 `LD_PRELOAD`/API hook 包装器，当前未纳入测试。
 
 ## 分支 argv 红线
 
@@ -743,6 +854,13 @@ tag：
     多行消息单元素、消息/路径含空格单元素、含分号 tag 名单元素且不产生 shell 文件；
     全部不含 `--force` / `--force-with-lease` / `--no-verify` / `+` / shell 调用；
     remote 前导 `-` 预检拒绝。
+- `crates/git-write/tests/write_safety_e2e.rs`（10 项，issue #31 故障注入）：
+  index.lock 阻断全部已实现写操作并保留路径/建议/状态、linked worktree gitdir
+  解析、`retry_on_lock` 释放后成功/耗尽/非锁不重试、显式
+  `remove_stale_index_lock`、权限拒绝（Windows ACL·只读属性 / Unix chmod）不损坏
+  且恢复后可写、hook 拒绝/签名失败不损坏、进程中途 kill 后 `git status`/`git fsck
+  --no-progress`/`ls-files`/HEAD/工作区正常；磁盘满未做真实注入（见「写操作安全」
+  一节，未用 mock 冒充）。
 
 验证命令（本机 Windows，结果见 PR 描述）：
 
@@ -824,3 +942,14 @@ cargo build --release -p git-write
   本机没有交互式 pinentry/硬件 key/ssh-agent 场景与 key 过期/吊销真实签名测试，
   `KeyExpired` / `PinentryCancelled` 仅经输出 fixture 单测。GitHub 公钥上传与
   Verified API 拆到后续 issue，未验证。
+- 写操作安全（#31）本机（Windows，git 2.55.0.windows.3，rustc 1.101.0）真实故障
+  注入通过：index.lock 全写操作阻断、linked worktree gitdir 解析、`retry_on_lock`、
+  显式 `remove_stale_index_lock`、Windows `icacls` 权限拒绝、hook 拒绝、签名失败、
+  `pre-commit` 挂起期间 kill 进程树；权限拒绝的 Unix `chmod 0555` 分支与中途 kill 的
+  Unix 进程组分支已按 CI（ubuntu-latest / macos-latest）编译设计但本机未实跑（本机
+  Windows 无 `/proc`/Unix 权限路径）；**未做真磁盘满（ENOSPC）注入**，未验证只读挂载、
+  配额或 ENOSPC wrapper，也未验证非英文 locale 下权限/锁冲突 stderr 关键字
+  （未识别时权限失败仍保留原始 stderr，锁冲突另有独立 lock 文件存在性预检兜底）。
+  `WriteOp::Stage` / `WriteOp::Unstage` 仍未实现（按既有范围返回 `not implemented`），
+  因此未纳入本 issue 的锁预检测试；其它 crate（`git-engine` / `conflict` /
+  `signing` / `ui-workbench` / `github`）与 `docs/`、根 `Cargo.toml`、`LICENSE` 未改动。
