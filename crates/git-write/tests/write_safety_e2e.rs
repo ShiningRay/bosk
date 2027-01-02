@@ -909,17 +909,17 @@ fn kill_process_tree(child: &mut Child) {
 
 #[cfg(unix)]
 fn kill_process_tree(child: &mut Child) {
-    let pid = child.id();
-    let output = Command::new("kill")
-        .arg("-9")
-        .arg(format!("-{pid}"))
-        .output()
-        .expect("spawn kill");
-    assert!(
-        output.status.success(),
-        "kill process group failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let pid = child.id() as i32;
+    // SAFETY: 仅向本测试以 process_group(0) 启动的子进程组发送 SIGKILL。
+    let result = unsafe { kill(-pid, 9) };
+    assert_eq!(
+        result,
+        0,
+        "kill(-{pid}, SIGKILL) failed: {}",
+        std::io::Error::last_os_error()
     );
     let _ = child.kill();
 }
