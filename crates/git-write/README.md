@@ -946,9 +946,11 @@ let result = retry_on_lock(|| engine.commit(request), policy);
   selector/oid、前导 `-`/NUL 输入；argv 精确断言（无 force/无 shell 拼接、恶意
   selector 单元素且不产生 pwned 文件）；`index.lock` 预检 / `retry_on_lock` 耗尽与
   释放后成功。
-- `crates/git-write/src/reflog.rs` 新增 8 项单元测试：NUL 字段解析与畸形行拒绝、
+- `crates/git-write/src/reflog.rs` 新增 9 项单元测试：NUL 字段解析与畸形行拒绝、
   selector 拆解/越界、action 基词解析（`commit (initial)` / `rebase (finish)` 等）、
-  `ResetMode` 标志与禁用参数断言、`reflog_list_argv` 单元素 ref、`moves_ref`。
+  `ResetMode` 标志与禁用参数断言、`reflog_list_argv` 单元素 ref、`moves_ref`、
+  空/缺失 reflog 错误标记分类（`only has 0 entries` 视为空列表，未出生/未知 ref 归
+  `RefNotFound`）。
 
 验证命令（本机 Windows，结果见 PR 描述）：
 
