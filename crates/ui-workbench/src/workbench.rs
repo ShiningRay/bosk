@@ -24,6 +24,10 @@ use gpui_kit::{
 use crate::commit_graph::{CommitGraphSession, SessionEntry, SessionRegistry};
 use crate::conflict_panel::ConflictBanner;
 use crate::github_pr::{PrConfig, PrHub, PrPhase, PrSnapshot};
+use crate::identity_ui::{
+    ActiveIdentityDisplay, active_identity_display, current_home_dir, current_identity_config,
+    identity_ui_revision,
+};
 use crate::my_work::{MyWorkHub, MyWorkOptions, MyWorkPhase, MyWorkSnapshot};
 use crate::panels::{
     ConflictPanelRegistry, activate_conflict_panel, activate_pr_panel, install_default_layout,
@@ -426,6 +430,10 @@ pub struct WorkbenchView {
     seen_my_work_revision: u64,
     /// 活动标签仓库的冲突横幅摘要（来自该标签 ConflictPanel 的刷新快照）。
     conflict_banner: Option<ConflictBanner>,
+    /// 活动标签仓库的 resolved identity（#92：状态栏显示 + 规则自动套用提示）。
+    identity_display: Option<ActiveIdentityDisplay>,
+    /// 已消费的 IdentityUi 修改代数（Preferences 改动身份后刷新活动标签）。
+    identity_revision_seen: u64,
 }
 
 impl WorkbenchView {
@@ -509,6 +517,8 @@ impl WorkbenchView {
             seen_pr_revisions: Vec::new(),
             seen_my_work_revision: 0,
             conflict_banner: None,
+            identity_display: None,
+            identity_revision_seen: 0,
         };
         for (ix, (path, tab_state)) in entries.into_iter().enumerate() {
             view.tabs
@@ -531,6 +541,9 @@ impl WorkbenchView {
         // 活动标签的 Status watcher 监听 + 首扫（issue #20：仅活动标签监听，
         // 切标签停止旧监听、启动新监听）。
         view.start_active_status_watch();
+        // 活动标签仓库的 resolved identity（#92）：命中目录/remote 规则时自动
+        // 套用并在顶部提示条（workspace_notice）提示；状态栏显示身份名称与来源。
+        view.refresh_active_identity(true, cx);
         // 注册表清理挂到视图释放：窗口关闭 → 会话 drop → 后台任务取消。
         cx.on_release(|view, cx| {
             for tab in &view.tabs {
@@ -733,6 +746,30 @@ impl WorkbenchView {
         self.workspace_notice.as_deref()
     }
 
+    /// 活动标签仓库的 resolved identity（#92；测试与诊断用）。
+    pub fn active_identity(&self) -> Option<&ActiveIdentityDisplay> {
+        self.identity_display.as_ref()
+    }
+
+    /// 重新解析活动标签仓库的生效身份（标签切换 / 新打开仓库 / 身份配置改动）。
+    /// `announce = true` 时，命中目录规则或 remote 规则会写入顶部提示（自动套用提示）。
+    fn refresh_active_identity(&mut self, announce: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            self.identity_display = None;
+            self.identity_revision_seen = identity_ui_revision(cx);
+            return;
+        };
+        let repo = tab.path.clone();
+        let config = current_identity_config(cx);
+        let home = current_home_dir(cx);
+        let display = active_identity_display(&config, &repo, home.as_deref());
+        if announce && let Some(notice) = display.auto_apply_notice() {
+            self.workspace_notice = Some(SharedString::from(notice));
+        }
+        self.identity_display = Some(display);
+        self.identity_revision_seen = identity_ui_revision(cx);
+    }
+
     pub fn active_tab(&self) -> usize {
         self.active
     }
@@ -814,6 +851,10 @@ impl WorkbenchView {
             changed = true;
         }
         if self.refresh_conflict_banner(cx) {
+            changed = true;
+        }
+        if identity_ui_revision(cx) != self.identity_revision_seen {
+            self.refresh_active_identity(false, cx);
             changed = true;
         }
         if changed {
@@ -945,6 +986,9 @@ impl WorkbenchView {
         self.tabs.push(tab);
         self.seen_pr_revisions.push(0);
         self.activate_tab(ix, cx);
+        // 新打开仓库：命中目录/remote 规则时自动套用并提示（#92）。
+        self.refresh_active_identity(true, cx);
+        cx.notify();
         ix
     }
 
@@ -1005,6 +1049,7 @@ impl WorkbenchView {
                 }
             }
             self.sync_settings_repo_path(cx);
+            self.refresh_active_identity(false, cx);
             if self.refresh_conflict_banner(cx) {
                 cx.notify();
             }
@@ -1208,6 +1253,45 @@ impl WorkbenchView {
                     .child("Ctrl+1..9 切换标签"),
             );
         bar
+    }
+
+    /// 底部状态栏：活动标签仓库的 resolved identity 名称与来源（#92）。
+    fn render_identity_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let status = self
+            .identity_display
+            .as_ref()
+            .map(ActiveIdentityDisplay::status_label)
+            .unwrap_or_else(|| "Identity: 未配置".to_string());
+        h_flex()
+            .id(ElementId::Name(SharedString::from("workbench-status-bar")))
+            .test_support()
+            .w_full()
+            .flex_none()
+            .px_2()
+            .py_0p5()
+            .gap_2()
+            .items_center()
+            .bg(rgb(0x161b22))
+            .border_t_1()
+            .border_color(theme.border)
+            .text_size(px(11.0))
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .id(ElementId::Name(SharedString::from(
+                        "workbench-active-identity",
+                    )))
+                    .test_support()
+                    .aria_label(status.clone())
+                    .child(SharedString::from(status)),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .child("身份解析优先级：仓库显式绑定 > 目录规则 > remote 规则 > 默认 profile"),
+            )
+            .into_any_element()
     }
 
     fn overlay_button(
@@ -1613,5 +1697,6 @@ impl gpui_kit::Render for WorkbenchView {
             root = root.child(self.render_my_work(cx));
         }
         root.child(active_area.unwrap_or_else(|| div().flex_1()))
+            .child(self.render_identity_status_bar(cx))
     }
 }
