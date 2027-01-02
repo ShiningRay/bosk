@@ -24,8 +24,25 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
+        Self::at(std::env::temp_dir(), tag)
+    }
+
+    /// Short path under `/tmp` on Unix (macOS `TMPDIR` can be too long for
+    /// gpg-agent's unix socket path limit; `/tmp` keeps it short).
+    fn short(tag: &str) -> Self {
+        #[cfg(unix)]
+        {
+            let base = PathBuf::from("/tmp");
+            if base.is_dir() {
+                return Self::at(base, tag);
+            }
+        }
+        Self::new(tag)
+    }
+
+    fn at(base: PathBuf, tag: &str) -> Self {
         let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let root = base.join(format!(
             "bosk-signing-e2e-{tag}-{}-{id}",
             std::process::id()
         ));
@@ -608,10 +625,18 @@ fn gpg_discovery_generation_and_real_signing() {
         eprintln!("skip: gpg not found in PATH or known install locations");
         return;
     };
-    let dir = TempDir::new("gpg-e2e");
+    let dir = TempDir::short("gpg");
     let env = isolated_env(&dir.root);
     let repo = init_repo(&dir.root, &env);
-    fs::create_dir_all(dir.root.join("gnupg")).unwrap();
+    let gnupg_dir = dir.root.join("gnupg");
+    fs::create_dir_all(&gnupg_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&gnupg_dir).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&gnupg_dir, perms).unwrap();
+    }
     let options = GpgOptions::new(gpg.to_string_lossy())
         .with_home_dir("gnupg")
         .with_current_dir(&dir.root);
