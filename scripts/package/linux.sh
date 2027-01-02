@@ -88,7 +88,7 @@ case "$ARCH_INPUT" in
     APPIMAGE_ARCH="aarch64"
     ;;
   *)
-    echo "错误：暂不支持的 Linux 架构 $ARCH_INPUT（支持 x86_64/amd64 与 arm64/aarch64）。" >&2
+    echo "错误：暂不支持的 Linux 架构 ${ARCH_INPUT}（支持 x86_64/amd64 与 arm64/aarch64）。" >&2
     exit 2
     ;;
 esac
@@ -204,7 +204,7 @@ if [ "$SKIP_BUILD" != "1" ]; then
   (cd "$BOSK_REPO_ROOT" && cargo build --release -p ui-workbench)
 fi
 if [ ! -f "$BINARY_PATH" ]; then
-  echo "错误：找不到 Linux 二进制 $BINARY_PATH（先构建或传 --binary）。" >&2
+  echo "错误：找不到 Linux 二进制 ${BINARY_PATH}（先构建或传 --binary）。" >&2
   exit 1
 fi
 
@@ -253,7 +253,7 @@ fi
 DEB_STATUS="not-requested"
 if has_format deb; then
   if command -v dpkg-deb >/dev/null 2>&1; then
-    note "使用 dpkg-deb 生成 .deb（Arch: $DEB_ARCH）"
+    note "使用 dpkg-deb 生成 .deb（Arch: ${DEB_ARCH}）"
     rm -rf "$DEB_ROOT"
     mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/doc/bosk"
     cp "$STAGE_DIR/ui-workbench" "$DEB_ROOT/usr/bin/ui-workbench"
@@ -532,7 +532,7 @@ write_sha256sums "$OUT_DIR"
   printf '}\n'
 } > "$OUT_DIR/version.json"
 
-note "产物汇总（$OUT_DIR）："
+note "产物汇总（${OUT_DIR}）："
 for p in "$OUT_DIR"/*; do
   [ -f "$p" ] || continue
   printf '  %-50s %12s bytes  sha256=%s\n' "$(basename "$p")" "$(file_size "$p")" "$(sha256_file "$p")"

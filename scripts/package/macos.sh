@@ -328,7 +328,7 @@ do_build_and_assemble() {
     (cd "$BOSK_REPO_ROOT" && cargo build --release -p ui-workbench)
   fi
   if [ ! -f "$BINARY_PATH" ]; then
-    echo "错误：找不到二进制 $BINARY_PATH（先构建或传 --binary）。" >&2
+    echo "错误：找不到二进制 ${BINARY_PATH}（先构建或传 --binary）。" >&2
     exit 1
   fi
 
@@ -414,7 +414,7 @@ PLIST
   copy_readme_license_docs "$APP_PATH/Contents/Resources"
   write_macos_version_json "$APP_PATH/Contents/Resources/version.json" 0
   validate_plist "$APP_PATH/Contents/Info.plist"
-  note "Bosk.app 组装完成：$APP_PATH（CFBundleIdentifier=dev.bosk.app，CFBundleShortVersionString=$VERSION）"
+  note "Bosk.app 组装完成：${APP_PATH}（CFBundleIdentifier=dev.bosk.app，CFBundleShortVersionString=${VERSION}）"
 }
 
 sign_app_now() {
@@ -446,7 +446,7 @@ sign_app_now() {
   if [ -n "${MACOS_KEYCHAIN_PATH:-}" ]; then
     extra_args+=(--keychain "$MACOS_KEYCHAIN_PATH")
   fi
-  note "codesign --force --deep --options runtime（identity=$identity）"
+  note "codesign --force --deep --options runtime（identity=${identity}）"
   codesign --force --deep --options runtime --timestamp --sign "$identity" ${extra_args[@]+"${extra_args[@]}"} "$APP_PATH"
   codesign --verify --deep --strict --verbose=2 "$APP_PATH"
   note "codesign 签名与校验通过。"
@@ -487,12 +487,12 @@ do_notarize_app() {
 
 do_archive() {
   if [ ! -f "$APP_PATH/Contents/MacOS/ui-workbench" ]; then
-    echo "错误：未找到已组装的 Bosk.app（$APP_PATH），请先运行 --assemble-only 或无参数全流程。" >&2
+    echo "错误：未找到已组装的 Bosk.app（${APP_PATH}），请先运行 --assemble-only 或无参数全流程。" >&2
     exit 1
   fi
   kind="$(signature_kind)"
   if [ "$kind" != "developer-id" ]; then
-    note "注意：本次归档的 Bosk.app 未做 Developer ID 签名（signatureKind=$kind），属于未签名产物。"
+    note "注意：本次归档的 Bosk.app 未做 Developer ID 签名（signatureKind=${kind}），属于未签名产物。"
   fi
   if ! is_notarized; then
     note "注意：本次归档的 Bosk.app 未完成 Apple 公证/staple（无公证凭据或已跳过）。"

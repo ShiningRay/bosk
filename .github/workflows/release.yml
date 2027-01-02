@@ -120,7 +120,7 @@ jobs:
       - name: Assemble Bosk.app (unsigned staging)
         if: runner.os == 'macOS'
         shell: bash
-        run: bash scripts/package/macos.sh --assemble-only
+        run: bash scripts/package/macos.sh --skip-build --assemble-only
 
       - name: Sign Bosk.app with codesign (optional, requires MACOS_SIGN_IDENTITY)
         if: runner.os == 'macOS' && github.event_name != 'pull_request' && env.BOSK_UNSIGNED != 'true' && env.MACOS_SIGN_IDENTITY != ''
