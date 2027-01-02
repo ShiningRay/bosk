@@ -1,0 +1,15 @@
+# Bosk file-history 核心（docs/plan.md §7 Phase 3、GitHub issue #36 核心部分）。
+# 后台 `git log --follow --name-status -M` 子进程（argv 数组 + 流式解析 + 取消时
+# kill 进程树）。仅依赖 workspace 内 task-scheduler（path），零新增第三方依赖。
+[package]
+name = "file-history"
+description = "Bosk file history core: single-file git log history with rename tracking, cancellation and bounded output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+task-scheduler = { path = "../task-scheduler" }
+
+[dev-dependencies]
