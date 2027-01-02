@@ -20,7 +20,10 @@
 //! - [`branch_cleanup`]：已合并 PR 匹配本地分支（squash/rebase merge）与
 //!   删除参数生成（#68）。
 //! - [`store`]：token 只进 OS keychain（keyring 4.2.0，与 git-engine 同后端）；
-//!   settings 只存 host/login 元数据。
+//!   settings 只存 host/login 元数据；多账号 `AccountManager` 以
+//!   `<state-dir>/github-accounts.json` 存账号索引（仅 host/login/account_id，
+//!   **不含 token**），keychain account 为 `<host>/<login>`，提供
+//!   `list_accounts` / `add_account` / `remove_account` / `forget_all`。
 //! - [`secret`]：token 包装（`Debug`/`Display` 脱敏；错误消息兜底替换）。
 //! - 签名公钥与提交验证（#105）：`GET/POST/DELETE /user/gpg_keys`、
 //!   `GET/POST/DELETE /user/ssh_signing_keys`、`GET` commit 详情解析
@@ -96,6 +99,7 @@ pub use pr_ops::{
 };
 pub use secret::SecretToken;
 pub use store::{
+    ACCOUNTS_INDEX_VERSION, AccountManager, AccountRecord, GITHUB_ACCOUNTS_FILE,
     GITHUB_KEYCHAIN_SERVICE, KeyringTokenStore, MemoryTokenStore, StoreError, TokenStore,
-    delete_host_token, load_host_token, save_host_token,
+    delete_host_token, load_host_token, multi_account_keychain_account, save_host_token,
 };
