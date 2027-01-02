@@ -22,9 +22,10 @@ use crate::{
         BoundedGet, StreamDownload, build_client, download_stream_to_part, get_bounded_bytes,
         get_optional_sidecar, parse_checked_url,
     },
-    manifest::{UpdateAvailable, endpoint_url},
+    manifest::{UpdateAvailable, UpdateGateInfo, endpoint_url, validate_update_gate},
+    rollout::RolloutSummary,
     signature::{VerifiedSignatureInfo, verify_file},
-    state::{DownloadRecord, UpdaterState, now_unix_secs},
+    state::{DownloadRecord, UpdateHistoryEntry, UpdateHistoryEvent, UpdaterState, now_unix_secs},
 };
 
 /// 下载产物的签名状态。
@@ -71,6 +72,21 @@ pub struct DownloadedUpdate {
     pub signature_note: Option<String>,
     /// 来源 URL（已去除 userinfo/query）。
     pub source_url: String,
+    /// 灰度发布策略快照（若该更新受灰度门禁约束；安装阶段据此再次复核）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutSummary>,
+    /// 因低于最低安全版本越过冻结期的原因说明（若有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_reason: Option<String>,
+    /// manifest 声明的最低安全版本（若有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_supported_version: Option<String>,
+    /// manifest 声明的撤版列表（供安装阶段复核）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yanked_versions: Vec<String>,
+    /// manifest 声明的推荐回退版本（若有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_to: Option<String>,
 }
 
 fn safe_file_stem(update: &UpdateAvailable) -> String {
@@ -137,6 +153,38 @@ pub fn download_update(
     config.validate()?;
     let expected_sha = normalize_sha256(&update.sha256)
         .ok_or_else(|| UpdaterError::InvalidSha256(update.sha256.clone()))?;
+    let state_file = config.state_file();
+
+    // 下载阶段复核灰度/冻结/撤版策略：未通过时绝不发起下载请求。
+    if let Err(err) = validate_update_gate(
+        config,
+        UpdateGateInfo {
+            rollout: update.rollout.as_ref(),
+            freeze_reason: update.freeze_reason.as_deref(),
+            min_supported_version: update.min_supported_version.as_deref(),
+            yanked_versions: &update.yanked_versions,
+            rollback_to: update.rollback_to.as_deref(),
+            latest: &update.latest,
+        },
+    ) {
+        let msg = format!("下载被更新策略拒绝：{err}");
+        record_download_error(&state_file, &msg);
+        let from = update.current.clone();
+        let to = update.latest.clone();
+        let reason = err.to_string();
+        let _ = UpdaterState::update_file(&state_file, |st| {
+            st.push_history(UpdateHistoryEntry {
+                timestamp_unix: now_unix_secs(),
+                event: UpdateHistoryEvent::Failed,
+                from_version: Some(from),
+                to_version: Some(to),
+                backup_path: None,
+                reason: Some(reason),
+                message: msg,
+            });
+        });
+        return Err(err);
+    }
 
     // 公钥提前解析（坏公钥在下载前就报错，不白下几百 MB）。
     let public_key = config.parsed_public_key()?;
@@ -157,8 +205,6 @@ pub fn download_update(
     let client = build_client(config)?;
     let endpoint = endpoint_url(config)?;
     let artifact_url = parse_checked_url(&update.url, config.allow_insecure_http)?;
-
-    let state_file = config.state_file();
 
     // 1) 流式下载到 .part（内部同时计算 SHA-256 并处理取消/大小上限；失败自动删 .part）。
     let stats = match download_stream_to_part(
@@ -344,5 +390,10 @@ pub fn download_update(
         signature_info,
         signature_note,
         source_url: crate::http::redacted_url(&artifact_url),
+        rollout: update.rollout.clone(),
+        freeze_reason: update.freeze_reason.clone(),
+        min_supported_version: update.min_supported_version.clone(),
+        yanked_versions: update.yanked_versions.clone(),
+        rollback_to: update.rollback_to.clone(),
     })
 }

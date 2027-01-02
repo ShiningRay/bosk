@@ -13,7 +13,9 @@
 //!
 //! 选择规则：先按通道（`stable` 排除 prerelease/draft/预发布 channel 标记；`beta` 接受
 //! prerelease）与 semver precedence 选出最高版本；若最高版本不高于当前版本立即返回
-//! `UpToDate`（不做多余下载）；再在该最高版本的候选条目中匹配当前平台/架构的便携产物
+//! `UpToDate`（不做多余下载）；再评估发布策略（撤版 `yanked_versions` / 回滚 `rollback_to`、
+//! 版本冻结 `freeze` / 最低安全版本 `min_supported_version`、灰度 `rollout`，详见
+//! [`crate::rollout`]）；策略放行后再在该版本的候选条目中匹配当前平台/架构的便携产物
 //! （排除 `.msi`/`.dmg`/`.deb`/`.minisig`/`.sha256` 等非便携自替换格式），最后强制解析
 //! SHA-256（缺失返回 `MissingSha256`，绝不跳过哈希校验）。
 
@@ -29,6 +31,11 @@ use crate::{
     error::UpdaterError,
     hash::{normalize_sha256, parse_sha256sums, parse_single_sha256},
     http::{BoundedGet, build_client, get_bounded_bytes, get_optional_sidecar},
+    rollout::{
+        FreezePolicy, ManifestPolicy, NotInRollout, RollbackDirective, RolloutPolicy,
+        RolloutSummary, UpdateBlocked, build_rollback_directive, version_matches_list,
+    },
+    state::{UpdaterState, resolve_install_id},
 };
 
 /// 检查到有新版本时返回的完整信息（可直接序列化传给 UI）。
@@ -60,9 +67,24 @@ pub struct UpdateAvailable {
     /// 该版本是否预发布版本。
     #[serde(default)]
     pub prerelease: bool,
+    /// 灰度发布决策摘要（manifest 配置了 `rollout` 时存在，且必然为命中）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutSummary>,
+    /// manifest 声明的最低安全版本（若有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_supported_version: Option<String>,
+    /// 因「当前版本低于最低安全版本」而越过冻结期的原因说明（若有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_reason: Option<String>,
+    /// manifest 声明的撤版列表（供下载/安装阶段复核）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yanked_versions: Vec<String>,
+    /// manifest 声明的推荐回退版本（若有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_to: Option<String>,
 }
 
-/// 更新检查结论：`UpdateAvailable` 或 `UpToDate`。
+/// 更新检查结论：`UpdateAvailable`、`UpToDate`，或由灰度/冻结/撤版策略产生的拦截结果。
 // 枚举仅在一次更新检查完成后由 UI 短暂持有/匹配一次，保留未装箱的 `UpdateAvailable`
 // 载荷让调用方直接读字段（`u.url` / `u.sha256`）更直观。
 #[allow(clippy::large_enum_variant)]
@@ -73,6 +95,45 @@ pub enum CheckOutcome {
     UpdateAvailable(UpdateAvailable),
     /// 已是最新（或无高于当前版本的符合通道的版本）。
     UpToDate,
+    /// 有新版本但当前安装未命中灰度发布（不下载不安装）。
+    NotInRollout(NotInRollout),
+    /// 有新版本但处于版本冻结期（不下载不安装；低于最低安全版本的升级例外除外）。
+    Frozen(UpdateBlocked),
+    /// 当前运行版本已被撤回（yanked），拒绝继续使用并提示回滚到旧版本备份/安全版本。
+    RollbackRequired(RollbackDirective),
+}
+
+impl CheckOutcome {
+    /// 若结果为 `UpdateAvailable` 返回其引用。
+    pub fn update_available(&self) -> Option<&UpdateAvailable> {
+        match self {
+            Self::UpdateAvailable(u) => Some(u),
+            _ => None,
+        }
+    }
+
+    /// 是否为新版本可用。
+    pub fn is_update_available(&self) -> bool {
+        matches!(self, Self::UpdateAvailable(_))
+    }
+
+    /// 是否不需要执行更新（`UpToDate` / 灰度未命中 / 冻结）。
+    pub fn is_no_update(&self) -> bool {
+        matches!(
+            self,
+            Self::UpToDate | Self::NotInRollout(_) | Self::Frozen(_)
+        )
+    }
+
+    /// 拦截原因（`NotInRollout` / `Frozen` / `RollbackRequired` 时返回原因文本）。
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::NotInRollout(n) => Some(n.reason.as_str()),
+            Self::Frozen(b) => Some(b.reason.as_str()),
+            Self::RollbackRequired(d) => Some(d.reason.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +169,13 @@ struct Candidate {
     channel_hint: Option<Channel>,
     artifacts: Vec<RawArtifact>,
     github: Option<GitHubSidecarRefs>,
+    policy: ManifestPolicy,
+}
+
+#[derive(Debug, Default)]
+struct ParsedManifest {
+    global: ManifestPolicy,
+    candidates: Vec<Candidate>,
 }
 
 #[derive(Default)]
@@ -154,8 +222,8 @@ pub(crate) fn fetch_and_select_with_client(
     )?;
     let value: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| UpdaterError::InvalidManifest(format!("manifest 不是合法 JSON：{e}")))?;
-    let candidates = parse_candidates(&value, endpoint)?;
-    select_from_candidates(config, Some((client, cancel)), &candidates)
+    let parsed = parse_manifest(&value, endpoint)?;
+    select_from_candidates(config, Some((client, cancel)), &parsed)
 }
 
 /// 纯本地解析入口（不走 HTTP，用于纯解析/离线测试；产物必须内联 `sha256`）。
@@ -167,18 +235,224 @@ pub fn parse_manifest_value_for_check(
     config.validate()?;
     let base = Url::parse(manifest_url)
         .map_err(|e| UpdaterError::InvalidUrl(format!("{manifest_url}：{e}")))?;
-    let candidates = parse_candidates(value, &base)?;
-    select_from_candidates(config, None, &candidates)
+    let parsed = parse_manifest(value, &base)?;
+    select_from_candidates(config, None, &parsed)
+}
+
+/// 后续阶段（download / prepare_install）复核策略所需的策略快照字段。
+pub(crate) struct UpdateGateInfo<'a> {
+    pub rollout: Option<&'a RolloutSummary>,
+    pub freeze_reason: Option<&'a str>,
+    pub min_supported_version: Option<&'a str>,
+    pub yanked_versions: &'a [String],
+    pub rollback_to: Option<&'a str>,
+    pub latest: &'a str,
+}
+
+/// 下载/安装阶段复核灰度、冻结、撤版策略；通过时返回本次生效的安装 ID。
+pub(crate) fn validate_update_gate(
+    config: &UpdaterConfig,
+    gate: UpdateGateInfo<'_>,
+) -> Result<String, UpdaterError> {
+    let current_text = config.current_version_str();
+    let current = Version::parse(current_text.trim_start_matches('v'))
+        .map_err(|_| UpdaterError::InvalidVersion(current_text.clone()))?;
+    let state_file = config.state_file();
+    let install_id = resolve_install_id(&state_file, config.install_id.as_deref())?;
+
+    if let Some(summary) = gate.rollout {
+        let eval = summary.policy.evaluate(
+            &install_id,
+            &current,
+            config.channel,
+            config.rollout_cohort.as_deref(),
+        );
+        if !eval.eligible {
+            let reason = eval.reason.unwrap_or_else(|| "未命中灰度发布".to_string());
+            return Err(UpdaterError::NotInRollout {
+                reason,
+                bucket: eval.bucket,
+                percentage: eval.policy.percentage,
+            });
+        }
+    }
+
+    if let Some(reason) = gate.freeze_reason {
+        let min_supported = gate
+            .min_supported_version
+            .and_then(|s| Version::parse(s.trim_start_matches('v')).ok());
+        let target = Version::parse(gate.latest.trim_start_matches('v')).ok();
+        let allowed = match (min_supported, target) {
+            (Some(min_v), Some(target_v)) => {
+                current.cmp_precedence(&min_v).is_lt()
+                    && target_v.cmp_precedence(&min_v).is_ge()
+                    && target_v.cmp_precedence(&current).is_gt()
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(UpdaterError::UpdateFrozen {
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    if version_matches_list(&current, gate.yanked_versions) {
+        return Err(UpdaterError::VersionYanked {
+            version: current.to_string(),
+            rollback_to: gate.rollback_to.map(str::to_string),
+            message: format!(
+                "当前版本 {current} 位于 manifest yanked_versions 中，拒绝继续下载/安装"
+            ),
+        });
+    }
+    if let Ok(target_v) = Version::parse(gate.latest.trim_start_matches('v'))
+        && version_matches_list(&target_v, gate.yanked_versions)
+    {
+        return Err(UpdaterError::VersionYanked {
+            version: target_v.to_string(),
+            rollback_to: gate.rollback_to.map(str::to_string),
+            message: format!("目标版本 {target_v} 位于 manifest yanked_versions 中，拒绝下载/安装"),
+        });
+    }
+    Ok(install_id)
+}
+
+fn effective_rollout(global: &ManifestPolicy, cands: &[&Candidate]) -> Option<RolloutPolicy> {
+    cands
+        .iter()
+        .find_map(|c| c.policy.rollout.clone())
+        .or_else(|| global.rollout.clone())
+}
+
+fn effective_min_supported(global: &ManifestPolicy, cands: &[&Candidate]) -> Option<String> {
+    cands
+        .iter()
+        .find_map(|c| c.policy.min_supported_version.clone())
+        .or_else(|| global.min_supported_version.clone())
+}
+
+fn collect_freeze_policies<'a>(
+    global: &'a ManifestPolicy,
+    cands: &[&'a Candidate],
+) -> Vec<&'a FreezePolicy> {
+    let mut out: Vec<&FreezePolicy> = Vec::new();
+    if let Some(f) = &global.freeze {
+        out.push(f);
+    }
+    for c in cands {
+        if let Some(f) = &c.policy.freeze
+            && !out.contains(&f)
+        {
+            out.push(f);
+        }
+    }
+    out
+}
+
+fn freeze_block_info(
+    freezes: &[&FreezePolicy],
+    rollout: Option<&RolloutPolicy>,
+    channel: Channel,
+    target: &Version,
+) -> Option<(String, Vec<String>, Vec<String>)> {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut channels: Vec<String> = Vec::new();
+    let mut versions: Vec<String> = Vec::new();
+    for f in freezes {
+        if f.is_active(channel, target) {
+            reasons.push(f.block_reason(channel, target));
+            for label in f.channel_labels() {
+                if !channels.contains(&label) {
+                    channels.push(label);
+                }
+            }
+            for label in f.version_labels() {
+                if !versions.contains(&label) {
+                    versions.push(label);
+                }
+            }
+        }
+    }
+    if let Some(r) = rollout
+        && r.freeze
+    {
+        let reason = r
+            .reason
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "灰度发布已暂停（rollout.freeze=true）".to_string());
+        reasons.push(reason);
+        let ch: Vec<String> = if r.channels.is_empty() {
+            vec!["all".to_string()]
+        } else {
+            r.channels.iter().map(|c| c.as_str().to_string()).collect()
+        };
+        for label in ch {
+            if !channels.contains(&label) {
+                channels.push(label);
+            }
+        }
+        let ver: Vec<String> = match (&r.min_version, &r.max_version) {
+            (None, None) => vec!["all".to_string()],
+            (min, max) => {
+                let mut v = Vec::new();
+                if let Some(min) = min {
+                    v.push(format!(">={min}"));
+                }
+                if let Some(max) = max {
+                    v.push(format!("<={max}"));
+                }
+                v
+            }
+        };
+        for label in ver {
+            if !versions.contains(&label) {
+                versions.push(label);
+            }
+        }
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some((reasons.join("；"), channels, versions))
+    }
 }
 
 fn select_from_candidates(
     config: &UpdaterConfig,
     http: Option<(&reqwest::blocking::Client, Option<&CancelToken>)>,
-    candidates: &[Candidate],
+    parsed: &ParsedManifest,
 ) -> Result<CheckOutcome, UpdaterError> {
     let current_text = config.current_version_str();
     let current_version = Version::parse(current_text.trim_start_matches('v'))
         .map_err(|_| UpdaterError::InvalidVersion(current_text.clone()))?;
+    let global = &parsed.global;
+    let candidates = &parsed.candidates;
+    let state_file = config.state_file();
+    let install_id = resolve_install_id(&state_file, config.install_id.as_deref())?;
+    let state = UpdaterState::load_lossy(&state_file);
+
+    // 汇总全清单的撤版列表与推荐回滚版本（全局 + 各候选）。
+    let mut yanked_versions: Vec<String> = global.yanked_versions.clone();
+    for c in candidates {
+        for v in &c.policy.yanked_versions {
+            if !yanked_versions.contains(v) {
+                yanked_versions.push(v.clone());
+            }
+        }
+    }
+    let rollback_to = global
+        .rollback_to
+        .clone()
+        .or_else(|| candidates.iter().find_map(|c| c.policy.rollback_to.clone()));
+
+    // 1) 当前版本被撤回：拒绝继续使用并给出回滚指令（即使有更高版本也不继续升级）。
+    if version_matches_list(&current_version, &yanked_versions) {
+        let directive =
+            build_rollback_directive(&current_version, yanked_versions, rollback_to, &state);
+        return Ok(CheckOutcome::RollbackRequired(directive));
+    }
 
     let mut eligible: Vec<&Candidate> = candidates
         .iter()
@@ -189,6 +463,7 @@ fn select_from_candidates(
             }
             Channel::Beta => true,
         })
+        .filter(|c| !version_matches_list(&c.version, &yanked_versions))
         .collect();
 
     if eligible.is_empty() {
@@ -207,15 +482,126 @@ fn select_from_candidates(
     }
 
     // 同一最高版本可能有多个按平台拆分的 manifest 条目。
-    let same_version: Vec<&&Candidate> = eligible
+    let top_cands: Vec<&Candidate> = eligible
         .iter()
         .filter(|c| c.version.cmp_precedence(&top_version).is_eq())
+        .copied()
         .collect();
+
+    let mut target_version = top_version.clone();
+    let mut target_cands: Vec<&Candidate> = top_cands.clone();
+    let mut freeze_reason: Option<String> = None;
+
+    // 2) 冻结评估（含 rollout.freeze 暂停标记）。
+    let top_freezes = collect_freeze_policies(global, &top_cands);
+    let top_rollout = effective_rollout(global, &top_cands);
+    let top_min_supported = effective_min_supported(global, &top_cands);
+    if let Some((reason, frozen_channels, frozen_versions)) = freeze_block_info(
+        &top_freezes,
+        top_rollout.as_ref(),
+        config.channel,
+        &top_version,
+    ) {
+        let min_ok = top_min_supported
+            .as_deref()
+            .and_then(|s| Version::parse(s.trim_start_matches('v')).ok())
+            .is_some_and(|min_v| current_version.cmp_precedence(&min_v).is_lt());
+        if min_ok {
+            let min_v = Version::parse(
+                top_min_supported
+                    .as_deref()
+                    .unwrap_or("0.0.0")
+                    .trim_start_matches('v'),
+            )
+            .map_err(|_| UpdaterError::InvalidManifest("min_supported_version 非法".to_string()))?;
+            // 低于最低安全版本：允许升级到不低于该值的最低可用版本（绝不降级）。
+            let chosen = eligible.iter().copied().find(|c| {
+                c.version.cmp_precedence(&current_version).is_gt()
+                    && c.version.cmp_precedence(&min_v).is_ge()
+            });
+            if let Some(chosen_cand) = chosen {
+                let chosen_version = chosen_cand.version.clone();
+                let chosen_cands: Vec<&Candidate> = eligible
+                    .iter()
+                    .copied()
+                    .filter(|c| c.version.cmp_precedence(&chosen_version).is_eq())
+                    .collect();
+                let chosen_freezes = collect_freeze_policies(global, &chosen_cands);
+                let chosen_rollout = effective_rollout(global, &chosen_cands);
+                let chosen_frozen = freeze_block_info(
+                    &chosen_freezes,
+                    chosen_rollout.as_ref(),
+                    config.channel,
+                    &chosen_version,
+                );
+                let combined = match chosen_frozen {
+                    Some((chosen_reason, _, _)) => format!("{reason}；{chosen_reason}"),
+                    None => reason,
+                };
+                freeze_reason = Some(format!(
+                    "{combined}（安全升级例外：当前版本 {current_version} 低于最低支持版本 {min_v}，允许升级到 {chosen_version}）"
+                ));
+                target_version = chosen_version;
+                target_cands = chosen_cands;
+            } else {
+                return Ok(CheckOutcome::Frozen(UpdateBlocked {
+                    current: current_version.to_string(),
+                    latest: Some(top_version.to_string()),
+                    channel: config.channel,
+                    reason: format!(
+                        "{reason}；当前版本 {current_version} 低于最低支持版本 {min_v}，但清单中没有可用的安全升级版本"
+                    ),
+                    frozen_channels,
+                    frozen_versions,
+                    min_supported_version: top_min_supported,
+                }));
+            }
+        } else {
+            return Ok(CheckOutcome::Frozen(UpdateBlocked {
+                current: current_version.to_string(),
+                latest: Some(top_version.to_string()),
+                channel: config.channel,
+                reason,
+                frozen_channels,
+                frozen_versions,
+                min_supported_version: top_min_supported,
+            }));
+        }
+    }
+
+    // 3) 灰度评估（channels / min_version / max_version / cohorts / 百分比分桶）。
+    let target_rollout_policy = effective_rollout(global, &target_cands);
+    let mut rollout_summary: Option<RolloutSummary> = None;
+    if let Some(policy) = &target_rollout_policy {
+        let summary = policy.evaluate(
+            &install_id,
+            &current_version,
+            config.channel,
+            config.rollout_cohort.as_deref(),
+        );
+        if !summary.eligible {
+            let reason = summary
+                .reason
+                .clone()
+                .unwrap_or_else(|| "未命中灰度发布".to_string());
+            return Ok(CheckOutcome::NotInRollout(NotInRollout {
+                current: current_version.to_string(),
+                latest: target_version.to_string(),
+                channel: config.channel,
+                bucket: summary.bucket,
+                percentage: summary.policy.percentage,
+                salt: summary.policy.salt.clone(),
+                cohort: config.rollout_cohort.clone(),
+                reason,
+            }));
+        }
+        rollout_summary = Some(summary);
+    }
 
     let target_platform = config.platform_name();
     let target_arch = config.arch_name();
     let mut chosen: Option<(&Candidate, RawArtifact, Url)> = None;
-    for cand in &same_version {
+    for cand in &target_cands {
         if let Some((raw, url)) = pick_artifact_for_target(&cand.artifacts, config)? {
             chosen = Some((*cand, raw, url));
             break;
@@ -224,7 +610,7 @@ fn select_from_candidates(
 
     let Some((cand, raw_artifact, artifact_url)) = chosen else {
         return Err(UpdaterError::NoCompatibleArtifact {
-            version: top_version.to_string(),
+            version: target_version.to_string(),
             platform: target_platform,
             arch: target_arch,
         });
@@ -281,7 +667,7 @@ fn select_from_candidates(
 
     Ok(CheckOutcome::UpdateAvailable(UpdateAvailable {
         current: current_version.to_string(),
-        latest: top_version.to_string(),
+        latest: target_version.to_string(),
         notes: cand.notes.clone().filter(|s| !s.trim().is_empty()),
         url: artifact_url.to_string(),
         sha256,
@@ -291,6 +677,11 @@ fn select_from_candidates(
         signature_url: sig_fields.sig_url,
         asset_name: Some(raw_artifact.name),
         prerelease: cand.prerelease,
+        rollout: rollout_summary,
+        min_supported_version: effective_min_supported(global, &target_cands),
+        freeze_reason,
+        yanked_versions,
+        rollback_to,
     }))
 }
 
@@ -457,38 +848,54 @@ fn sha_from_version_json_value(
     None
 }
 
-fn parse_candidates(
-    value: &serde_json::Value,
+fn parse_candidate_list(
+    arr: &[serde_json::Value],
     endpoint: &Url,
 ) -> Result<Vec<Candidate>, UpdaterError> {
-    match value {
-        serde_json::Value::Array(arr) => {
-            let mut out = Vec::new();
-            for item in arr {
-                match candidate_from_object(item, endpoint) {
-                    Ok(c) => out.push(c),
-                    Err(UpdaterError::InvalidManifest(_))
-                    | Err(UpdaterError::InvalidVersion(_)) => {
-                        // 列表中个别非发布/无版本号对象跳过；全列无效时统一报错。
-                    }
-                    Err(e) => return Err(e),
-                }
+    let mut out = Vec::new();
+    for item in arr {
+        match candidate_from_object(item, endpoint) {
+            Ok(c) => out.push(c),
+            Err(UpdaterError::InvalidManifest(_)) | Err(UpdaterError::InvalidVersion(_)) => {
+                // 列表中个别非发布/无版本号对象跳过；全列无效时统一报错。
             }
-            if arr.is_empty() {
-                return Ok(Vec::new());
-            }
-            if out.is_empty() {
-                return Err(UpdaterError::InvalidManifest(
-                    "列表响应中没有任何含合法 semver 版本号的条目".to_string(),
-                ));
-            }
-            Ok(out)
+            Err(e) => return Err(e),
         }
+    }
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if out.is_empty() {
+        return Err(UpdaterError::InvalidManifest(
+            "列表响应中没有任何含合法 semver 版本号的条目".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_manifest(
+    value: &serde_json::Value,
+    endpoint: &Url,
+) -> Result<ParsedManifest, UpdaterError> {
+    match value {
+        serde_json::Value::Array(arr) => Ok(ParsedManifest {
+            global: ManifestPolicy::default(),
+            candidates: parse_candidate_list(arr, endpoint)?,
+        }),
         serde_json::Value::Object(obj) => {
             if let Some(list) = obj.get("releases").and_then(serde_json::Value::as_array) {
-                return parse_candidates(&serde_json::Value::Array(list.clone()), endpoint);
+                let global = ManifestPolicy::from_object(obj)?;
+                let candidates = parse_candidate_list(list, endpoint)?;
+                return Ok(ParsedManifest { global, candidates });
             }
-            Ok(vec![candidate_from_object(value, endpoint)?])
+            let policy = ManifestPolicy::from_object(obj)?;
+            let mut candidate = candidate_from_object(value, endpoint)?;
+            // 单对象清单：策略统一由 global 承载，避免重复/歧义。
+            candidate.policy = ManifestPolicy::default();
+            Ok(ParsedManifest {
+                global: policy,
+                candidates: vec![candidate],
+            })
         }
         _ => Err(UpdaterError::InvalidManifest(
             "manifest 顶层必须是 JSON object 或 array".to_string(),
@@ -544,6 +951,7 @@ fn candidate_from_object(
     let obj = value.as_object().ok_or_else(|| {
         UpdaterError::InvalidManifest("manifest 条目必须是 JSON object".to_string())
     })?;
+    let policy = ManifestPolicy::from_object(obj)?;
 
     if let Some(tag) = str_field(obj, &["tag_name"]) {
         let version = parse_version_text(tag)?;
@@ -635,6 +1043,7 @@ fn candidate_from_object(
                 channel_hint,
                 artifacts,
                 github: Some(gh),
+                policy,
             });
         }
 
@@ -647,6 +1056,7 @@ fn candidate_from_object(
             channel_hint,
             artifacts,
             github: None,
+            policy,
         });
     }
 
@@ -691,6 +1101,7 @@ fn candidate_from_object(
         channel_hint,
         artifacts,
         github: None,
+        policy,
     })
 }
 

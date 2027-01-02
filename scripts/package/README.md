@@ -392,7 +392,7 @@ Get-AuthenticodeSignature 'C:\path\to\extracted\ui-workbench.exe'
 
 ---
 
-## 6. 更新清单 `signature` 字段、签名脚本与应用内更新器约定（issue #41）
+## 6. 更新清单 `signature` 字段、签名脚本与应用内更新器约定（issue #41 / #47）
 
 `crates/updater`（crate 包名 `updater`，CLI/助手二进制 `bosk-updater`）支持三类清单来源（自动识别）：
 
@@ -450,6 +450,21 @@ python scripts/package/sign-updates.py \
 | `update.require_signature` | bool，`false` | 是否强制要求有效签名 |
 | `update.check_interval_hours` | int，`24` | 定时检查间隔小时数 |
 | `update.public_key` | string 或 null，null | 更新验证公钥（base64/hex 原始 Ed25519 或 minisign 公钥） |
+| `update.rollout_cohort` | string 或 null，null | 可选灰度分组名，匹配 manifest `rollout.cohorts` 白名单；不破坏既有六键，同样不触发 secret 守卫 |
+
+### 灰度分批、版本冻结、撤版与回滚策略（issue #47）
+
+更新清单（`version.json` / 静态清单 / `{"releases": [...]}` 外层或各 release 对象）可附带以下可选策略字段；`crates/updater` 在 `check` / `download` / `apply` 各阶段都会复核，未通过时不下载、不安装。完整字段与 API 文档见 `crates/updater/README.md`。
+
+| 清单字段 | 取值 | 作用 |
+| --- | --- | --- |
+| `rollout` | bool 或对象：`percentage`（0–100，默认 100）、`salt`、`cohorts`（分组白名单）、`channels`（`stable`/`beta` 白名单）、`min_version` / `max_version`（当前版本闭区间过滤）、`freeze`（暂停灰度）、`reason` | 安装 ID（首次运行生成并持久化到 `updater-state.json` 的 `install_id`）与 `salt` 做 SHA-256 稳定分桶 0–99，`bucket < percentage` 命中；同一安装 ID 跨检查确定一致。未命中返回 `CheckOutcome::NotInRollout`，不下载不安装 |
+| `freeze` | bool 或对象：`all`、`channels`、`versions`（精确版本或 `>=0.2.0 <0.3.0` 比较器范围，字符串/数组）、`reason` | 冻结全部 / 指定通道 / 指定版本区间；检查返回 `CheckOutcome::Frozen` 并给出原因，不下载不安装 |
+| `min_supported_version` | semver 字符串 | 最低安全版本：当前版本低于该值时即使冻结也允许升级到不低于该值的最低可用版本（`freeze_reason` 标注安全例外）；当前版本已达到该值时绝不降级 |
+| `yanked_versions` | semver 字符串数组（允许 `v` 前缀） | 撤版列表：当前版本命中时返回 `CheckOutcome::RollbackRequired`（拒绝继续该版本，即使清单有更新版本），并附带可用旧版本备份（`RollbackAction::BackupAvailable`）或手动回滚提示（`RollbackAction::ManualRequired`）；被撤回版本也不再作为升级目标 |
+| `rollback_to` | semver 字符串 | 推荐回退版本：当前版本被撤回时优先匹配该版本的旧备份；`bosk-updater rollback` 可省略 `--backup` 自动从状态文件恢复该备份并拉起旧版 |
+
+状态文件 `updater-state.json` 追加 `install_id`、`last_check_message` 与 `update_history`（`attempt` / `succeeded` / `failed` / `auto_rolled_back` / `rollback_requested` / `manual_rollback`，含 `from_version` / `to_version` / `backup_path` / `reason`）。健康检查失败（exit 42）触发的自动回滚沿用既有 `bosk-updater --apply-update` 助手流程并写入 `auto_rolled_back` 历史与原因。
 
 ### 安装与回滚安全边界
 
@@ -468,4 +483,4 @@ python scripts/package/sign-updates.py \
 - **未验证（无 Flatpak 工具/运行时）**：`flatpak-builder` 构建、`org.freedesktop.Platform//24.08` 运行时拉取、Flatpak 沙箱内启动与沙箱内 git 桥接。已交付并校验 JSON 语法和离线 source sha256 的 manifest。
 - **Linux 安装与桌面运行**：本机 WSL 无显示合成器/GPUI 运行库完整环境时只做 `dpkg-deb` 包结构、控制字段、解包文件与 `.desktop`/manifest 校验；安装（`apt install`/`dpkg -i`）与 GUI 启动需在目标 Linux 桌面环境实测（CI 只验证构建与打包，不跑 GUI 安装）。
 - **macOS GUI 启动**：若只在 CI 跑 `macos.sh`，CI 验证了 `.app` 组装、`Info.plist` 校验、`codesign`/`hdiutil`（如执行）与压缩打包，不等于已在真实 macOS 桌面点击启动测试过 UI（Linux/macOS 的 UI 真机验证现状见根 `README.md`）。
-- **自动更新**：应用内更新器核心（`crates/updater`）已实现（见第 6 节）；差分增量更新、灰度分阶段发布策略（plan §7 Phase 4）、UI 更新提示面板接入不在本期核心 crate 范围内。macOS/Linux 真机 GUI 安装目录替换与真实受信代码签名证书链未在本机验证（Windows 真进程替换/重启/回滚已在 `crates/updater` 端到端测试实跑）。
+- **自动更新**：应用内更新器核心（`crates/updater`）已实现（见第 6 节），含 #47 灰度分批、版本冻结、最低安全版本、yanked 撤版回滚与更新历史（`check` / `download` / `apply` 全阶段门禁；本地真实跨进程/HTTP 演练见 `crates/updater/tests/rollout_policy.rs` 与 `rollout_e2e.rs`）；差分增量更新与 UI 更新提示面板接入不在本期核心 crate 范围内。macOS/Linux 真机 GUI 安装目录替换与真实受信代码签名证书链未在本机验证（Windows 真进程替换/重启/回滚已在 `crates/updater` 端到端测试实跑）。

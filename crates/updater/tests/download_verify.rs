@@ -165,6 +165,11 @@ fn sha_mismatch_and_size_mismatch_and_limits_cleanup_part() {
         signature_url: None,
         asset_name: Some("bad-sha.zip".into()),
         prerelease: false,
+        rollout: None,
+        min_supported_version: None,
+        freeze_reason: None,
+        yanked_versions: Vec::new(),
+        rollback_to: None,
     };
     let err = up_a.download(&ua).unwrap_err();
     assert!(matches!(err, UpdaterError::Sha256Mismatch { .. }));
@@ -562,6 +567,11 @@ fn download_timeout_on_stalled_body() {
         signature_url: None,
         asset_name: Some("big.bin".into()),
         prerelease: false,
+        rollout: None,
+        min_supported_version: None,
+        freeze_reason: None,
+        yanked_versions: Vec::new(),
+        rollback_to: None,
     };
     let err = up.download(&u).unwrap_err();
     assert!(
