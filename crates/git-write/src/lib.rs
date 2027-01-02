@@ -72,7 +72,14 @@
 //! `WriteOp` 没有 Merge/Rebase 变体（`crates/git-engine` 不在本任务范围），merge/rebase
 //! 仅通过 [`GitCliWriteEngine`] 显式 API 使用；交互式 rebase 的 `TodoItem` 动作限于
 //! Pick/Reword/Squash/Fixup/Drop，语义与限制详见 `crates/git-write/README.md`。
-//! GPG/SSH 签名与自定义 author 留给 #69。
+//! - 签名（issue #69）：[`CommitRequest::sign`] 单次覆盖（`-S` /
+//!   `--no-gpg-sign` / `None` 遵循配置）；[`CreateTagRequest::with_sign`]
+//!   创建 `-s` 签名附注 tag；签名失败映射到 [`CommitError::SigningFailed`] /
+//!   [`TagError::SigningFailed`]（带 [`SigningFailureKind`] 分类与提示），绝不
+//!   自动降级为未签名。密钥发现、git config 计划/应用与本地验证在
+//!   `crates/signing`。
+//!
+//! 自定义 author 留给后续 issue。
 
 mod branch;
 mod engine;
@@ -89,6 +96,7 @@ pub use merge_rebase::{
     AbortOutcome, ConflictInfo, MergeOptions, MergeResult, MergeStatus, MergeStrategy,
     MergeSuccess, RebaseOptions, RebaseResult, RebaseSuccess, TodoItem,
 };
+pub use signing::SigningFailureKind;
 pub use stash::{
     DEFAULT_STASH_REF, StashApplyOutcome, StashApplyResult, StashConflict, StashDropOutcome,
     StashEntry, StashPushOptions, StashPushOutcome, StashPushResult,

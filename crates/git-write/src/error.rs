@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use conflict::{ConflictEntry, OperationKind, RebaseKind};
 use git_engine::{WriteError, WriteErrorKind};
+use signing::SigningFailureKind;
 
 /// 提交 / amend 失败。两种变体都保留用户原稿 `draft`，绝不因失败丢弃。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,14 @@ pub enum CommitError {
     /// stdout/stderr 都输出到自己的 stderr）；静默拒绝时为空串。
     /// `draft` 是调用方传入的原始消息（未做任何清理/截断）。
     Rejected { hook_output: String, draft: String },
+    /// 签名失败（gpg/ssh-keygen 缺失、未配置 signingkey、key 过期/不可用、
+    /// pinentry 取消等）。提交对象未创建，绝不自动降级为未签名提交；
+    /// `draft` 仍保留用户原稿，`kind` 给出分类。
+    SigningFailed {
+        kind: SigningFailureKind,
+        error: Box<WriteError>,
+        draft: String,
+    },
     /// 其它失败（无暂存内容、index.lock 冲突、空消息、进程无法启动等）。
     /// `error` 保留映射后的 [`WriteErrorKind`] / stderr / exit_code，`draft`
     /// 仍是用户原稿。
@@ -31,14 +40,16 @@ impl CommitError {
     pub fn kind(&self) -> WriteErrorKind {
         match self {
             Self::Rejected { .. } => WriteErrorKind::HookRejected,
-            Self::Failed { error, .. } => error.kind,
+            Self::SigningFailed { error, .. } | Self::Failed { error, .. } => error.kind,
         }
     }
 
     /// 用户原始消息草稿（失败时保留）。
     pub fn draft(&self) -> &str {
         match self {
-            Self::Rejected { draft, .. } | Self::Failed { draft, .. } => draft,
+            Self::Rejected { draft, .. }
+            | Self::SigningFailed { draft, .. }
+            | Self::Failed { draft, .. } => draft,
         }
     }
 
@@ -46,13 +57,26 @@ impl CommitError {
     pub fn hook_output(&self) -> Option<&str> {
         match self {
             Self::Rejected { hook_output, .. } => Some(hook_output),
-            Self::Failed { .. } => None,
+            Self::SigningFailed { .. } | Self::Failed { .. } => None,
         }
     }
 
     /// 是否由钩子拒绝导致。
     pub fn is_hook_rejected(&self) -> bool {
         matches!(self, Self::Rejected { .. })
+    }
+
+    /// 是否由签名失败导致（不自动降级为未签名提交）。
+    pub fn is_signing_failure(&self) -> bool {
+        matches!(self, Self::SigningFailed { .. })
+    }
+
+    /// 签名失败分类；非签名失败为 `None`。
+    pub fn signing_failure_kind(&self) -> Option<SigningFailureKind> {
+        match self {
+            Self::SigningFailed { kind, .. } => Some(*kind),
+            _ => None,
+        }
     }
 
     /// 以引用形式取得映射后的 [`WriteError`]（克隆）。
@@ -74,6 +98,7 @@ impl From<CommitError> for WriteError {
                 stderr: hook_output,
             },
             CommitError::Failed { error, .. } => *error,
+            CommitError::SigningFailed { error, .. } => *error,
         }
     }
 }
@@ -89,6 +114,11 @@ impl fmt::Display for CommitError {
             CommitError::Failed { error, draft } => {
                 write!(f, "{error} (draft preserved: {} bytes)", draft.len())
             }
+            CommitError::SigningFailed { kind, error, draft } => write!(
+                f,
+                "git commit signing failed ({kind:?}): {error} (draft preserved: {} bytes)",
+                draft.len()
+            ),
         }
     }
 }
@@ -560,6 +590,15 @@ pub enum TagError {
     /// 附注 tag 缺少非空消息（`create_tag` 的 `message` 为 `None`/空/全空白，
     /// 或 `WriteOp::Tag` 的 `message_file` 缺失/为空文件）。本 crate 永不打开编辑器。
     EmptyMessage { name: String },
+    /// 请求签名 tag，但 `annotate = false`（轻量 tag 无法签名）。
+    SignedTagRequiresAnnotation { name: String },
+    /// 签名 tag 失败（gpg/ssh-keygen 缺失、未配置 signingkey、pinentry 取消等）。
+    /// 不自动降级为未签名 tag。
+    SigningFailed {
+        kind: SigningFailureKind,
+        name: String,
+        error: Box<WriteError>,
+    },
     /// 其它失败（锁冲突、远端/网络失败、无效 target、spawn 失败等），已映射
     /// [`WriteErrorKind`]。
     Failed { error: Box<WriteError> },
@@ -573,8 +612,9 @@ impl TagError {
             Self::AlreadyExists { .. }
             | Self::InvalidName { .. }
             | Self::NotFound { .. }
-            | Self::EmptyMessage { .. } => WriteErrorKind::Precondition,
-            Self::Failed { error } => error.kind,
+            | Self::EmptyMessage { .. }
+            | Self::SignedTagRequiresAnnotation { .. } => WriteErrorKind::Precondition,
+            Self::SigningFailed { error, .. } | Self::Failed { error } => error.kind,
         }
     }
 
@@ -629,6 +669,18 @@ impl From<TagError> for WriteError {
                 exit_code: None,
                 stderr: String::new(),
             },
+            TagError::SignedTagRequiresAnnotation { name } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context: "tag create",
+                message: format!(
+                    "signed tag '{name}' must be annotated (annotate=true with a non-empty message)"
+                ),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            },
+            TagError::SigningFailed { error, .. } => *error,
             TagError::Failed { error } => *error,
         }
     }
@@ -644,6 +696,12 @@ impl fmt::Display for TagError {
             Self::NotFound { name, .. } => write!(f, "tag '{name}' not found"),
             Self::EmptyMessage { name } => {
                 write!(f, "annotated tag '{name}' requires a non-empty message")
+            }
+            Self::SignedTagRequiresAnnotation { name } => {
+                write!(f, "signed tag '{name}' must be annotated with a message")
+            }
+            Self::SigningFailed { kind, name, error } => {
+                write!(f, "git tag signing failed for '{name}' ({kind:?}): {error}")
             }
             Self::Failed { error } => write!(f, "{error}"),
         }

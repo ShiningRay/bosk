@@ -6,6 +6,7 @@ use std::time::Instant;
 use git_engine::{
     GitWriteEngine, Oid, WriteError, WriteErrorKind, WriteEvent, WriteOp, WriteOutcome,
 };
+use signing::{SigningFailureKind, classify_signing_failure, commit_sign_args};
 
 use crate::branch::BranchOpOptions;
 use crate::error::CommitError;
@@ -14,7 +15,7 @@ use crate::stash::{StashApplyResult, StashConflict, StashOperation, StashPushOpt
 
 /// 一次提交请求（普通提交或 amend）。
 ///
-/// 仅包含本任务范围字段；自定义 author / GPG・SSH 签名留给后续 issue #69。
+/// 自定义 author 留给后续 issue；签名支持见 `sign`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRequest {
     /// 用户原稿（完整提交信息，多行原样保留）。
@@ -23,6 +24,14 @@ pub struct CommitRequest {
     pub amend: bool,
     /// `true` → `--allow-empty`（无改动也创建提交）。
     pub allow_empty: bool,
+    /// 单次签名覆盖：
+    /// - `None` 遵循 git 配置（`commit.gpgsign` / `gpg.format`）；
+    /// - `Some(true)` 传 `-S` 强制签名；
+    /// - `Some(false)` 传 `--no-gpg-sign` 显式不签名。
+    ///
+    /// 签名失败（gpg 缺失 / 未设 signingkey / pinentry 取消 / key 过期）
+    /// 返回 [`CommitError::SigningFailed`]，绝不自动降级为未签名提交。
+    pub sign: Option<bool>,
 }
 
 impl CommitRequest {
@@ -32,6 +41,7 @@ impl CommitRequest {
             message: message.into(),
             amend: false,
             allow_empty: false,
+            sign: None,
         }
     }
 
@@ -44,6 +54,12 @@ impl CommitRequest {
     /// 设置是否允许空提交。
     pub fn with_allow_empty(mut self, allow_empty: bool) -> Self {
         self.allow_empty = allow_empty;
+        self
+    }
+
+    /// 设置单次签名覆盖（`None` 遵循 git 配置）。
+    pub fn with_sign(mut self, sign: Option<bool>) -> Self {
+        self.sign = sign;
         self
     }
 }
@@ -98,7 +114,19 @@ impl GitCliWriteEngine {
     /// `--no-verify`。`-c core.editor=true` 与子进程环境 `GIT_EDITOR=true`
     /// 双重防止编辑器阻塞。
     pub fn commit_argv(&self, message_file: &Path, amend: bool, allow_empty: bool) -> Vec<String> {
-        commit_argv_for(&self.repo, message_file, amend, allow_empty)
+        self.commit_argv_with_sign(message_file, amend, allow_empty, None)
+    }
+
+    /// 与 [`Self::commit_argv`] 相同，但带单次签名覆盖：
+    /// `Some(true)` → `-S`，`Some(false)` → `--no-gpg-sign`，`None` 不添加参数。
+    pub fn commit_argv_with_sign(
+        &self,
+        message_file: &Path,
+        amend: bool,
+        allow_empty: bool,
+        sign: Option<bool>,
+    ) -> Vec<String> {
+        commit_argv_for(&self.repo, message_file, amend, allow_empty, sign)
     }
 
     /// 提交 / amend。成功返回新 oid 与 git 实际写入的最终消息；失败保留
@@ -108,6 +136,7 @@ impl GitCliWriteEngine {
             message,
             amend,
             allow_empty,
+            sign,
         } = request;
         let temp = match TempMessageFile::write(&self.temp_dir_path(), &message) {
             Ok(temp) => temp,
@@ -118,12 +147,21 @@ impl GitCliWriteEngine {
                 });
             }
         };
-        let argv = commit_argv_for(&self.repo, temp.path(), amend, allow_empty);
+        let argv = commit_argv_for(&self.repo, temp.path(), amend, allow_empty, sign);
         match self.execute_commit_argv(&argv) {
             Ok((outcome, _stdout)) => Ok(outcome),
             Err(error) if error.kind == WriteErrorKind::HookRejected => {
                 Err(CommitError::Rejected {
                     hook_output: error.hook_rejected.unwrap_or_default(),
+                    draft: message,
+                })
+            }
+            Err(error) if error.context == "commit signing" => {
+                let kind =
+                    classify_signing_failure(&error.stderr).unwrap_or(SigningFailureKind::Other);
+                Err(CommitError::SigningFailed {
+                    kind,
+                    error: Box::new(error),
                     draft: message,
                 })
             }
@@ -211,6 +249,7 @@ fn commit_argv_for(
     message_file: &Path,
     amend: bool,
     allow_empty: bool,
+    sign: Option<bool>,
 ) -> Vec<String> {
     let mut argv = vec![
         "git".to_owned(),
@@ -220,6 +259,7 @@ fn commit_argv_for(
         "core.editor=true".to_owned(),
         "commit".to_owned(),
     ];
+    argv.extend(commit_sign_args(sign));
     if amend {
         argv.push("--amend".to_owned());
     }
@@ -260,7 +300,7 @@ impl GitWriteEngine for GitCliWriteEngine {
                 message_file,
                 allow_empty,
             } => {
-                let argv = commit_argv_for(&self.repo, &message_file, false, allow_empty);
+                let argv = commit_argv_for(&self.repo, &message_file, false, allow_empty, None);
                 on_event(WriteEvent::Command { argv: argv.clone() });
                 let started = Instant::now();
                 let (outcome, stdout) = self.execute_commit_argv(&argv)?;
@@ -381,6 +421,7 @@ impl GitWriteEngine for GitCliWriteEngine {
                     message_file,
                     false,
                     *allow_empty,
+                    None,
                 )]
             }
             WriteOp::CheckoutBranch { name } => vec![self.checkout_branch_argv(name)],

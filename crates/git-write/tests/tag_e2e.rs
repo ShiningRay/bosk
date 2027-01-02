@@ -222,6 +222,7 @@ fn tag_names_messages_duplicates_and_missing_deletes_map_errors() {
             target: None,
             annotate: true,
             message: None,
+            sign: false,
         })
         .expect_err("annotated tag requires message");
     assert!(matches!(missing_message, TagError::EmptyMessage { .. }));

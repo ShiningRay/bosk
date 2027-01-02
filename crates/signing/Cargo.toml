@@ -1,0 +1,13 @@
+# Bosk commit / tag signing core (docs/plan.md §10.15, issue #69 core part).
+# Zero third-party dependencies: std + git / gpg / ssh-keygen subprocesses only.
+[package]
+name = "signing"
+description = "Bosk commit and tag signing helpers: GPG/SSH key discovery, git config planning, signing argv helpers and local signature verification"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
