@@ -1,7 +1,8 @@
-# git-write — Bosk 提交 / Amend、分支管理、merge / rebase、stash / tag 与签名写路径执行器（#24 / #25 / #26 / #28 / #69 核心部分 + #31 写操作安全）
+# git-write — Bosk 提交 / Amend、分支管理、merge / rebase、stash / tag、reflog 与签名写路径执行器（#24 / #25 / #26 / #28 / #30 / #69 核心部分 + #31 写操作安全）
 
 对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、§10.15、GitHub issue #24、
-issue #25、issue #26、issue #28、issue #69（核心部分）与 issue #31（写操作安全）的 crate。
+issue #25、issue #26、issue #28、issue #30（reflog 核心部分）、issue #69（核心部分）
+与 issue #31（写操作安全）的 crate。
 只做写路径执行器：提交面板、
 分支菜单、交互式 rebase 拖拽排序与 stash/tag 列表/详情视图 UI 拆为后续独立
 issue；本 crate 不改 `crates/git-engine`、`crates/ui-workbench`、`crates/github`、
@@ -259,6 +260,79 @@ tag：
 - `plan` 返回与 `run` 一致的 argv（纯函数，不校验名称/消息；`Tag` 的无效组合在 `run` 里
   于 spawn 前拒绝且不发事件）。
 
+### reflog（issue #30 核心部分）
+
+| 能力 | API | 实际 git argv |
+|---|---|---|
+| 列出 reflog（默认 `HEAD`，可指定 refname） | `reflog_list(repo, Option<&str>)` / `GitCliWriteEngine::reflog_list` → `Result<Vec<ReflogEntry>, ReflogError>` | `git -C <repo> reflog show <ref\|HEAD> --format=%H%x00%gD%x00%gs%x00%gn%x00%ge%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s` |
+| 单条详情 | `reflog_show(repo, selector)` / `GitCliWriteEngine::reflog_show` → `Result<ReflogEntry, ReflogError>` | 拆解 `<ref>@{<n>}` 后复用列表命令（按 selector 的 `index` 取对应条目） |
+| 恢复到 reflog 条目（默认 `--hard`） | `reset_to_reflog_entry(repo, target, ResetToReflogOptions)` / `GitCliWriteEngine::reset_to_reflog_entry` → `Result<ResetOutcome, ReflogError>` | 先解析为完整 oid，再显式 `git -C <repo> reset --hard\|--mixed\|--soft <oid>` |
+| 精确 argv（plan / dry-run） | `reflog_list_argv(repo, Option<&str>)` / `reset_to_reflog_argv(repo, target, ResetMode)` 及引擎同名方法 | 同上；`reflog_list` 执行的参数切片与 `reflog_list_argv` 逐元素一致 |
+
+`ReflogEntry` 字段：`selector`（如 `HEAD@{0}`、`main@{2}`）、`index`（`@{n}` 的
+`n`，0 为最新）、`refname`（selector 前缀，如 `HEAD` / `main` / `refs/heads/main`）、
+`old_oid`、`new_oid`、`reflog_name` / `reflog_email`（`%gn` / `%ge`，执行更新的
+reflog 身份）、`author_name` / `author_email` / `author_time`（`%an` / `%ae` / `%at`，
+Unix 秒）、`committer_name` / `committer_email` / `committer_time`（`%cn` / `%ce` /
+`%ct`）、`subject`（commit 标题 `%s`）、`action`（从 reflog message 解析的动作基词：
+`commit` / `reset` / `rebase` / `checkout` / `merge` / `branch` …，`commit (initial):`
+归一为 `commit`，`rebase (finish):` 归一为 `rebase`）、`message`（完整 reflog
+message `%gs`）；`moves_ref()` 判断 `old_oid != new_oid`。`parse_reflog_action`
+公开可单独使用。
+
+`ResetMode::{Hard, Mixed, Soft}`（默认 `Hard`）与
+`ResetToReflogOptions { mode, allow_dirty }`（默认 `{ Hard, false }`；
+`ResetToReflogOptions::new()` / `.with_mode()` / `.with_allow_dirty()`）；
+`ResetOutcome { previous_head: Option<String>, head, target_oid, mode, stdout }`。
+
+行为与安全策略：
+
+- **列表**：默认 `HEAD` 显式写入 argv；`None` → `HEAD`。输出按 git 顺序（最新在前，
+  `HEAD@{0}`、`HEAD@{1}` …）；`feature` / `refs/heads/feature` 等显式 refname 的
+  selector 前缀与 `%gD` 一致。`git reflog show` 格式占位符不暴露 old oid，本 crate
+  只读解析 `<git-path>/logs/<ref>` 的原始行（newest-first 对齐）填入精确 `old_oid`；
+  读取失败或条目数不匹配时退化为相邻条目的 `new_oid` 链（最旧条目落为同长度全零
+  oid）。`git reflog show` 输出中的 `%gD`/`%gn`/`%ge` 等不依赖英文 locale。
+- **空 / 过期 reflog**：git 退出 0 且无输出 → `Ok(Vec::new())`（已过期但 ref 仍存在）。
+  未出生分支 / 不存在的 refname（git 报 `unknown revision` / `ambiguous argument` /
+  `no reflog` 等）→ `ReflogError::RefNotFound { refname, stderr }`（`Precondition`）。
+  空 / 空白 / 前导 `-` / 含 NUL 的 refname 在 spawn 前拒绝（`Failed` + `Precondition`）。
+- **单条详情**：`reflog_show(selector)` 要求 `<ref>@{<n>}`（`@{n}` 规范化为
+  `HEAD@{n}`）；越界、格式错误、未知 ref、过期/空 reflog 均返回
+  `ReflogError::InvalidSelector`（`Precondition`）。返回条目的 selector 是规范化后的
+  `%gD` 形式（如 `@{0}` → `HEAD@{0}`）。
+- **恢复目标解析**：`target` 是 `HEAD@{1}` / `main@{0}` 等 selector 时，通过真实
+  reflog 条目解析其 `new_oid`（避免 `git rev-parse HEAD@{0}` 在过期 reflog 上仍回落
+  `HEAD` 的歧义）；否则用 `git rev-parse --verify <target>^{commit}` 解析 oid / revision
+  （非 commit 对象、不存在 oid、无效 revision → `InvalidSelector` + `Precondition`）。
+  实际传给 `git reset` 的是解析后的完整 oid（不是原始 selector）。
+- **reset 模式**：默认 `--hard`（移动当前分支/HEAD、重置 index 与工作区，**永久丢弃**
+  已跟踪文件本地改动并覆盖与目标树冲突的未跟踪文件；实测 Git 2.55 会覆盖冲突的
+  untracked 文件，不冲突的 untracked 保留）；`--mixed` 重置 index、保留工作区文件；
+  `--soft` 只移动 HEAD（及当前分支），index 与工作区不变。API 本身就是调用方的显式
+  确认，本 crate 不自动 reset，也绝不 push / force push。
+- **脏工作区保护**：默认（`allow_dirty = false`）对**所有**模式先跑
+  `git status --porcelain=v1 --untracked-files=normal`，staged / unstaged / untracked
+  任一非空 → `ReflogError::DirtyWorktree { status }`（`Precondition`），不执行 reset，
+  HEAD / index / 工作区 / reflog 均不变。`allow_dirty = true` 才放行（`--hard` 的破坏性
+  语义见上）。预检顺序：参数校验 → `index.lock` / 只读仓库预检 → 目标解析 → 脏检查 →
+  执行；拒绝时不发 `WriteEvent`（本模块显式 API 不暴露事件回调，`WriteOp` 无 Reflog
+  变体，不改 `crates/git-engine`）。
+- **错误映射**：`ReflogError::{DirtyWorktree, InvalidSelector, RefNotFound}` →
+  `WriteErrorKind::Precondition`；`Failed { error }` 保留内部 `WriteError.kind`
+  （`index.lock` / 权限 / spawn / 其它）；reset 后读回 HEAD 失败返回 `Failed { Other }`
+  并说明 reset 可能已完成。`kind()` / `to_write_error()` / `dirty_status()` /
+  `From<ReflogError> for WriteError` 提供结构化读取；`ReflogError` 实现
+  `LockConflictError`，可在 `retry_on_lock` 中使用。
+- **安全红线**：所有 argv 为独立参数数组；reset argv 永不含 `--force` / `-f` /
+  `--force-with-lease` / `--no-verify`，也绝不包含 `push`；含 `;` / 空格的
+  selector/ref 保持单个 argv 元素且实际调用被拒绝、不产生任何 shell 文件。写 reset
+  前走 `safety::preflight_write`（`index.lock` 检测 / 只读检查），只读列表固定
+  `GIT_OPTIONAL_LOCKS=0`。
+- **未提供**：reflog 过期的 prune/delete API、跨 ref 的全局 reflog 视图、`--date`
+  相对 selector（如 `HEAD@{yesterday}`）与 reflog 视图 UI（入口挂 Commit Graph/侧栏，
+  拆分到后续 UI issue，未改 `crates/ui-workbench` / `crates/github`）。
+
 ## 提交硬性不变量
 
 1. **只以 `-F <临时文件>` 传参，绝不用 `-m`**：`CommitRequest.message` 原样写入
@@ -327,8 +401,8 @@ let result = retry_on_lock(|| engine.commit(request), policy);
   `DEFAULT_LOCK_RETRY_ATTEMPTS = 3`、`DEFAULT_LOCK_RETRY_BACKOFF = 100ms`，可用
   `RetryPolicy::new(attempts, backoff)` / `.with_attempts()` / `.with_backoff()` 配置。
 - 仅对 `LockConflict`（实现 `LockConflictError` 的 `WriteError` / `CommitError` /
-  `BranchError` / `MergeRebaseError` / `StashError` / `TagError`，`kind() ==
-  LockConflict`）退避重试；非锁错误立即返回、不重试。
+  `BranchError` / `MergeRebaseError` / `ReflogError` / `StashError` / `TagError`，
+  `kind() == LockConflict`）退避重试；非锁错误立即返回、不重试。
 - 尝试耗尽时返回最后一次错误，消息追加
   `retry exhausted after N attempt(s)`；错误仍保留 lock 路径、恢复建议与原始上下文。
 - `retry_on_lock` **绝不**删除 `index.lock`，也不在重试之间修改仓库。
@@ -861,6 +935,22 @@ let result = retry_on_lock(|| engine.commit(request), policy);
   且恢复后可写、hook 拒绝/签名失败不损坏、进程中途 kill 后 `git status`/`git fsck
   --no-progress`/`ls-files`/HEAD/工作区正常；磁盘满未做真实注入（见「写操作安全」
   一节，未用 mock 冒充）。
+- `crates/git-write/tests/reflog_e2e.rs`（10 项，issue #30 核心，真实临时仓库）：
+  commit / reset / checkout / 分支 reflog 列表条目数、`HEAD@{n}` 排序、old→new、
+  action（commit / reset / checkout / branch）、message、subject、author（Alice）与
+  committer（Bosk Tester）字段、`%gD` 显式分支前缀；`reflog_show` 单条与列表一致；
+  端到端 selector（`HEAD@{1}`）与 oid 恢复到 commit B/C/A 后 HEAD、文件内容、文件
+  增删与 clean status 验证；`--soft` / `--mixed` / `--hard` argv 与工作区行为；
+  DirtyWorktree（unstaged / staged / untracked / soft·mixed）与 `allow_dirty=true`
+  放行（含覆盖冲突 untracked 文件）；未出生分支、过期空 reflog、未知 ref、无效
+  selector/oid、前导 `-`/NUL 输入；argv 精确断言（无 force/无 shell 拼接、恶意
+  selector 单元素且不产生 pwned 文件）；`index.lock` 预检 / `retry_on_lock` 耗尽与
+  释放后成功。
+- `crates/git-write/src/reflog.rs` 新增 9 项单元测试：NUL 字段解析与畸形行拒绝、
+  selector 拆解/越界、action 基词解析（`commit (initial)` / `rebase (finish)` 等）、
+  `ResetMode` 标志与禁用参数断言、`reflog_list_argv` 单元素 ref、`moves_ref`、
+  空/缺失 reflog 错误标记分类（`only has 0 entries` 视为空列表，未出生/未知 ref 归
+  `RefNotFound`）。
 
 验证命令（本机 Windows，结果见 PR 描述）：
 
@@ -934,6 +1024,20 @@ cargo build --release -p git-write
   `list_tags` 不返回 tag 消息正文，嵌套附注 tag 的 `peeled_oid` 未单独验证。
 - stash/tag 的列表与详情视图 UI 按任务范围拆分到后续 UI issue，未改动
   `crates/ui-workbench` / `crates/github`。
+- reflog（#30 核心）本机（Windows，git 2.55.0.windows.3，rustc 1.101.0）真实临时
+  仓库测试通过（列表 / 单条 / 端到端 reset / 脏保护 / 过期空 reflog / 无效输入 /
+  argv / lock 预检与重试）；未在 Unix 真机人工验证，Linux/macOS 由 CI workspace
+  测试在真实 git 临时仓库上覆盖（结果以 PR checks 为准）。`old_oid` 的原始日志
+  只读解析依赖 `<git-path>/logs/<ref>` 路径与行格式（git 稳定格式；SHA-1/SHA-256
+  40/64 位均接受），读取失败时退化为 `new_oid` 链（部分过期的 reflog 最旧条目
+  old oid 在退化路径下不精确，未单独构造「部分过期 + 文件不可读」测试）；未验证
+  GNU git 旧版本与 `GIT_COMMON_DIR` 特殊布局下的 logs 路径；未验证非英文 locale
+  下 `RefNotFound` 的英文关键字识别（未识别时退化为通用 `Precondition` 错误并保留
+  原始 stderr，不会误改仓库）。未验证相对日期 selector（`HEAD@{yesterday}`，本
+  crate 仅接受数字 `<ref>@{<n>}`）；未验证 `git reset --hard` 覆盖复杂未跟踪目录/
+  嵌套工作树/子模块的场景（仅验证了与目标树同名的未跟踪文件被覆盖及普通 untracked
+  保留）。reflog 视图入口 UI（Commit Graph/侧栏）按任务范围拆分到后续 UI issue，
+  未改动 `crates/ui-workbench` / `crates/github`。
 - 签名（#69 核心）本机（Windows，git 2.55.0.windows.3，GnuPG 2.4.9，OpenSSH ssh-keygen）
   真实 SSH 签名（`-S` / `-s`、`commit.gpgsign`、单次覆盖、`git verify-commit` /
   `verify-tag`、allowed_signers）全部实测通过；GPG 真实签名与验证在

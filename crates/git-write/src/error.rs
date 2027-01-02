@@ -709,3 +709,136 @@ impl fmt::Display for TagError {
 }
 
 impl std::error::Error for TagError {}
+
+/// reflog 列表 / 单条详情 / 恢复到某条 reflog 记录失败。
+///
+/// 前三种显式变体均映射 [`WriteErrorKind::Precondition`]（状态或输入不满足，
+/// 仓库未被改动）；锁冲突、权限拒绝、spawn 失败、解析失败等保留在
+/// [`ReflogError::Failed`] 的 [`WriteError`] 中。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReflogError {
+    /// 工作区有 staged / unstaged / untracked 变更，且调用方未设置
+    /// `ResetToReflogOptions::allow_dirty`。HEAD、index、worktree 与 reflog 均未改动。
+    DirtyWorktree { status: String },
+    /// reflog selector（`<ref>@{<n>}`）或 revision / oid 无效、不存在、越界，
+    /// 或目标不是 commit。HEAD 与工作区未改动。
+    InvalidSelector { selector: String, stderr: String },
+    /// 列出的 ref 不存在或尚无 reflog（如未出生分支、未知分支名）。
+    ///
+    /// 已过期但 ref 仍存在的空 reflog 由 [`crate::reflog_list`] 返回空 `Vec`
+    /// （git 退出 0 且无输出），不属于本错误。
+    RefNotFound { refname: String, stderr: String },
+    /// 其它失败（参数校验、index.lock 冲突、权限拒绝、git 命令失败、spawn
+    /// 失败、输出解析失败、reset 后读回 HEAD 失败等），已映射
+    /// [`WriteErrorKind`]。
+    Failed { error: Box<WriteError> },
+}
+
+impl ReflogError {
+    /// 映射后的错误类别；前三种显式变体恒为
+    /// [`WriteErrorKind::Precondition`]。
+    pub fn kind(&self) -> WriteErrorKind {
+        match self {
+            Self::DirtyWorktree { .. }
+            | Self::InvalidSelector { .. }
+            | Self::RefNotFound { .. } => WriteErrorKind::Precondition,
+            Self::Failed { error } => error.kind,
+        }
+    }
+
+    /// 以拥有所有权的形式取得映射后的 [`WriteError`]。
+    pub fn to_write_error(&self) -> WriteError {
+        self.clone().into()
+    }
+
+    /// 脏工作区时的 `git status --porcelain` 输出；其它变体为 `None`。
+    pub fn dirty_status(&self) -> Option<&str> {
+        match self {
+            Self::DirtyWorktree { status } => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl From<ReflogError> for WriteError {
+    fn from(err: ReflogError) -> Self {
+        match err {
+            ReflogError::DirtyWorktree { status } => {
+                let entries = status
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count();
+                let first = status
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("dirty");
+                WriteError {
+                    kind: WriteErrorKind::Precondition,
+                    context: "reflog reset",
+                    message: format!(
+                        "worktree is dirty ({entries} changed/untracked path(s)); reflog reset requires a clean worktree (set allow_dirty=true to proceed; --hard permanently discards tracked changes and overwrites colliding untracked files): {first}"
+                    ),
+                    lock_conflict: false,
+                    hook_rejected: None,
+                    exit_code: None,
+                    stderr: status,
+                }
+            }
+            ReflogError::InvalidSelector { selector, stderr } => {
+                let summary = stderr
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("not found or not a valid reflog entry/commit");
+                WriteError {
+                    kind: WriteErrorKind::Precondition,
+                    context: "reflog",
+                    message: format!("invalid reflog selector or revision '{selector}': {summary}"),
+                    lock_conflict: false,
+                    hook_rejected: None,
+                    exit_code: None,
+                    stderr,
+                }
+            }
+            ReflogError::RefNotFound { refname, stderr } => {
+                let summary = stderr.lines().map(str::trim).find(|line| !line.is_empty());
+                let detail = summary.map(|line| format!(": {line}")).unwrap_or_default();
+                WriteError {
+                    kind: WriteErrorKind::Precondition,
+                    context: "reflog",
+                    message: format!("no reflog found for ref '{refname}'{detail}"),
+                    lock_conflict: false,
+                    hook_rejected: None,
+                    exit_code: None,
+                    stderr,
+                }
+            }
+            ReflogError::Failed { error } => *error,
+        }
+    }
+}
+
+impl fmt::Display for ReflogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DirtyWorktree { status } => write!(
+                f,
+                "worktree is dirty ({} status line(s)); reflog reset requires a clean worktree",
+                status
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count()
+            ),
+            Self::InvalidSelector { selector, .. } => {
+                write!(f, "invalid reflog selector or revision '{selector}'")
+            }
+            Self::RefNotFound { refname, .. } => {
+                write!(f, "no reflog found for ref '{refname}'")
+            }
+            Self::Failed { error } => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ReflogError {}
