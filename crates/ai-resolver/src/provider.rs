@@ -239,12 +239,51 @@ pub struct ResolutionRequest {
     pub temperature: f32,
 }
 
+/// 发往 provider 的通用文本补全请求（提交信息生成等；temperature 固定 0）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionRequest {
+    /// 系统提示词。
+    pub system_prompt: String,
+    /// 用户提示词。
+    pub user_prompt: String,
+    /// 采样温度（固定 0.0）。
+    pub temperature: f32,
+}
+
+impl CompletionRequest {
+    /// 构造 temperature 固定 0 的补全请求。
+    pub fn new(system_prompt: impl Into<String>, user_prompt: impl Into<String>) -> Self {
+        Self {
+            system_prompt: system_prompt.into(),
+            user_prompt: user_prompt.into(),
+            temperature: 0.0,
+        }
+    }
+}
+
+/// provider 返回的原始文本补全结果（尚未做业务 schema 校验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionResponse {
+    /// 模型输出文本。
+    pub content: String,
+    /// provider 响应中报告的模型名（如有）。
+    pub model: Option<String>,
+}
+
 /// 可插拔 provider 接口（BYOK）。
 pub trait AiProvider: Send + Sync {
     /// 展示用 provider 名（用于同意与「将发送约 N 行到 <provider>」）。
     fn provider_label(&self) -> String;
     /// 发送请求并解析 / 校验结构化响应。
     fn resolve(&self, request: &ResolutionRequest) -> Result<ResolutionResponse, AiError>;
+    /// 发送通用文本补全请求（提交信息生成等）。默认返回不支持，避免破坏旧插件。
+    fn complete(&self, request: &CompletionRequest) -> Result<CompletionResponse, AiError> {
+        let _ = request;
+        Err(AiError::InvalidResponse(format!(
+            "provider {} 不支持通用文本补全",
+            self.provider_label()
+        )))
+    }
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -383,6 +422,16 @@ impl AiProvider for OpenAiCompatibleProvider {
     }
 
     fn resolve(&self, request: &ResolutionRequest) -> Result<ResolutionResponse, AiError> {
+        let completion = self.complete(&CompletionRequest::new(
+            request.system_prompt.clone(),
+            request.user_prompt.clone(),
+        ))?;
+        let mut parsed = parse_and_validate(&completion.content, request)?;
+        parsed.model = completion.model;
+        Ok(parsed)
+    }
+
+    fn complete(&self, request: &CompletionRequest) -> Result<CompletionResponse, AiError> {
         self.config.validate()?;
         let key = self.config.load_api_key(self.credentials.as_ref())?;
         let client = build_http_client(self.connect_timeout, self.request_timeout, key.as_ref())?;
@@ -427,9 +476,7 @@ impl AiProvider for OpenAiCompatibleProvider {
                     "OpenAI 兼容响应缺少 choices[0].message.content".to_string(),
                 )
             })?;
-        let mut parsed = parse_and_validate(&content, request)?;
-        parsed.model = model;
-        Ok(parsed)
+        Ok(CompletionResponse { content, model })
     }
 }
 
@@ -486,6 +533,16 @@ impl AiProvider for AnthropicProvider {
     }
 
     fn resolve(&self, request: &ResolutionRequest) -> Result<ResolutionResponse, AiError> {
+        let completion = self.complete(&CompletionRequest::new(
+            request.system_prompt.clone(),
+            request.user_prompt.clone(),
+        ))?;
+        let mut parsed = parse_and_validate(&completion.content, request)?;
+        parsed.model = completion.model;
+        Ok(parsed)
+    }
+
+    fn complete(&self, request: &CompletionRequest) -> Result<CompletionResponse, AiError> {
         if !self.config.kind.uses_anthropic_messages() {
             return Err(AiError::Config(format!(
                 "AnthropicProvider 只支持 Anthropic provider 类型，当前为 {}",
@@ -539,9 +596,7 @@ impl AiProvider for AnthropicProvider {
             .ok_or_else(|| {
                 AiError::InvalidResponse("Anthropic 响应缺少 text 内容块".to_string())
             })?;
-        let mut parsed = parse_and_validate(&content, request)?;
-        parsed.model = model;
-        Ok(parsed)
+        Ok(CompletionResponse { content, model })
     }
 }
 
