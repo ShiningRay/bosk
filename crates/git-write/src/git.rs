@@ -139,15 +139,41 @@ pub(crate) fn run_git_with_trace(
     argv: &[String],
     trace_path: Option<&Path>,
 ) -> io::Result<(String, String, Option<i32>, bool)> {
+    run_git_with_env(argv, &[], trace_path)
+}
+
+/// 执行 argv（`argv[0] == "git"`），允许调用方覆盖默认子进程环境变量。
+///
+/// 默认环境与 [`run_git_with_trace`] 相同（`GIT_TERMINAL_PROMPT=0`、
+/// `GIT_EDITOR=true`、`GIT_SEQUENCE_EDITOR=true`）；`extra_env` 中同名变量
+/// （Windows 下大小写不敏感）覆盖默认值，用于交互式 rebase 的自定义
+/// `GIT_SEQUENCE_EDITOR` / `GIT_EDITOR` 与其状态文件路径。
+pub(crate) fn run_git_with_env(
+    argv: &[String],
+    extra_env: &[(String, String)],
+    trace_path: Option<&Path>,
+) -> io::Result<(String, String, Option<i32>, bool)> {
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_EDITOR", "true")
-        .env("GIT_SEQUENCE_EDITOR", "true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_EDITOR", "true"),
+        ("GIT_SEQUENCE_EDITOR", "true"),
+    ] {
+        if !extra_env
+            .iter()
+            .any(|(extra_key, _)| extra_key.eq_ignore_ascii_case(key))
+        {
+            command.env(key, value);
+        }
+    }
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     if let Some(path) = trace_path {
         command.env("GIT_TRACE2_EVENT", path);
     }

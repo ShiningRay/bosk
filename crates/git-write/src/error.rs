@@ -3,6 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use conflict::{ConflictEntry, OperationKind, RebaseKind};
 use git_engine::{WriteError, WriteErrorKind};
 
 /// 提交 / amend 失败。两种变体都保留用户原稿 `draft`，绝不因失败丢弃。
@@ -255,3 +256,221 @@ impl fmt::Display for BranchError {
 }
 
 impl std::error::Error for BranchError {}
+
+/// merge / rebase / 交互式 rebase 失败与操作前保护拒绝。
+///
+/// 前六种显式变体均映射 [`WriteErrorKind::Precondition`]（状态不满足，仓库
+/// 未被改动或保持暂停供 continue/abort）；其余 git 失败保留映射后的
+/// [`WriteError`] 及其 [`WriteErrorKind`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeRebaseError {
+    /// 工作区有 staged / unstaged / untracked 变更，且本次调用未显式设置
+    /// `allow_dirty = true`。尚未执行任何变更命令。
+    DirtyWorktree { status: String },
+    /// 已有 merge / rebase / cherry-pick / revert 进行中（由
+    /// [`conflict::detect_conflict_state`] 检测），拒绝开始新操作。
+    InProgress {
+        operation: OperationKind,
+        rebase_kind: Option<RebaseKind>,
+        git_dir: PathBuf,
+    },
+    /// continue / abort 时没有对应类型的进行中操作。
+    NotInProgress { operation: OperationKind },
+    /// continue / abort 请求的操作类型与当前进行中的操作不一致。
+    OperationMismatch {
+        requested: OperationKind,
+        detected: OperationKind,
+    },
+    /// 仍有未解决的冲突路径（index 中存在 unmerged stage 条目）；需要先
+    /// 落盘解决并 `git add` 暂存，未执行 git 命令。
+    UnresolvedConflicts {
+        operation: OperationKind,
+        files: Vec<ConflictEntry>,
+    },
+    /// 交互式 rebase 的 todo 列表在 spawn 前校验失败（空列表、首项为
+    /// squash/fixup、reword 空消息或含 NUL 等）。
+    InvalidTodo { reason: String },
+    /// 其它 git 失败（无效 revision、`--ff-only` 不可快进、解锁冲突、钩子
+    /// 拒绝、spawn 失败、读回失败等），已映射到 [`WriteErrorKind`]。
+    Failed { error: Box<WriteError> },
+}
+
+impl MergeRebaseError {
+    /// 映射后的错误类别；显式前置条件变体恒为
+    /// [`WriteErrorKind::Precondition`]。
+    pub fn kind(&self) -> WriteErrorKind {
+        match self {
+            Self::DirtyWorktree { .. }
+            | Self::InProgress { .. }
+            | Self::NotInProgress { .. }
+            | Self::OperationMismatch { .. }
+            | Self::UnresolvedConflicts { .. }
+            | Self::InvalidTodo { .. } => WriteErrorKind::Precondition,
+            Self::Failed { error } => error.kind,
+        }
+    }
+
+    /// 以拥有所有权的形式取得映射后的 [`WriteError`]。
+    pub fn to_write_error(&self) -> WriteError {
+        self.clone().into()
+    }
+
+    /// 脏工作区时的 `git status --porcelain` 输出；其它变体为 `None`。
+    pub fn dirty_status(&self) -> Option<&str> {
+        match self {
+            Self::DirtyWorktree { status } => Some(status),
+            _ => None,
+        }
+    }
+
+    /// 未解决冲突文件列表；其它变体为 `None`。
+    pub fn conflict_files(&self) -> Option<&[ConflictEntry]> {
+        match self {
+            Self::UnresolvedConflicts { files, .. } => Some(files),
+            _ => None,
+        }
+    }
+}
+
+impl From<MergeRebaseError> for WriteError {
+    fn from(err: MergeRebaseError) -> Self {
+        match err {
+            MergeRebaseError::DirtyWorktree { status } => {
+                let entries = status
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count();
+                let first = status
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("dirty");
+                WriteError {
+                    kind: WriteErrorKind::Precondition,
+                    context: "preflight",
+                    message: format!(
+                        "worktree is dirty ({entries} changed/untracked path(s)); merge/rebase requires a clean worktree (or allow_dirty=true to let git decide): {first}"
+                    ),
+                    lock_conflict: false,
+                    hook_rejected: None,
+                    exit_code: None,
+                    stderr: status,
+                }
+            }
+            MergeRebaseError::InProgress {
+                operation,
+                rebase_kind,
+                git_dir,
+            } => {
+                let backend = rebase_kind
+                    .map(|kind| format!(" [{}]", kind.label()))
+                    .unwrap_or_default();
+                WriteError {
+                    kind: WriteErrorKind::Precondition,
+                    context: "preflight",
+                    message: format!(
+                        "cannot start a new operation: {operation}{backend} is already in progress ({}) at {}; continue or abort it first",
+                        operation.marker(),
+                        git_dir.display()
+                    ),
+                    lock_conflict: false,
+                    hook_rejected: None,
+                    exit_code: None,
+                    stderr: String::new(),
+                }
+            }
+            MergeRebaseError::NotInProgress { operation } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context: "continue/abort",
+                message: format!("no {operation} operation is in progress"),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            },
+            MergeRebaseError::OperationMismatch {
+                requested,
+                detected,
+            } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context: "continue/abort",
+                message: format!(
+                    "cannot {requested} this operation: a {detected} operation is in progress instead"
+                ),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            },
+            MergeRebaseError::UnresolvedConflicts { operation, files } => {
+                let paths: Vec<&str> = files.iter().map(|entry| entry.path.as_str()).collect();
+                WriteError {
+                    kind: WriteErrorKind::Precondition,
+                    context: "continue",
+                    message: format!(
+                        "cannot continue {operation}: {} conflicted path(s) remain unresolved: {}",
+                        files.len(),
+                        paths.join(", ")
+                    ),
+                    lock_conflict: false,
+                    hook_rejected: None,
+                    exit_code: None,
+                    stderr: String::new(),
+                }
+            }
+            MergeRebaseError::InvalidTodo { reason } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context: "interactive rebase",
+                message: format!("invalid interactive rebase todo: {reason}"),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            },
+            MergeRebaseError::Failed { error } => *error,
+        }
+    }
+}
+
+impl fmt::Display for MergeRebaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DirtyWorktree { status } => write!(
+                f,
+                "worktree is dirty ({} status line(s)); merge/rebase requires a clean worktree",
+                status
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count()
+            ),
+            Self::InProgress {
+                operation, git_dir, ..
+            } => write!(
+                f,
+                "{operation} is already in progress at {}; continue or abort it first",
+                git_dir.display()
+            ),
+            Self::NotInProgress { operation } => {
+                write!(f, "no {operation} operation is in progress")
+            }
+            Self::OperationMismatch {
+                requested,
+                detected,
+            } => write!(
+                f,
+                "cannot {requested}: a {detected} operation is in progress instead"
+            ),
+            Self::UnresolvedConflicts { operation, files } => write!(
+                f,
+                "cannot continue {operation}: {} conflicted path(s) remain unresolved",
+                files.len()
+            ),
+            Self::InvalidTodo { reason } => {
+                write!(f, "invalid interactive rebase todo: {reason}")
+            }
+            Self::Failed { error } => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for MergeRebaseError {}

@@ -1,12 +1,12 @@
-# git-write — Bosk 提交 / Amend 与分支写路径执行器（#24 / #25 核心部分）
+# git-write — Bosk 提交 / Amend、分支管理与 merge / rebase 写路径执行器（#24 / #25 / #26 核心部分）
 
-对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、GitHub issue #24
-与 issue #25 的核心 crate。只做写路径执行器：提交面板与分支菜单 UI 拆为后续
-独立 issue；本 crate 不改 `crates/git-engine`、`crates/ui-workbench`、
-`crates/github`、根 `Cargo.toml`、`docs/`、`LICENSE`。
+对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、GitHub issue #24、
+issue #25 与 issue #26 的核心 crate。只做写路径执行器：提交面板、分支菜单与
+交互式 rebase 拖拽排序 UI 拆为后续独立 issue；本 crate 不改 `crates/git-engine`、
+`crates/ui-workbench`、`crates/github`、根 `Cargo.toml`、`docs/`、`LICENSE`。
 
-依赖：仅 workspace 内 `git-engine`（path），**零新增第三方依赖**。全部写操作走系统
-`git` CLI 子进程、argv 数组传参，绝不拼 shell 字符串。
+依赖：仅 workspace 内 `git-engine` 与 `conflict`（均为 path），**零新增第三方依赖**。
+全部写操作走系统 `git` CLI 子进程、argv 数组传参，绝不拼 shell 字符串。
 
 ## 能力与 API
 
@@ -126,6 +126,38 @@ GPG/SSH 签名留给后续 #69。
 `BranchError::kind()`、`to_write_error()`、`worktree_path()`、`dirty_status()` 提供
 结构化读取；`impl From<BranchError> for WriteError` 供 trait `run` 映射。
 
+### merge / rebase（issue #26）
+
+| 能力 | API | 实际 git argv |
+|---|---|---|
+| 合并分支（默认 / `--no-ff` / `--ff-only`） | `merge_branch(target, MergeOptions)` → `Result<MergeResult, MergeRebaseError>` | `git -C <repo> merge [--no-ff\|--ff-only] --no-edit <target>` |
+| 合并精确 argv | `merge_argv(target, options)` | 同上 |
+| 继续 / 中止 merge | `continue_merge()` / `abort_merge()` → `MergeResult` / `AbortOutcome` | `git -C <repo> merge --continue` / `merge --abort` |
+| 普通 rebase | `rebase_onto(upstream, RebaseOptions)` → `Result<RebaseResult, MergeRebaseError>` | `git -C <repo> rebase <upstream>` |
+| 交互式 rebase（todo 重排） | `interactive_rebase(base, Vec<TodoItem>)` / `interactive_rebase_with_options(base, todo, options)` → `Result<RebaseResult, MergeRebaseError>` | `git -C <repo> rebase -i <base>` + 子进程环境 `GIT_SEQUENCE_EDITOR` / `GIT_EDITOR` 临时脚本 |
+| 继续 / 中止 rebase | `continue_rebase()` → `RebaseResult` / `abort_rebase()` → `AbortOutcome` | `git -C <repo> rebase --continue` / `rebase --abort` |
+| 精确 argv 辅助函数 | `rebase_argv` / `interactive_rebase_argv` / `continue_merge_argv` / `abort_merge_argv` / `continue_rebase_argv` / `abort_rebase_argv` | 均返回 `Vec<String>` |
+
+`MergeOptions { strategy: MergeStrategy, allow_dirty: bool }`：
+`MergeStrategy::{Default, NoFf, FfOnly}`（`MergeOptions::no_ff()` / `ff_only()` 便捷构造）；
+`RebaseOptions { allow_dirty: bool }`。
+
+结果类型：
+
+- `MergeResult::Clean(MergeSuccess { status, head, stdout })`，`MergeStatus::{FastForward, MergeCommit, UpToDate}`；
+- `MergeResult::Conflict(ConflictInfo { state, files, stdout, stderr })`，
+  `state` 来自 `conflict::detect_conflict_state`，`files` 来自 `conflict::list_conflicts`
+  （含 stage 1/2/3 的 OID）；`ConflictInfo::paths()` 返回路径列表；
+- `RebaseResult::Completed(RebaseSuccess { head, stdout })` / `RebaseResult::Conflict(ConflictInfo)`；
+- `AbortOutcome { head, stdout }`（abort 后恢复的 HEAD）；
+- `TodoItem::{Pick(Oid), Reword(Oid, String), Squash(Oid), Fixup(Oid), Drop(Oid)}`
+  （`TodoItem::oid()` / `keyword()`）。
+
+`GitWriteEngine::run` / `plan` 未新增变体：`crates/git-engine` 的 `WriteOp` 没有
+Merge/Rebase 枚举（本任务不改 `crates/git-engine`），因此 merge/rebase 只能经上述
+`GitCliWriteEngine` 显式 API 调用；`Stage` / `Unstage` / `Stash` / `StashPop` / `Tag`
+仍返回明确的 `"not implemented in git-write yet"`。
+
 ## 提交硬性不变量
 
 1. **只以 `-F <临时文件>` 传参，绝不用 `-m`**：`CommitRequest.message` 原样写入
@@ -164,6 +196,174 @@ GPG/SSH 签名留给后续 #69。
 - 非法/恶意形态的名称（含空格、分号等）在 argv 中保持为单个元素；测试断言含
   `feature; touch pwned` 的 argv 长度与元素完全精确、不产生任何 shell 命令，并且
   实际执行被 git 作为非法分支名拒绝。
+
+## merge / rebase 行为
+
+### merge
+
+- **argv**：`merge_argv(target, options)` 精确产生
+  `git -C <repo> merge [--no-ff|--ff-only] --no-edit <target>`
+  （`Default` 无策略选项；`--no-edit` 保证不打开编辑器；子进程环境固定
+  `GIT_TERMINAL_PROMPT=0`、`GIT_EDITOR=true`、`GIT_SEQUENCE_EDITOR=true`）。
+- **操作前保护顺序**：
+  1. revision 校验：空/全空白、以 `-` 开头、含 NUL → `Failed { Precondition }`（spawn 前拒绝，防选项注入）；
+  2. 进行中操作检测（`conflict::detect_conflict_state`）：存在 merge / rebase /
+     cherry-pick / revert → `MergeRebaseError::InProgress { operation, rebase_kind, git_dir }`
+     （即使工作区因冲突而 dirty，先报 `InProgress`）；
+  3. 脏工作区检测：`allow_dirty == false`（默认）时运行
+     `git status --porcelain=v1 --untracked-files=normal`，staged / unstaged /
+     untracked 任一非空 → `DirtyWorktree { status }`；`allow_dirty == true` 跳过本
+     crate 的脏检查，直接交给 `git merge`（git 仍会在本地改动/未跟踪文件将被覆盖时拒绝）；
+  4. 目标解析：`git rev-parse --verify <target>^{commit}`，无效 revision/不存在
+     → `Failed { Precondition }`（尚未执行 merge，不改变 HEAD/index/工作区）。
+  预检失败不会执行任何变更命令。
+- **成功分类**：merge 成功后读回新 HEAD，与 merge 前 HEAD 及解析出的目标提交
+  oid 比较：HEAD 未变 → `UpToDate`；新 HEAD == 目标提交 → `FastForward`；
+  其它（新建了 merge commit，例如 `--no-ff` 或历史已分叉）→ `MergeCommit`。
+  `--ff-only` 遇到不可快进历史 → git 拒绝，映射 `Failed { Precondition }`，仓库不变。
+- **冲突暂停**：git 非零退出后，若 `detect_conflict_state` 为 `Merge` 且
+  `list_conflicts` 非空 → 返回 `MergeResult::Conflict(ConflictInfo)`；仓库保持在
+  merge 进行中（`MERGE_HEAD` + index unmerged stages），**绝不隐式 `git add` /
+  `--continue` / `--abort`**。冲突解决器（`crates/conflict`）负责落盘与显式
+  `stage_resolved`（`git add -- <path>`），之后调用 `continue_merge`。
+- **钩子拒绝与冲突的区分**：`git merge --no-ff` 的 merge 提交若被 `pre-merge-commit`
+  / `prepare-commit-msg` / `commit-msg` 钩子拒绝，git 退出 1 但会保留 `MERGE_HEAD`
+  且没有未合并路径（实测 Git 2.55 输出 `Not committing merge; use 'git commit' to complete the merge.`）。
+  本 crate 仅在 `list_conflicts` 非空时返回 `Conflict`；无冲突的失败经 trace2 钩子
+  检测映射为 `Failed { HookRejected }`（`hook_rejected` 保留钩子输出）。此时仓库仍
+  处于 merge 进行中，可显式 `abort_merge`，或修复后 `continue_merge`；再次调用
+  `merge_branch` 会得到 `InProgress`。
+- **`continue_merge`**：要求恰有 merge 进行中（否则 `NotInProgress` /
+  `OperationMismatch`），并拒绝仍存在未解决冲突路径的情况
+  （`UnresolvedConflicts { operation: Merge, files }`，不调用 git）。随后执行
+  `git -C <repo> merge --continue`，额外设置 `GIT_MERGE_AUTOEDIT=no` 与
+  `GIT_EDITOR=true`（实测 Git 2.55 使用自动生成消息 `Merge branch '<target>'` 且
+  不打开编辑器）。成功 → `Clean(MergeSuccess { status: MergeCommit, head, stdout })`。
+- **`abort_merge`**：要求恰有 merge 进行中，执行 `git merge --abort`，返回
+  `AbortOutcome { head, stdout }`；HEAD、分支与工作区恢复到 merge 前状态，`MERGE_HEAD`
+  消失。
+
+### rebase（普通）
+
+- **argv**：`rebase_argv(upstream)` 精确产生 `git -C <repo> rebase <upstream>`；
+  不传 `--onto` / `--autostash` / `--force` / `--no-verify`，子进程环境固定
+  `GIT_TERMINAL_PROMPT=0`、`GIT_EDITOR=true`、`GIT_SEQUENCE_EDITOR=true`。
+- **操作前保护**：与 merge 相同顺序（revision 校验 → `InProgress` → dirty 检查 →
+  `resolve_commit`）。`RebaseOptions { allow_dirty: false }` 为默认；**rebase 一般
+  不允许脏工作区**，且即使 `allow_dirty = true`，`git rebase` 自身仍会拒绝
+  staged / unstaged 的跟踪文件改动（`cannot rebase: ...`，映射 `Failed { Precondition }`），
+  untracked 文件则可能被 git 放行。本 crate 不做 autostash。
+- **成功**：`git rebase` 退出 0 → 读回 HEAD → `RebaseResult::Completed(RebaseSuccess { head, stdout })`，
+  历史由 git 重放为线性（无 merge commit）。
+- **冲突暂停**：退出非零且 `detect_conflict_state` 为 `Rebase`（`rebase-merge/`
+  或 `rebase-apply/`）且 `list_conflicts` 非空 → `RebaseResult::Conflict(ConflictInfo)`。
+  注意 rebase 下 index stage 2（ours）= 当前 HEAD / upstream，stage 3（theirs）= 被重放的
+  提交（与直觉相反，详见 `crates/conflict/README.md`）。冲突路径、stage OID 与
+  `rebase_kind` 原样透出。
+- **`continue_rebase`**：要求恰有 rebase 进行中且冲突已全部暂存（未解决 →
+  `UnresolvedConflicts`，不调用 git）；执行 `git rebase --continue`。若后续提交再次
+  冲突，返回 `RebaseResult::Conflict`（可再次解决后继续）；全部完成返回
+  `Completed`。若本次 rebase 由 `interactive_rebase` 启动且临时编辑器状态仍在，
+  `continue_rebase` 自动沿用同一 `GIT_EDITOR` 脚本（冲突解决后继续处理剩余 todo，
+  包括尚未执行的 reword 消息）。
+- **`abort_rebase`**：要求恰有 rebase 进行中，执行 `git rebase --abort`，清理交互式
+  rebase 临时状态目录，返回 `AbortOutcome { head, stdout }`；分支与工作区恢复。
+
+### 交互式 rebase（todo 编辑 / 拖拽排序的核心层）
+
+`interactive_rebase(base, todo)`（以及 `interactive_rebase_with_options`）把
+`Vec<TodoItem>` 的顺序作为最终重放顺序：
+
+| `TodoItem` | write 到 todo 的关键字 | 行为 |
+|---|---|---|
+| `Pick(oid)` | `pick <oid>` | 保留提交 |
+| `Reword(oid, new_message)` | `reword <oid>` | 保留提交并改写提交消息（`GIT_EDITOR` 写入新消息文件） |
+| `Squash(oid)` | `squash <oid>` | 并入前一个提交并保留两段消息（git 默认组合消息） |
+| `Fixup(oid)` | `fixup <oid>` | 并入前一个提交并丢弃本提交消息 |
+| `Drop(oid)` | `drop <oid>` | 删除该提交及其改动 |
+
+实现方式（真实 git CLI，无 mock）：
+
+1. **todo 预检（spawn 前）**：空列表、首项为 `Squash` / `Fixup`（无前驱可合并）、
+   `Reword` 消息为空/全空白或含 NUL、todo 中出现重复 oid、base 为空/以 `-` 开头/含
+   NUL → `MergeRebaseError::InvalidTodo` 或 `Failed { Precondition }`，不执行 git、
+   不创建状态目录、仓库不变。
+2. **操作前保护**：与普通 rebase 相同（`InProgress` / `DirtyWorktree`），在创建
+   状态目录之前执行，拒绝时不遗留文件。
+3. **临时状态目录**：`<engine temp_dir>/bosk-git-write-rebase-<abs gitdir 的哈希>`（默认
+   系统 temp 目录；每次 `interactive_rebase` 开始先清除同仓库旧目录），包含：
+   - `todo`：按 `TodoItem` 顺序生成的 `<keyword> <oid>` 行（LF，不带 subject）；
+   - `seq.sh`：`GIT_SEQUENCE_EDITOR` 脚本，`cat "$BOSK_GIT_WRITE_TODO" > "$1"`
+     覆盖 git 的 todo 文件，实现任意重排；
+   - `edit.sh`：`GIT_EDITOR` 脚本，读取 `<gitdir>/rebase-merge/done` 最后一行：
+     仅当命令为 `reword <oid>` 时把 `messages/<oid>.msg` 写入 git 传入的消息文件；
+     其它命令（`squash`、冲突解决后的 `pick`、`fixup` 等）保持消息文件不变；
+   - `messages/<oid>.msg`：每个 `Reword` 的新消息原文。
+4. **argv 与环境**：argv 为 `git -C <repo> rebase -i <base>`；子进程环境覆盖
+   `GIT_SEQUENCE_EDITOR=sh "<seq.sh>"`、`GIT_EDITOR=sh "<edit.sh>"`，并通过
+   `BOSK_GIT_WRITE_TODO` / `BOSK_GIT_WRITE_EDITOR_DIR` / `BOSK_GIT_WRITE_GIT_DIR`
+   传入状态路径（路径统一正斜杠并 shell 双引号转义）。脚本为固定 ASCII/LF 内容，
+   **reword 消息只作为消息文件数据 `cat`，绝不拼进 shell 命令或 todo 行**（测试用
+   `$(touch pwned)` / `` `id` `` 消息验证不产生副作用）。
+   Windows 上使用 Git for Windows 自带 `sh` 执行脚本（无需可执行位，实测
+   `git 2.55.0.windows.3` 通过）。
+5. **冲突暂停与跨 continue 状态**：冲突时返回 `RebaseResult::Conflict` 并**保留**
+   状态目录；解决并 `git add` 后 `continue_rebase()` 重新注入同一套编辑器环境。
+   因为 reword 消息按提交 oid 索引（不依赖编辑器调用次数），即使 Git 在
+   `rebase --continue` 提交“冲突解决后的 pick”时也会调用 `GIT_EDITOR`，也不会
+   错位消费后续 reword 的消息。rebase 完成、`abort_rebase` 或 rebase 不再进行时
+   清理状态目录；`continue_rebase` 应在绑定同一仓库与同一临时目录的引擎上调用
+   （默认系统 temp 目录时自然一致）。
+
+交互式 rebase 的语义与限制：
+
+- `Reword` 消息经 git 默认 cleanup（去掉以 `#` 开头的注释行、行尾空白等）；消息为
+  空/全空白在 spawn 前拒绝；仅由注释行组成的消息会被 git 清空并导致提交失败
+  （未做额外预检，会以 `Failed` 返回，可用 `abort_rebase` 恢复）。
+- `Squash` 使用 git 自动组合的提交消息（包含两个提交的消息），本 crate 不覆盖
+  合并后的消息编辑（不提供自定义 squash 消息编辑器）；`Fixup` 丢弃第二个提交
+  消息；如需修改合并消息中第一段，可对 squash 前的第一个提交使用 `Reword`（第二段
+  仍为被 squash 提交的原消息）。
+- 仅支持 `Pick / Reword / Squash / Fixup / Drop` 五种动作；不支持 `edit`、`exec`、
+  `break`、`label/reset/merge`、`--autosquash`、`--onto`、`--root`、
+  `--update-refs`、`--empty=...` 以及 `git rebase --skip` / `--quit` 的显式 API。
+- 若重排后某个补丁已在上游应用，git 可能停在 `The previous cherry-pick is now
+  empty`（此时 `list_conflicts` 为空）：本 crate 返回
+  `Failed { Precondition }`，仓库仍处于 rebase 进行中，可用 `abort_rebase` 恢复，
+  或在外部执行 `git rebase --skip` 后再 `continue_rebase`。
+- `rebase -i` 使用 git 默认 merge/sequencer 后端；状态目录内的 `edit.sh` 读取
+  `rebase-merge/done`，不适用于 `rebase --apply` 后端。
+
+### merge / rebase 错误模型
+
+| `MergeRebaseError` 变体 | `WriteErrorKind` | 说明 |
+|---|---|---|
+| `DirtyWorktree { status }` | `Precondition` | staged/unstaged/untracked 非空且未 `allow_dirty`；含 `git status --porcelain` 输出 |
+| `InProgress { operation, rebase_kind, git_dir }` | `Precondition` | 已有 merge/rebase/cherry-pick/revert 进行中（来自 `conflict::detect_conflict_state`） |
+| `NotInProgress { operation }` | `Precondition` | continue/abort 时没有对应操作 |
+| `OperationMismatch { requested, detected }` | `Precondition` | 例如 merge 进行中却调用 `continue_rebase` |
+| `UnresolvedConflicts { operation, files }` | `Precondition` | index 仍有 unmerged 条目；`files` 来自 `conflict::list_conflicts` |
+| `InvalidTodo { reason }` | `Precondition` | 交互式 todo 校验失败（空 / 首项 squash/fixup / reword 空消息或 NUL / 重复 oid） |
+| `Failed { error }` | 由内部 `WriteError.kind` 决定 | 无效 revision / `--ff-only` 不可快进 / 空补丁 / 锁冲突（`LockConflict`）/ 钩子拒绝（`HookRejected`）/ spawn（`Spawn`）/ 其它（`Precondition` 或 `Other`） |
+
+`MergeRebaseError::kind()`、`to_write_error()`、`dirty_status()`、`conflict_files()`
+提供结构化读取；`impl From<MergeRebaseError> for WriteError`。
+
+### merge / rebase argv 与安全红线
+
+- 所有 argv 均为 `["git", "-C", <repo>, <subcommand>, ...]` 独立参数数组；
+  target / upstream / base 作为单个 argv 元素传递，绝不经 shell 拼接。空值、前导
+  `-`（如 `--abort`、`--continue`、`-i`）在 spawn 前拒绝；含 `;` / 空格的 revision
+  保持单元素且实际执行被 git 按无效 revision 拒绝，不产生任何文件。
+- argv 永不含 `--force`、`-f`、`--force-with-lease`、`--no-verify`、`--skip` 或 `+`
+  refspec；merge 策略只有默认 / `--no-ff` / `--ff-only`。
+- 子进程固定 `GIT_TERMINAL_PROMPT=0`；merge 显式传 `--no-edit`，
+  `merge --continue` 设 `GIT_MERGE_AUTOEDIT=no`，其余情况默认
+  `GIT_EDITOR=true` / `GIT_SEQUENCE_EDITOR=true`（仅交互式 rebase 由本 crate 的
+  固定脚本覆盖，用于编辑 todo 与消息文件，不执行任意用户输入）。
+- 不跳过钩子：merge commit 由 git 正常运行 `pre-merge-commit` / `prepare-commit-msg`
+  / `commit-msg`（钩子拒绝映射 `HookRejected`）；`git rebase` 内部按 git 自身设计
+  不运行 `pre-commit` / `commit-msg`，本 crate 也不额外传 `--no-verify`。
 
 ## 钩子 / 模板实测固化（真实 git fixture 仓库，不 mock）
 
@@ -254,6 +454,46 @@ GPG/SSH 签名留给后续 #69。
     保持单个 argv 元素且实际执行不产生 shell 文件。
 - `crates/git-write/src/{branch.rs,git.rs}` 共 7 项单元测试：worktree porcelain 解析、
   `BranchStart` argv 格式化、trace2 钩子解析、commit object 消息提取等。
+- `crates/git-write/tests/merge_rebase_e2e.rs`（17 项）：
+  - merge：快进（`FastForward`、单父、文件内容）、`--no-ff` 即使可快进也创建
+    merge commit（双父、`core.editor=false` 证明不启动编辑器）、历史分叉默认 merge
+    commit、up-to-date（HEAD 与提交数不变）、`--ff-only` 不可快进拒绝且仓库不变；
+  - merge 冲突：`Conflict` + `ConflictState(Merge)` + `list_conflicts` 文件与
+    stage base/ours/theirs blob OID、`MERGE_HEAD` 存在；未解决时 `continue_merge`
+    → `UnresolvedConflicts` 且不改状态；`conflict::apply_resolution` 落盘 +
+    `stage_resolved` 后仍进行中；显式 `continue_merge` 完成（双父 merge commit、
+    解决内容入树、`MERGE_HEAD` 消失）；`abort_merge` 恢复 HEAD/文件/干净工作区；
+  - merge 钩子拒绝（`--no-ff` + `commit-msg` exit 7）→ `HookRejected` 含钩子输出、
+    `MERGE_HEAD` 保留但无冲突文件（不误报 `Conflict`）、`abort_merge` 可恢复；
+  - rebase：普通 rebase 线性历史（提交顺序/内容/单父/无 merge commit）；冲突暂停
+    三路径（暂停 → `continue_rebase` 完成、暂停 → `abort_rebase` 恢复分支与内容、
+    未解决冲突时 `continue_rebase` 拒绝）；rebase 下 stage 2=main、stage 3=feature
+    的 blob OID 语义；连续两次冲突（resolve+continue 再次 `Conflict` 后完成）；
+  - 操作前保护：dirty 三态（staged/unstaged/untracked）分别拒绝 merge 与 rebase
+    且仓库状态不变；`allow_dirty=true` 时 merge 放行非冲突 untracked、rebase 仍被
+    git 自身拒绝 unstaged 改动；进行中的 merge / rebase / cherry-pick 均返回
+    `InProgress`（含 `operation` / `rebase_kind` / `git_dir`）并拒绝 merge、rebase
+    与 interactive rebase；
+  - `continue_merge` / `abort_merge` / `continue_rebase` / `abort_rebase` 在无操作时
+    `NotInProgress`、跨类型时 `OperationMismatch`；
+  - argv 精确断言：merge 三策略、rebase、interactive、continue/abort 全部 argv；
+    均以 `git -C <repo>` 开头、不含 `--force`/`-f`/`--force-with-lease`/`--no-verify`/
+    `--skip`/`+` 与 shell 元字符；`feature; touch pwned` 保持单元素且不产生文件；
+    前导 `-` revision 在 spawn 前拒绝。
+- `crates/git-write/tests/interactive_rebase_e2e.rs`（10 项）：
+  - 重排提交顺序（D,B,C）验证最终 `git log` 顺序、每步树内容与文件内容；
+  - reword 改消息（含 `$(touch pwned)` / `` `id` `` 不被 shell 求值，`core.editor=false`
+    证明使用本 crate 的 `GIT_EDITOR` 脚本）；
+  - squash 合并并保留两段消息、fixup 合并并丢弃第二段消息、drop 删除提交及其文件；
+  - 混合操作（reword 提前 + pick + squash + drop）同时验证编辑器动作对应关系；
+  - 交互式 rebase 冲突暂停（`Conflict` + 状态目录保留）→ 用 conflict crate 解决并
+    stage → `continue_rebase` 完成，且冲突后仍有待执行 reword 时消息仍正确写入
+    （跨 continue 保留 reword 状态），完成后清理状态目录；
+  - 交互式 rebase 冲突暂停 → `abort_rebase` 恢复原分支/HEAD/内容并清理状态目录，
+    之后 `continue_rebase` 返回 `NotInProgress`；
+  - todo 校验：空列表、首项 squash/fixup、reword 空/全空白/含 NUL、重复 oid、空
+    base → `InvalidTodo` / `Precondition`，不改变仓库且不遗留状态目录；
+  - 脏工作区拒绝 interactive rebase 且不遗留状态目录。
 
 验证命令（本机 Windows，结果见 PR 描述）：
 
@@ -273,12 +513,24 @@ cargo build --release -p git-write
 
 ## 未验证 / 后续
 
-- 未验证 Linux / macOS 运行期（仅使用可移植 std API；Unix 上钩子可执行位、临时文件
-  0600、trace2 行为未上真机；branch/worktree 路径比较在 Unix 上为精确路径比较）。
-  本机 Windows 已实测，包括 linked worktree 路径冲突。
-- 未验证 Git for Windows 2.55 之外的 GNU git 版本；`git switch` 需要 Git ≥ 2.23。
-  `NotMerged` 依靠 git stderr 的 `not fully merged` 英文提示；非英文 locale 下会退化
-  为 `Precondition` 通用错误但仍保留原始 stderr，不会误删分支。
+- 本机（Windows）真机实测，包括 linked worktree 路径冲突与交互式 rebase；Linux
+  （ubuntu-latest）与 macOS（macos-latest）经 CI `cargo test --workspace` 在真实
+  git 临时仓库上跑通全部 merge / rebase / 交互式 rebase 测试（含 `sh "<script>"`
+  编辑器路径），但未在 Unix 真机上人工验证桌面交互、钩子可执行位 / 临时文件 0600 /
+  trace2 细项；未验证 bash/dash 之外的 `sh` 实现。
+- 本机仅 Git for Windows 2.55.0.windows.3 实测；CI 的 Linux / macOS 已用其自带 GNU
+  git 跑通测试，但未系统验证其它 GNU git 版本与非英文 locale。`NotMerged` 依靠 git
+  stderr 的 `not fully merged` 英文提示；非英文 locale 下会退化为 `Precondition`
+  通用错误但仍保留原始 stderr，不会误删分支。
+- merge/rebase 错误分类依赖 git 英文 stderr 关键字（`not possible to fast-forward`、
+  `cannot rebase` 等）；非英文 locale 下未识别关键字退化为 `WriteErrorKind::Other`，
+  但 `Conflict` / `UnresolvedConflicts` / `InProgress` / `DirtyWorktree` 与钩子拒绝
+  （trace2）不依赖文本。未验证非英文 locale、GNU git 非 2.55 下 `merge --continue`
+  的自动消息与钩子行为。
+- 交互式 rebase 未验证：仅注释行 reword 消息的 git cleanup 失败路径（未实测）、
+  重排导致 `previous cherry-pick is now empty` 时的 `Failed` 分支（逻辑上保留
+  rebase 状态并需 `abort_rebase` 或外部 `git rebase --skip`，未纳入测试）、
+  大量提交/超大消息性能。
 - 未验证通过 HTTPS/SSH 真实网络删除远端分支、凭据助手交互、服务端分支保护/pre-receive
   钩子拒绝；本 crate 的远端删除测试使用本地 bare 远端真实 `git push --delete`。
 - dirty 保护只做「全部干净才默认放行」的保守策略，不区分忽略文件；`git status`
@@ -289,3 +541,5 @@ cargo build --release -p git-write
   crate 范围（签名/author 见 #69）。
 - 提交面板 UI、分支菜单 / 分支树 UI（`crates/ui-workbench`）按任务范围拆分到后续独立
   issue，未改动。
+- 交互式 rebase 拖拽排序 UI（`crates/ui-workbench`）与 merge/rebase 入口 UI 按任务范围
+  拆分到后续 UI issue，未改动 `crates/ui-workbench` / `crates/github`。
