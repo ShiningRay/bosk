@@ -4,7 +4,10 @@
 //! 页级「恢复默认」），页签：General / Git / Commit Signing（#105）/
 //! Identities（#92 身份档案 / 规则 / SSH key / 同步 git config）/
 //! Accounts & Profiles（GitHub 账号连接 #65 + Profiles/SSH 占位）/ External Tools /
-//! Appearance / Repository（含 #92 仓库级 Identity 分组）/ Advanced。
+//! Appearance / Repository（含 #92 仓库级 Identity 分组）/ Advanced / AI（#133：
+//! provider 配置 + API key 只进 keychain + 脱敏规则 + 每仓库同意管理）。
+//! 新增 AI 页追加在末尾（索引 9），不改变既有页签索引（Commit Signing=2、Identities=3、
+//! Repository=7）。
 //!
 //! - 每个字段经 [`SettingField`] 的 get/set 闭包直接读写
 //!   [`SettingsGlobal`]（`cx.global`）：get 读合并后的有效值，
@@ -27,7 +30,8 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::setting::{
-    NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
+    Settings, SettingsState,
 };
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
@@ -703,6 +707,7 @@ pub fn preferences_pages() -> Vec<SettingPage> {
         appearance_page(),
         repository_page(),
         advanced_page(),
+        crate::ai_settings::ai_page(),
     ]
 }
 
@@ -1839,6 +1844,78 @@ pub fn open_preferences(window: &mut Window, cx: &mut App) {
     });
 }
 
+/// 「AI」页在 `preferences_pages()` 中的索引（追加在末尾，索引 9）。
+pub const AI_PREFERENCES_PAGE_INDEX: usize = 9;
+
+/// 打开 Preferences 并直接定位到「AI」页（供 `--ai-conflict-demo` 截图与后续
+/// 「去设置」入口使用）。
+pub fn open_preferences_ai(window: &mut Window, cx: &mut App) {
+    open_preferences_ai_inner(window, cx, None);
+}
+
+/// 打开 Preferences「AI」页并自动滚动到指定设置项（如 `"ai-api-key-item"`）。
+pub fn open_preferences_ai_section(window: &mut Window, cx: &mut App, item_id: &str) {
+    open_preferences_ai_inner(window, cx, Some(item_id.to_string()));
+}
+
+fn open_preferences_ai_inner(window: &mut Window, cx: &mut App, reveal_id: Option<String>) {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let state = window.use_keyed_state(
+            SharedString::from("bosk-preferences-ai-tab-state"),
+            cx,
+            |window, cx| {
+                let mut state = SettingsState::new(window, cx);
+                state.set_selected_index(
+                    SelectIndex {
+                        page_ix: AI_PREFERENCES_PAGE_INDEX,
+                        group_ix: None,
+                    },
+                    cx,
+                );
+                state
+            },
+        );
+        let scheduled = Rc::new(std::cell::RefCell::new(false));
+        let reveal_for_content = reveal_id.clone();
+        dialog
+            .title("Preferences · AI")
+            .width(px(1020.0))
+            .overlay_closable(true)
+            .content(move |content, window, cx| {
+                if let Some(item_id) = reveal_for_content.clone()
+                    && !*scheduled.borrow()
+                {
+                    *scheduled.borrow_mut() = true;
+                    let st = state.clone();
+                    let win_handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(500))
+                            .await;
+                        let _ = win_handle.update(cx, |_view, _window, cx| {
+                            st.update(cx, |s, cx| {
+                                s.reveal_item(SharedString::from(item_id), cx);
+                            });
+                            cx.refresh_windows();
+                        });
+                    })
+                    .detach();
+                }
+                content.child(
+                    div().h(px(680.0)).w_full().child(
+                        Settings::new("bosk-preferences-ai")
+                            .pages(preferences_pages())
+                            .state(&state),
+                    ),
+                )
+            })
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|button| button.label("关闭").outline())),
+            )
+    });
+}
+
 // ---------------------------------------------------------------------------
 // 测试（纯数据构造，不需要窗口）
 // ---------------------------------------------------------------------------
@@ -1848,12 +1925,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pages_cover_all_eight_tabs() {
+    fn pages_cover_all_ten_tabs() {
         let pages = preferences_pages();
         assert_eq!(
             pages.len(),
-            9,
-            "九个分组页签：General/Git/Commit Signing/Identities/Accounts/External/Appearance/Repository/Advanced"
+            10,
+            "十个分组页签：General/Git/Commit Signing/Identities/Accounts/External/Appearance/Repository/Advanced/AI"
         );
     }
 

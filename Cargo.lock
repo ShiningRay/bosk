@@ -8692,9 +8692,11 @@ dependencies = [
 name = "ui-workbench"
 version = "0.1.0"
 dependencies = [
+ "ai-resolver",
  "batch-engine",
  "blame",
  "conflict",
+ "crash-reporting",
  "diff-core",
  "file-history",
  "git-engine",

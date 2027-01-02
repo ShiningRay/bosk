@@ -75,11 +75,21 @@ struct Cli {
     sidebar_bench: bool,
     status_bench: bool,
     conflict_demo: bool,
+    ai_conflict_demo: Option<String>,
     columns_demo: bool,
     batch_demo: bool,
     blame_demo: bool,
     workspace_roots: Vec<PathBuf>,
 }
+
+const AI_DEMO_SCENES: [&str; 6] = [
+    "consent",
+    "suggestions",
+    "trivial",
+    "prefs",
+    "prefs-key",
+    "unconfigured",
+];
 
 fn parse_cli() -> Cli {
     let mut cli = Cli {
@@ -92,12 +102,13 @@ fn parse_cli() -> Cli {
         sidebar_bench: false,
         status_bench: false,
         conflict_demo: false,
+        ai_conflict_demo: None,
         columns_demo: false,
         batch_demo: false,
         blame_demo: false,
         workspace_roots: Vec::new(),
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--state-dir" => {
@@ -120,6 +131,15 @@ fn parse_cli() -> Cli {
             "--sidebar-bench" => cli.sidebar_bench = true,
             "--status-bench" => cli.status_bench = true,
             "--conflict-demo" => cli.conflict_demo = true,
+            "--ai-conflict-demo" => {
+                let scene = match it.peek() {
+                    Some(next) if AI_DEMO_SCENES.contains(&next.as_str()) => {
+                        it.next().unwrap_or_else(|| "consent".to_string())
+                    }
+                    _ => "consent".to_string(),
+                };
+                cli.ai_conflict_demo = Some(scene);
+            }
             "--columns-demo" => cli.columns_demo = true,
             "--batch-demo" => cli.batch_demo = true,
             "--blame-demo" => cli.blame_demo = true,
@@ -320,6 +340,127 @@ fn build_conflict_demo_fixture() -> PathBuf {
         dir.display()
     );
     dir
+}
+
+// ---------------------------------------------------------------------------
+// --ai-conflict-demo 夹具（issue #133：真实 git merge 冲突 + 显式标注的 fake provider）
+// ---------------------------------------------------------------------------
+
+/// 构造含三类冲突 hunk 的真实 git merge 冲突：
+/// - hunk 0：逻辑内容冲突（非平凡，交 AI 建议）；
+/// - hunk 1：仅空白差异（平凡队列可启发式识别）；
+/// - hunk 2：import 排序差异（平凡队列可启发式识别）。
+///
+/// 返回真实仓库路径（不会在任何真实仓库上执行）。
+fn build_ai_conflict_demo_fixture() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bosk-ai-conflict-demo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("create ai conflict demo dir");
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn git in ai conflict demo fixture");
+        assert!(
+            out.status.success() || args.first() == Some(&"merge"),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.email", "demo@bosk.local"]);
+    run_git(&["config", "user.name", "Bosk AI Demo"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    run_git(&["config", "core.eol", "lf"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+    run_git(&["config", "merge.conflictStyle", "merge"]);
+
+    let base = "// Bosk AI conflict demo\n\
+fn mode() -> &'static str {\n\
+    \"base\"\n\
+}\n\
+// spacer-a1\n// spacer-a2\n// spacer-a3\n// spacer-a4\n// spacer-a5\n// spacer-a6\n\
+    let total = base_value(1);\n\
+// spacer-b1\n// spacer-b2\n// spacer-b3\n// spacer-b4\n// spacer-b5\n// spacer-b6\n\
+// import-placeholder-1\n// import-placeholder-2\n// import-placeholder-3\n\
+// tail\n";
+    let ours = "// Bosk AI conflict demo\n\
+fn mode() -> &'static str {\n\
+    \"main_fast\"\n\
+}\n\
+// spacer-a1\n// spacer-a2\n// spacer-a3\n// spacer-a4\n// spacer-a5\n// spacer-a6\n\
+let total  =  base_value(1);\n\
+// spacer-b1\n// spacer-b2\n// spacer-b3\n// spacer-b4\n// spacer-b5\n// spacer-b6\n\
+use crate::alpha;\nuse crate::beta;\nuse crate::gamma;\n\
+// tail\n";
+    let theirs = "// Bosk AI conflict demo\n\
+fn mode() -> &'static str {\n\
+    \"feature_new\"\n\
+}\n\
+// spacer-a1\n// spacer-a2\n// spacer-a3\n// spacer-a4\n// spacer-a5\n// spacer-a6\n\
+    let   total = base_value(1);\n\
+// spacer-b1\n// spacer-b2\n// spacer-b3\n// spacer-b4\n// spacer-b5\n// spacer-b6\n\
+use crate::gamma;\nuse crate::beta;\nuse crate::alpha;\n\
+// tail\n";
+
+    std::fs::write(dir.join("src/demo.rs"), base).expect("write demo base");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "base commit"]);
+    run_git(&["switch", "-q", "-c", "feature"]);
+    std::fs::write(dir.join("src/demo.rs"), theirs).expect("write demo feature");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "feature change"]);
+    run_git(&["switch", "-q", "main"]);
+    std::fs::write(dir.join("src/demo.rs"), ours).expect("write demo main");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "main change"]);
+    let merge = run_git(&["merge", "feature"]);
+    assert!(
+        !merge.status.success(),
+        "expected real merge conflict for AI demo fixture"
+    );
+    println!(
+        "AICONFLICTDEMO fixture ready repo={} (real merge conflict in src/demo.rs; fake provider only, no real LLM API calls)",
+        dir.display()
+    );
+    dir
+}
+
+/// 真机截图演示专用 fake provider（label 明确声明本地假模型，绝不冒充真实 API 实测）。
+struct DemoAiProvider;
+
+impl ai_resolver::AiProvider for DemoAiProvider {
+    fn provider_label(&self) -> String {
+        "DemoFakeProvider (本地演示·非真实模型)".to_string()
+    }
+
+    fn resolve(
+        &self,
+        request: &ai_resolver::ResolutionRequest,
+    ) -> Result<ai_resolver::ResolutionResponse, ai_resolver::AiError> {
+        let resolutions = request
+            .hunk_ids
+            .iter()
+            .map(|hunk_id| ai_resolver::ModelResolution {
+                hunk_id: *hunk_id,
+                resolution: ai_resolver::ModelResolutionKind::Theirs,
+                resolved_text: None,
+                reason: "演示 fake provider：建议采用传入侧修改以保留新逻辑（本地假模型，非真实 API 输出）"
+                    .to_string(),
+                confidence: 0.86,
+            })
+            .collect();
+        Ok(ai_resolver::ResolutionResponse {
+            resolutions,
+            model: Some("demo-fake-local".to_string()),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -742,6 +883,10 @@ fn main() {
     } else {
         None
     };
+    let ai_demo_fixture = cli
+        .ai_conflict_demo
+        .as_ref()
+        .map(|_| build_ai_conflict_demo_fixture());
     if diff_bench_fixture.is_some() {
         println!(
             "DIFFBENCH fixture built in {:.1}s",
@@ -759,6 +904,8 @@ fn main() {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(STATUS_BENCH_DEFAULT_REPO)),
         ]
+    } else if let Some(dir) = &ai_demo_fixture {
+        vec![dir.clone()]
     } else if let Some(dir) = &conflict_demo_fixture {
         vec![dir.clone()]
     } else if let Some(repos) = &columns_demo_fixture {
@@ -788,6 +935,7 @@ fn main() {
             || cli.sidebar_bench
             || cli.status_bench
             || cli.conflict_demo
+            || cli.ai_conflict_demo.is_some()
             || cli.columns_demo
             || cli.batch_demo
             || cli.blame_demo =>
@@ -823,13 +971,26 @@ fn main() {
         }
     };
     // 分层设置：内置默认 ← 用户 settings.json ← 仓库级覆盖（.git/bosk-settings.json）。
-    let settings_store = match SettingsStore::open(&state_dir, repos.first().cloned()) {
+    let mut settings_store = match SettingsStore::open(&state_dir, repos.first().cloned()) {
         Ok(store) => store,
         Err(err) => {
             eprintln!("ui-workbench: load settings failed, using defaults: {err}");
             SettingsStore::new(&state_dir, repos.first().cloned())
         }
     };
+    if let Some(scene) = &cli.ai_conflict_demo
+        && scene != "unconfigured"
+    {
+        use ui_workbench::settings_keys as ai_keys;
+        let _ = settings_store.set_user(ai_keys::AI_PROVIDER_KIND, serde_json::json!("deepseek"));
+        let _ = settings_store.set_user(
+            ai_keys::AI_BASE_URL,
+            serde_json::json!("https://api.deepseek.com/v1"),
+        );
+        let _ = settings_store.set_user(ai_keys::AI_MODEL, serde_json::json!("deepseek-chat"));
+        let _ =
+            settings_store.set_user(ai_keys::AI_KEY_REF, serde_json::json!("demo-fake-key-ref"));
+    }
     // remember_tabs 已接入布局持久化：关闭后本次启动不恢复标签。
     if !settings_store.resolve().general.remember_tabs {
         saved = None;
@@ -846,6 +1007,11 @@ fn main() {
     if cli.blame_demo {
         saved = None;
     }
+    if cli.ai_conflict_demo.is_some() {
+        saved = None;
+    }
+    let ai_demo_scene = cli.ai_conflict_demo.clone();
+    let ai_demo_repo = ai_demo_fixture.clone();
     println!(
         "ui-workbench: repos={:?} state_dir={} bench={} diff_bench={} sidebar_bench={} status_bench={} conflict_demo={} bench_count={}",
         repos,
@@ -879,6 +1045,50 @@ fn main() {
             cx.set_global(SettingsGlobal {
                 store: settings_store,
             });
+            if let Some(scene) = &ai_demo_scene {
+                use ai_resolver::AiProvider as _;
+                use std::sync::Arc;
+                let creds = Arc::new(ai_resolver::MemoryCredentialStore::new());
+                if scene != "unconfigured" {
+                    // 写入内存凭据存储（非真实 OS keychain），界面只显示「已配置」状态。
+                    let _ = ai_resolver::save_api_key(
+                        creds.as_ref(),
+                        "demo-fake-key-ref",
+                        "demo-fake-not-a-real-key",
+                    );
+                }
+                let provider: Option<Arc<dyn ai_resolver::AiProvider>> = if scene == "unconfigured"
+                {
+                    None
+                } else {
+                    Some(Arc::new(DemoAiProvider))
+                };
+                ui_workbench::configure_ai_test_overrides(
+                    cx,
+                    ui_workbench::AiTestOverrides {
+                        credentials: Some(creds),
+                        provider,
+                        consent_path: None,
+                        consent_in_memory: true,
+                    },
+                );
+                if (scene == "prefs" || scene == "prefs-key")
+                    && let Some(repo) = &ai_demo_repo
+                {
+                    let provider_label = DemoAiProvider.provider_label();
+                    let provider_id = format!("override:{provider_label}");
+                    let _ = ui_workbench::grant_conflict_ai_consent(
+                        &repo.to_string_lossy(),
+                        &provider_id,
+                        cx,
+                    );
+                }
+                cx.set_global(ConflictDemoRun { hold_ms: 600_000 });
+                cx.set_global(ui_workbench::AiConflictDemoRun {
+                    scene: scene.clone(),
+                    stage: 0,
+                });
+            }
             if cli.bench {
                 cx.set_global(BenchRun {
                     max_count: cli.bench_count,
@@ -927,11 +1137,36 @@ fn main() {
             };
             let repos = repos;
             let saved = saved.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let prefs_scene = ai_demo_scene
+                .clone()
+                .filter(|s| s == "prefs" || s == "prefs-key");
+            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 // 窗口根用 Root 包一层：对话框层（Preferences）挂在 Root 上。
                 let view = cx.new(|cx| WorkbenchView::new(layout_store, repos, saved, window, cx));
                 cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .detach_and_log_err(cx);
+            });
+            if let Some(scene) = prefs_scene {
+                cx.spawn(async move |cx| {
+                    if let Ok((handle, _)) = open_task.await {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(700))
+                            .await;
+                        let _ = handle.update(cx, |_view, window, cx| {
+                            if scene == "prefs-key" {
+                                ui_workbench::open_preferences_ai_section(
+                                    window,
+                                    cx,
+                                    "ai-api-key-item",
+                                );
+                            } else {
+                                ui_workbench::open_preferences_ai(window, cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            } else {
+                open_task.detach_and_log_err(cx);
+            }
         });
 }
