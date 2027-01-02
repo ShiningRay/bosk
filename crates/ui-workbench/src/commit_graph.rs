@@ -409,6 +409,61 @@ impl JumpHub {
     }
 }
 
+/// Blame / 文件历史发起的 commit 聚焦请求（Commit Graph 泵消费一条）：
+/// 在已加载窗口内命中则选中并滚动到该行（同时发布给 Diff 面板）；未命中
+/// 则给出「不在已加载窗口」提示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitFocusRequest {
+    /// 单调递增代数（泵去重）。
+    pub generation: u64,
+    /// 目标 commit。
+    pub oid: Oid,
+    /// 提交主题（提示用）。
+    pub subject: String,
+}
+
+#[derive(Debug, Default)]
+struct FocusInner {
+    generation: u64,
+    latest: Option<CommitFocusRequest>,
+}
+
+/// commit 聚焦广播桥（一个仓库标签一份；无 GPUI 实体依赖）。
+#[derive(Clone, Debug, Default)]
+pub struct CommitFocusHub(Arc<Mutex<FocusInner>>);
+
+impl CommitFocusHub {
+    /// 发布一次聚焦请求。
+    pub fn request(&self, oid: Oid, subject: impl Into<String>) -> u64 {
+        let mut inner = self.0.lock().expect("commit focus hub mutex poisoned");
+        inner.generation += 1;
+        inner.latest = Some(CommitFocusRequest {
+            generation: inner.generation,
+            oid,
+            subject: subject.into(),
+        });
+        inner.generation
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0
+            .lock()
+            .expect("commit focus hub mutex poisoned")
+            .generation
+    }
+
+    /// 取走比 `last_seen` 新的聚焦请求（有则回填 `last_seen`）。
+    pub fn take_if_newer(&self, last_seen: &mut u64) -> Option<CommitFocusRequest> {
+        let inner = self.0.lock().expect("commit focus hub mutex poisoned");
+        if inner.generation > *last_seen {
+            *last_seen = inner.generation;
+            inner.latest.clone()
+        } else {
+            None
+        }
+    }
+}
+
 /// refs 列表快照（后台线程加载；Sidebar 数据源）。
 #[derive(Clone, Debug, Default)]
 pub struct RefsSnapshot {
@@ -492,6 +547,8 @@ pub struct CommitGraphSession {
     stream_error: Mutex<Option<String>>,
     /// Sidebar → Commit Graph 跳转通道（issue #17）。
     jump: JumpHub,
+    /// Blame / 文件历史 → Commit Graph 聚焦通道（issue #117）。
+    focus: CommitFocusHub,
     /// Sidebar refs 后台加载状态（issue #17）。
     refs: Arc<RefsHub>,
     /// Status 工作区扫描 + watcher 监听（issue #20）。
@@ -516,6 +573,7 @@ impl CommitGraphSession {
             window_limit: std::sync::atomic::AtomicUsize::new(COMMIT_GRAPH_WINDOW),
             stream_error: Mutex::new(None),
             jump: JumpHub::default(),
+            focus: CommitFocusHub::default(),
             refs: Arc::new(RefsHub::default()),
             status,
             pr: Mutex::new(None),
@@ -534,6 +592,7 @@ impl CommitGraphSession {
             window_limit: std::sync::atomic::AtomicUsize::new(COMMIT_GRAPH_WINDOW),
             stream_error: Mutex::new(None),
             jump: JumpHub::default(),
+            focus: CommitFocusHub::default(),
             refs: Arc::new(RefsHub::default()),
             status,
             pr: Mutex::new(None),
@@ -646,6 +705,21 @@ impl CommitGraphSession {
     /// 取走尚未消费的跳转请求（Commit Graph 泵去重）。
     pub fn take_jump(&self, last_seen: &mut u64) -> Option<JumpRequest> {
         self.jump.take_if_newer(last_seen)
+    }
+
+    /// commit 聚焦通道（Blame / 文件历史点击行）。
+    pub fn focus_hub(&self) -> &CommitFocusHub {
+        &self.focus
+    }
+
+    /// 发布一次 commit 聚焦请求（Blame / 文件历史点击行）。
+    pub fn request_commit_focus(&self, oid: Oid, subject: impl Into<String>) -> u64 {
+        self.focus.request(oid, subject)
+    }
+
+    /// 取走尚未消费的聚焦请求（Commit Graph 泵去重）。
+    pub fn take_commit_focus(&self, last_seen: &mut u64) -> Option<CommitFocusRequest> {
+        self.focus.take_if_newer(last_seen)
     }
 
     /// refs 列表快照（Sidebar 数据源；无主线程 IO）。
@@ -1199,6 +1273,8 @@ pub struct CommitGraphView {
     hub: SelectionHub,
     /// Sidebar 跳转请求已消费的代数（issue #17；泵去重）。
     jump_seen: u64,
+    /// Blame / 文件历史聚焦请求已消费的代数（issue #117；泵去重）。
+    focus_seen: u64,
     /// viewmodels 订阅句柄（drop 即退订）。
     _notice_subscription: viewmodels::Subscription,
     /// GPUI 订阅句柄（跳转输入的 PressEnter）。
@@ -1266,6 +1342,7 @@ impl CommitGraphView {
             shared,
             hub,
             jump_seen: 0,
+            focus_seen: 0,
             list,
             input,
             status: SharedString::from("等待流式加载…"),
@@ -1642,6 +1719,38 @@ impl CommitGraphView {
         true
     }
 
+    /// 消费 Blame / 文件历史发来的 commit 聚焦请求（issue #117）：命中已加载
+    /// 窗口则选中并滚动到该行（同时经 [`SelectionHub`] 联动 Diff）；未命中
+    /// 在 notice 明确「不在已加载窗口」。返回是否处理了请求。
+    pub fn apply_pending_focus(&mut self, cx: &mut Context<CommitListPanel>) -> bool {
+        let Some(request) = self.session.take_commit_focus(&mut self.focus_seen) else {
+            return false;
+        };
+        let row = {
+            let shared = self.shared.lock().expect("commit graph shared mutex");
+            shared.graph.hash_to_row().get(&request.oid).copied()
+        };
+        match row {
+            Some(row) => {
+                self.set_notice(format!(
+                    "Blame / 文件历史跳转 {}（{}）→ 行 {}",
+                    request.oid.hex_prefix(7),
+                    request.subject,
+                    row + 1,
+                ));
+                self.jump_to_row(row, cx);
+            }
+            None => {
+                self.set_notice(format!(
+                    "commit {} 不在已加载窗口（仅加载最近提交；Diff 仍可查看）",
+                    request.oid.hex_prefix(7)
+                ));
+                cx.notify();
+            }
+        }
+        true
+    }
+
     fn set_notice(&mut self, message: impl Into<SharedString>) {
         self.notice = Some(message.into());
     }
@@ -1817,6 +1926,8 @@ fn spawn_jump_pump(window: &Window, cx: &mut Context<CommitListPanel>) {
                     return false;
                 };
                 let jumped = view.apply_pending_jump(cx);
+                let focused = view.apply_pending_focus(cx);
+                let jumped = jumped || focused;
                 if jumped {
                     window.refresh();
                 }

@@ -63,6 +63,11 @@ identity = { path = "../identity" }
 # 增量重扫复用 `workspace-scan` 公开 API，不复制扫描逻辑、不修改该 crate；
 # 同仓 path 依赖，不引入新第三方。
 workspace-scan = { path = "../workspace-scan" }
+# Blame 视图 / 文件历史视图（issue #117 / #35·#36 UI 部分）：后台读 API
+# 全部复用 blame / file-history 公开接口（只读，不修改该 crate）；同仓 path
+# 依赖，不引入新第三方。
+blame = { path = "../blame" }
+file-history = { path = "../file-history" }
 
 # dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
 # 不影响正常构建产物。

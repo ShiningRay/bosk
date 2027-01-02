@@ -997,7 +997,82 @@ fn render_entry(
             cx,
         ));
     }
+    let path_blame = row.path.clone();
+    let panel_blame = panel.clone();
+    line = line.child(row_view_chip(
+        format!("status-row-{flat_row}-blame"),
+        "Blame",
+        format!("Blame {}", row.path),
+        move |window, cx| {
+            let area = panel_blame
+                .read_with(cx, |panel, _| panel.area.clone())
+                .ok()
+                .flatten();
+            if let Some(area) = area {
+                crate::panels::open_blame_panel_for_area(
+                    area,
+                    path_blame.clone(),
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        },
+        cx,
+    ));
+    let path_history = row.path.clone();
+    let panel_history = panel.clone();
+    line = line.child(row_view_chip(
+        format!("status-row-{flat_row}-history"),
+        "历史",
+        format!("文件历史 {}", row.path),
+        move |window, cx| {
+            let area = panel_history
+                .read_with(cx, |panel, _| panel.area.clone())
+                .ok()
+                .flatten();
+            if let Some(area) = area {
+                crate::panels::open_file_history_panel_for_area(
+                    area,
+                    path_history.clone(),
+                    window,
+                    cx,
+                );
+            }
+        },
+        cx,
+    ));
     line.into_any_element()
+}
+
+/// Status 文件行上的视图入口按钮（「Blame」/「文件历史」）。
+fn row_view_chip(
+    id: String,
+    label: &'static str,
+    aria_label: String,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .test_support()
+        .aria_label(aria_label)
+        .flex_none()
+        .px_1()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(theme.border)
+        .text_size(px(10.0))
+        .text_color(theme.muted_foreground)
+        .hover(|el| el.bg(rgb(0x1f2937)))
+        .on_click(move |_event, window, cx: &mut App| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(label)
+        .into_any_element()
 }
 
 /// 单行操作按钮（「暂存」/「取消暂存」）：显式点击才触发写操作。

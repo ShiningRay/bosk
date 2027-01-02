@@ -31,10 +31,16 @@ use gpui_kit::{
 };
 use serde_json::json;
 
+use git_engine::Oid;
+
+use crate::blame_view::{BLAME_POLL_IDLE, BLAME_POLL_LOADING, BlameView};
 use crate::commit_graph::{CommitGraphSession, CommitGraphView, SessionEntry, SessionRegistry};
 use crate::commit_panel::CommitView;
 use crate::conflict_panel::{ConflictDemoRun, ConflictView};
 use crate::diff_view::{DiffBridge, DiffPanelView};
+use crate::file_history_view::{
+    FILE_HISTORY_POLL_IDLE, FILE_HISTORY_POLL_LOADING, FileHistoryView,
+};
 use crate::repo_list::RepoListAutoFocus;
 use crate::sidebar::SidebarView;
 use crate::status_view::{StatusBenchRun, StatusView};
@@ -50,6 +56,22 @@ pub const DIFF_PANEL: &str = "DiffPanel";
 pub const STATUS_PANEL: &str = "StatusPanel";
 pub const COMMIT_PANEL: &str = "CommitPanel";
 pub const CONFLICT_PANEL: &str = "ConflictPanel";
+/// Blame 视图面板名（issue #117；持久化契约）。
+pub const BLAME_PANEL: &str = "BlamePanel";
+/// 文件历史视图面板名（issue #117；持久化契约）。
+pub const FILE_HISTORY_PANEL: &str = "FileHistoryPanel";
+
+/// `--blame-demo` 真机演示/截图模式（issue #117）：启动后自动打开夹具仓库
+/// 的 Blame 与文件历史面板并展开底 dock，窗口保持 `hold_ms` 毫秒供截图。
+#[derive(Debug, Clone)]
+pub struct BlameDemoRun {
+    /// 演示目标（仓库相对路径）。
+    pub path: String,
+    /// 保留窗口时长（毫秒）。
+    pub hold_ms: u64,
+}
+
+impl gpui_kit::Global for BlameDemoRun {}
 
 /// 默认 Dock 布局的区域尺寸（逻辑像素）。
 pub const LEFT_DOCK_SIZE: Pixels = px(300.0);
@@ -236,6 +258,324 @@ impl BatchPanelRegistry {
                 .remove(&area_id);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Diff / Commit Graph 面板注册表（#117：Blame/文件历史跳转时切到对应面板签）
+// ---------------------------------------------------------------------------
+
+/// DockArea EntityId → DiffPanel 弱实体（每标签一份）。
+#[derive(Default)]
+pub struct DiffPanelRegistry {
+    entries: std::collections::HashMap<EntityId, WeakEntity<DiffPanel>>,
+}
+
+impl gpui_kit::Global for DiffPanelRegistry {}
+
+impl DiffPanelRegistry {
+    pub fn attach(cx: &mut App, area_id: EntityId, panel: WeakEntity<DiffPanel>) {
+        cx.default_global::<DiffPanelRegistry>()
+            .entries
+            .insert(area_id, panel);
+    }
+
+    pub fn lookup(cx: &App, area_id: EntityId) -> Option<WeakEntity<DiffPanel>> {
+        cx.try_global::<DiffPanelRegistry>()
+            .and_then(|registry| registry.entries.get(&area_id).cloned())
+    }
+
+    pub fn entity(cx: &App, area_id: EntityId) -> Option<Entity<DiffPanel>> {
+        Self::lookup(cx, area_id).and_then(|weak| weak.upgrade())
+    }
+
+    pub fn detach(cx: &mut App, area_id: EntityId) {
+        if cx.has_global::<DiffPanelRegistry>() {
+            cx.global_mut::<DiffPanelRegistry>()
+                .entries
+                .remove(&area_id);
+        }
+    }
+}
+
+/// DockArea EntityId → CommitListPanel 弱实体（每标签一份）。
+#[derive(Default)]
+pub struct CommitListPanelRegistry {
+    entries: std::collections::HashMap<EntityId, WeakEntity<CommitListPanel>>,
+}
+
+impl gpui_kit::Global for CommitListPanelRegistry {}
+
+impl CommitListPanelRegistry {
+    pub fn attach(cx: &mut App, area_id: EntityId, panel: WeakEntity<CommitListPanel>) {
+        cx.default_global::<CommitListPanelRegistry>()
+            .entries
+            .insert(area_id, panel);
+    }
+
+    pub fn lookup(cx: &App, area_id: EntityId) -> Option<WeakEntity<CommitListPanel>> {
+        cx.try_global::<CommitListPanelRegistry>()
+            .and_then(|registry| registry.entries.get(&area_id).cloned())
+    }
+
+    pub fn entity(cx: &App, area_id: EntityId) -> Option<Entity<CommitListPanel>> {
+        Self::lookup(cx, area_id).and_then(|weak| weak.upgrade())
+    }
+
+    pub fn detach(cx: &mut App, area_id: EntityId) {
+        if cx.has_global::<CommitListPanelRegistry>() {
+            cx.global_mut::<CommitListPanelRegistry>()
+                .entries
+                .remove(&area_id);
+        }
+    }
+}
+
+/// DockArea EntityId → StatusPanel 弱实体（每标签一份；测试 / 面板定位用）。
+#[derive(Default)]
+pub struct StatusPanelRegistry {
+    entries: std::collections::HashMap<EntityId, WeakEntity<StatusPanel>>,
+}
+
+impl gpui_kit::Global for StatusPanelRegistry {}
+
+impl StatusPanelRegistry {
+    pub fn attach(cx: &mut App, area_id: EntityId, panel: WeakEntity<StatusPanel>) {
+        cx.default_global::<StatusPanelRegistry>()
+            .entries
+            .insert(area_id, panel);
+    }
+
+    pub fn lookup(cx: &App, area_id: EntityId) -> Option<WeakEntity<StatusPanel>> {
+        cx.try_global::<StatusPanelRegistry>()
+            .and_then(|registry| registry.entries.get(&area_id).cloned())
+    }
+
+    pub fn entity(cx: &App, area_id: EntityId) -> Option<Entity<StatusPanel>> {
+        Self::lookup(cx, area_id).and_then(|weak| weak.upgrade())
+    }
+
+    pub fn detach(cx: &mut App, area_id: EntityId) {
+        if cx.has_global::<StatusPanelRegistry>() {
+            cx.global_mut::<StatusPanelRegistry>()
+                .entries
+                .remove(&area_id);
+        }
+    }
+}
+
+/// DockArea EntityId → BlamePanel 弱实体（每标签一份；#117）。
+#[derive(Default)]
+pub struct BlamePanelRegistry {
+    entries: std::collections::HashMap<EntityId, WeakEntity<BlamePanel>>,
+}
+
+impl gpui_kit::Global for BlamePanelRegistry {}
+
+impl BlamePanelRegistry {
+    pub fn attach(cx: &mut App, area_id: EntityId, panel: WeakEntity<BlamePanel>) {
+        cx.default_global::<BlamePanelRegistry>()
+            .entries
+            .insert(area_id, panel);
+    }
+
+    pub fn lookup(cx: &App, area_id: EntityId) -> Option<WeakEntity<BlamePanel>> {
+        cx.try_global::<BlamePanelRegistry>()
+            .and_then(|registry| registry.entries.get(&area_id).cloned())
+    }
+
+    pub fn entity(cx: &App, area_id: EntityId) -> Option<Entity<BlamePanel>> {
+        Self::lookup(cx, area_id).and_then(|weak| weak.upgrade())
+    }
+
+    pub fn detach(cx: &mut App, area_id: EntityId) {
+        if cx.has_global::<BlamePanelRegistry>() {
+            cx.global_mut::<BlamePanelRegistry>()
+                .entries
+                .remove(&area_id);
+        }
+    }
+}
+
+/// DockArea EntityId → FileHistoryPanel 弱实体（每标签一份；#117）。
+#[derive(Default)]
+pub struct FileHistoryPanelRegistry {
+    entries: std::collections::HashMap<EntityId, WeakEntity<FileHistoryPanel>>,
+}
+
+impl gpui_kit::Global for FileHistoryPanelRegistry {}
+
+impl FileHistoryPanelRegistry {
+    pub fn attach(cx: &mut App, area_id: EntityId, panel: WeakEntity<FileHistoryPanel>) {
+        cx.default_global::<FileHistoryPanelRegistry>()
+            .entries
+            .insert(area_id, panel);
+    }
+
+    pub fn lookup(cx: &App, area_id: EntityId) -> Option<WeakEntity<FileHistoryPanel>> {
+        cx.try_global::<FileHistoryPanelRegistry>()
+            .and_then(|registry| registry.entries.get(&area_id).cloned())
+    }
+
+    pub fn entity(cx: &App, area_id: EntityId) -> Option<Entity<FileHistoryPanel>> {
+        Self::lookup(cx, area_id).and_then(|weak| weak.upgrade())
+    }
+
+    pub fn detach(cx: &mut App, area_id: EntityId) {
+        if cx.has_global::<FileHistoryPanelRegistry>() {
+            cx.global_mut::<FileHistoryPanelRegistry>()
+                .entries
+                .remove(&area_id);
+        }
+    }
+}
+
+/// 切到所属标签的 Diff 面板标签（若面板尚未构建则静默忽略）。
+pub fn activate_diff_panel(area: Option<&WeakEntity<DockArea>>, window: &mut Window, cx: &mut App) {
+    let Some(area) = area.and_then(|area| area.upgrade()) else {
+        return;
+    };
+    let Some(panel_entity) = DiffPanelRegistry::entity(cx, area.entity_id()) else {
+        return;
+    };
+    let panel_id = gpui_kit::component::dock::PanelId::from(panel_entity.entity_id());
+    area.update(cx, |area, cx| area.select_panel(panel_id, window, cx));
+}
+
+/// 切到所属标签的 Commit Graph 面板标签（若面板尚未构建则静默忽略）。
+pub fn activate_commit_graph_panel(
+    area: Option<&WeakEntity<DockArea>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(area) = area.and_then(|area| area.upgrade()) else {
+        return;
+    };
+    let Some(panel_entity) = CommitListPanelRegistry::entity(cx, area.entity_id()) else {
+        return;
+    };
+    let panel_id = gpui_kit::component::dock::PanelId::from(panel_entity.entity_id());
+    area.update(cx, |area, cx| area.select_panel(panel_id, window, cx));
+}
+
+/// 解析首父后把 commit 选中发布到 Diff 面板（可选定位文件），并请求
+/// Commit Graph 选中/滚动到该 commit。后台线程查首父（0 主线程 IO）。
+pub fn trigger_commit_jump(
+    session: &std::sync::Arc<CommitGraphSession>,
+    bridge: Option<&std::sync::Arc<DiffBridge>>,
+    oid_hex: &str,
+    subject: String,
+    file: Option<String>,
+) -> Result<(), String> {
+    let oid =
+        Oid::from_hex(oid_hex.trim()).map_err(|err| format!("无效 commit oid {oid_hex}：{err}"))?;
+    session.request_commit_focus(oid, subject.clone());
+    let engine = std::sync::Arc::clone(session.engine());
+    let bridge = bridge.cloned();
+    std::thread::Builder::new()
+        .name("bosk-commit-jump".to_string())
+        .spawn(move || {
+            let base = engine
+                .commit_details(oid)
+                .ok()
+                .and_then(|details| details.parents.first().copied());
+            if let Some(bridge) = bridge {
+                match file {
+                    Some(path) => {
+                        bridge.hub().publish_file(oid, base, subject, path);
+                    }
+                    None => {
+                        bridge.hub().publish(oid, base, subject);
+                    }
+                }
+            }
+        })
+        .map_err(|err| format!("无法启动 commit 跳转线程：{err}"))?;
+    Ok(())
+}
+
+/// 打开（或复用）所属标签的 Blame 面板并设置目标文件/revision，切到该标签。
+/// 面板按需创建并加入底 dock（不改变默认布局的持久化形状；布局恢复路径
+/// 仍可经 [`register_workbench_panels`] 重建）。
+pub fn open_blame_panel_for_area(
+    area: WeakEntity<DockArea>,
+    path: impl Into<String>,
+    rev: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let path = path.into();
+    let Some(area) = area.upgrade() else {
+        return false;
+    };
+    let area_id = area.entity_id();
+    if let Some(panel) = BlamePanelRegistry::entity(cx, area_id) {
+        panel.update(cx, |panel, cx| panel.set_target(path, rev, cx));
+        let panel_id = gpui_kit::component::dock::PanelId::from(panel.entity_id());
+        area.update(cx, |area, cx| area.select_panel(panel_id, window, cx));
+        return true;
+    }
+    let entry = SessionRegistry::lookup(cx, area_id).unwrap_or_default();
+    if entry.session.is_none() {
+        return false;
+    }
+    let area_weak = area.downgrade();
+    let entity =
+        cx.new(|cx| BlamePanel::for_area_in_area(window, cx, Some(area_id), Some(area_weak)));
+    BlamePanelRegistry::attach(cx, area_id, entity.downgrade());
+    entity.update(cx, |panel, cx| panel.set_target(path, rev, cx));
+    let panel_id = gpui_kit::component::dock::PanelId::from(entity.entity_id());
+    area.update(cx, |area, cx| {
+        area.add_panel_view(
+            panel_handle(entity.clone()),
+            DockPlacement::Bottom,
+            Some(px(380.0)),
+            window,
+            cx,
+        );
+        area.select_panel(panel_id, window, cx);
+    });
+    true
+}
+
+/// 打开（或复用）所属标签的文件历史面板并设置目标文件，切到该标签。
+pub fn open_file_history_panel_for_area(
+    area: WeakEntity<DockArea>,
+    path: impl Into<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let path = path.into();
+    let Some(area) = area.upgrade() else {
+        return false;
+    };
+    let area_id = area.entity_id();
+    if let Some(panel) = FileHistoryPanelRegistry::entity(cx, area_id) {
+        panel.update(cx, |panel, cx| panel.set_file(path, cx));
+        let panel_id = gpui_kit::component::dock::PanelId::from(panel.entity_id());
+        area.update(cx, |area, cx| area.select_panel(panel_id, window, cx));
+        return true;
+    }
+    let entry = SessionRegistry::lookup(cx, area_id).unwrap_or_default();
+    if entry.session.is_none() {
+        return false;
+    }
+    let area_weak = area.downgrade();
+    let entity =
+        cx.new(|cx| FileHistoryPanel::for_area_in_area(window, cx, Some(area_id), Some(area_weak)));
+    FileHistoryPanelRegistry::attach(cx, area_id, entity.downgrade());
+    entity.update(cx, |panel, cx| panel.set_file(path, cx));
+    let panel_id = gpui_kit::component::dock::PanelId::from(entity.entity_id());
+    area.update(cx, |area, cx| {
+        area.add_panel_view(
+            panel_handle(entity.clone()),
+            DockPlacement::Bottom,
+            Some(px(380.0)),
+            window,
+            cx,
+        );
+        area.select_panel(panel_id, window, cx);
+    });
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -576,11 +916,23 @@ impl DiffPanel {
 
     /// 以显式条目构建（测试注入 / 特殊装配路径用）。
     pub fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+        Self::with_entry_in_area(window, cx, entry, None)
+    }
+
+    /// 以显式条目 + 所属 DockArea 构建（文件列表行内入口需要 area）。
+    pub fn with_entry_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        entry: SessionEntry,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
         let focus = cx.focus_handle();
         match (entry.session, entry.diff) {
             (Some(session), Some(bridge)) => Self {
                 focus,
-                view: Some(cx.new(|cx| DiffPanelView::new(session, bridge, window, cx))),
+                view: Some(cx.new(|cx| {
+                    DiffPanelView::new_with_area(session, bridge, area.clone(), window, cx)
+                })),
                 placeholder: SharedString::from(""),
             },
             _ => Self {
@@ -602,10 +954,20 @@ impl DiffPanel {
         cx: &mut Context<Self>,
         area_id: Option<EntityId>,
     ) -> Self {
+        Self::for_area_in_area(window, cx, area_id, None)
+    }
+
+    /// 面板构建入口（带所属 DockArea 弱引用；默认装配 / 恢复 builder 用）。
+    pub fn for_area_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
         let entry = area_id
             .and_then(|id| SessionRegistry::lookup(cx, id))
             .unwrap_or_default();
-        Self::with_entry(window, cx, entry)
+        Self::with_entry_in_area(window, cx, entry, area)
     }
 
     /// Diff 面板视图实体（会话已连接时；测试与 bench 泵共用）。
@@ -672,6 +1034,8 @@ impl Render for DiffPanel {
 pub struct StatusPanel {
     focus: FocusHandle,
     view: Option<StatusView>,
+    /// 所属 DockArea 弱引用（文件行内「Blame」/「文件历史」入口用）。
+    pub(crate) area: Option<WeakEntity<DockArea>>,
     /// 无会话时的占位说明（注册表未命中 / 仓库打开失败的透出）。
     placeholder: SharedString,
 }
@@ -682,6 +1046,7 @@ impl StatusPanel {
         Self {
             focus: cx.focus_handle(),
             view: None,
+            area: None,
             placeholder: SharedString::from("Status：未连接仓库会话（#20）"),
         }
     }
@@ -710,23 +1075,44 @@ impl StatusPanel {
         cx: &mut Context<Self>,
         area_id: Option<EntityId>,
     ) -> Self {
+        Self::for_area_in_area(window, cx, area_id, None)
+    }
+
+    /// 面板构建入口（带所属 DockArea 弱引用；默认装配 / 恢复 builder 用）。
+    pub fn for_area_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
         let entry = area_id
             .and_then(|id| SessionRegistry::lookup(cx, id))
             .unwrap_or_default();
-        Self::with_entry(window, cx, entry)
+        Self::with_entry_in_area(window, cx, entry, area)
     }
 
     fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+        Self::with_entry_in_area(window, cx, entry, None)
+    }
+
+    fn with_entry_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        entry: SessionEntry,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
         let focus = cx.focus_handle();
         match entry.session {
             Some(session) => Self {
                 focus,
                 view: Some(StatusView::new(session, window, cx)),
+                area,
                 placeholder: SharedString::from(""),
             },
             None => Self {
                 focus,
                 view: None,
+                area,
                 placeholder: SharedString::from(
                     entry
                         .error
@@ -1058,6 +1444,464 @@ impl Render for ConflictPanel {
 }
 
 // ---------------------------------------------------------------------------
+// Blame（底 dock 标签；#117 / #35 UI 部分：逐行归属虚拟列表 + hover + 跳转）
+// ---------------------------------------------------------------------------
+
+/// 底部 Blame 面板（issue #117）。面板名冻结为 `BlamePanel`（持久化契约）；
+/// 内容实现见 [`BlameView`]（虚拟列表逐行 行号/短 oid/作者/时间/代码 +
+/// tooltip 摘要 + 点击行跳转 commit + 取消旧任务 + 大文件虚拟滚动）。
+pub struct BlamePanel {
+    focus: FocusHandle,
+    view: Option<BlameView>,
+    /// 所属 DockArea 弱引用（行点击后切到 Commit Graph / Diff 标签）。
+    pub(crate) area: Option<WeakEntity<DockArea>>,
+    /// 无会话时的占位说明。
+    placeholder: SharedString,
+}
+
+impl BlamePanel {
+    /// 无仓库上下文的构建（测试用）：占位提示。
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            view: None,
+            area: None,
+            placeholder: SharedString::from("Blame：未连接仓库会话（#117）"),
+        }
+    }
+
+    /// 以显式会话构建（测试注入 / 特殊装配路径用）。
+    pub fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: std::sync::Arc<CommitGraphSession>,
+    ) -> Self {
+        Self::with_entry(
+            window,
+            cx,
+            SessionEntry {
+                session: Some(session),
+                error: None,
+                diff: None,
+            },
+        )
+    }
+
+    /// 以显式条目 + 所属 DockArea 构建（文件列表行内入口用）。
+    pub fn with_entry_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        entry: SessionEntry,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        match entry.session {
+            Some(session) => {
+                let view = BlameView::new(session, entry.diff, window, cx);
+                spawn_blame_pump(window, cx);
+                Self {
+                    focus,
+                    view: Some(view),
+                    area,
+                    placeholder: SharedString::from(""),
+                }
+            }
+            None => Self {
+                focus,
+                view: None,
+                area,
+                placeholder: SharedString::from(
+                    entry
+                        .error
+                        .unwrap_or_else(|| "Blame：未连接仓库会话（#117）".to_string()),
+                ),
+            },
+        }
+    }
+
+    /// 以显式条目构建（测试注入）。
+    pub fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+        Self::with_entry_in_area(window, cx, entry, None)
+    }
+
+    /// 面板构建入口：按 DockArea EntityId 取该标签的会话与 Diff 桥。
+    pub fn for_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+    ) -> Self {
+        Self::for_area_in_area(window, cx, area_id, None)
+    }
+
+    /// 面板构建入口（带所属 DockArea 弱引用）。
+    pub fn for_area_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry_in_area(window, cx, entry, area)
+    }
+
+    /// Blame 视图（会话已连接时）。
+    pub fn blame_view(&self) -> Option<&BlameView> {
+        self.view.as_ref()
+    }
+
+    /// Blame 视图（可变；测试与泵共用）。
+    pub fn blame_view_mut(&mut self) -> Option<&mut BlameView> {
+        self.view.as_mut()
+    }
+
+    /// 设置目标文件（可选 revision）。
+    pub fn set_target(
+        &mut self,
+        path: impl Into<String>,
+        rev: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.view.as_mut() {
+            view.set_target(path, rev, cx);
+        }
+    }
+
+    /// 刷新当前目标。
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.view.as_mut() {
+            view.refresh(cx);
+        }
+    }
+
+    /// 行点击（虚拟列表回调委托）：选中并跳转 commit。
+    pub fn on_blame_row_clicked(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some(view) = self.view.as_mut() {
+            view.on_blame_row_clicked(row, cx);
+        }
+    }
+
+    /// 泵入口（测试手动驱动同一入口）。
+    pub fn poll_once(&mut self, cx: &mut Context<Self>) -> bool {
+        self.view
+            .as_mut()
+            .map(|view| view.poll_once(cx))
+            .unwrap_or(false)
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|view| matches!(view.state(), crate::blame_view::BlameLoadState::Loading))
+    }
+}
+
+impl BasePanel for BlamePanel {
+    fn panel_name(&self) -> &'static str {
+        BLAME_PANEL
+    }
+}
+
+impl DockPanel for BlamePanel {
+    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match self.view.as_ref() {
+            Some(view) => match view.path() {
+                Some(path) => SharedString::from(format!("Blame · {path}")),
+                None => SharedString::from("Blame · 未选择文件"),
+            },
+            None => SharedString::from("Blame · 未连接仓库"),
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for BlamePanel {}
+impl Focusable for BlamePanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for BlamePanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        match self.view.as_mut() {
+            Some(view) => view.render(cx),
+            None => v_flex()
+                .size_full()
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from("blame-placeholder")))
+                        .test_support()
+                        .aria_label(self.placeholder.clone())
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(self.placeholder.clone()),
+                ),
+        }
+    }
+}
+
+fn spawn_blame_pump(window: &Window, cx: &mut Context<BlamePanel>) {
+    cx.spawn_in(window, async move |this, cx| {
+        loop {
+            let busy = this.update_in(cx, |panel, window, cx| {
+                let changed = panel.poll_once(cx);
+                if changed {
+                    window.refresh();
+                }
+                panel.is_loading()
+            });
+            let busy = match busy {
+                Ok(busy) => busy,
+                Err(_) => return,
+            };
+            let interval = if busy {
+                BLAME_POLL_LOADING
+            } else {
+                BLAME_POLL_IDLE
+            };
+            cx.background_executor().timer(interval).await;
+        }
+    })
+    .detach();
+}
+
+// ---------------------------------------------------------------------------
+// 文件历史（底 dock 标签；#117 / #36 UI 部分：单文件提交列表 + Diff 联动）
+// ---------------------------------------------------------------------------
+
+/// 底部文件历史面板（issue #117）。面板名冻结为 `FileHistoryPanel`；内容
+/// 实现见 [`FileHistoryView`]（follow rename 默认开 + 状态/rename 标注 +
+/// 点击条目联动 Diff + 取消旧任务）。
+pub struct FileHistoryPanel {
+    focus: FocusHandle,
+    view: Option<FileHistoryView>,
+    pub(crate) area: Option<WeakEntity<DockArea>>,
+    placeholder: SharedString,
+}
+
+impl FileHistoryPanel {
+    /// 无仓库上下文的构建（测试用）：占位提示。
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            view: None,
+            area: None,
+            placeholder: SharedString::from("文件历史：未连接仓库会话（#117）"),
+        }
+    }
+
+    /// 以显式会话构建（测试注入）。
+    pub fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: std::sync::Arc<CommitGraphSession>,
+    ) -> Self {
+        Self::with_entry(
+            window,
+            cx,
+            SessionEntry {
+                session: Some(session),
+                error: None,
+                diff: None,
+            },
+        )
+    }
+
+    /// 以显式条目 + 所属 DockArea 构建。
+    pub fn with_entry_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        entry: SessionEntry,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        match entry.session {
+            Some(session) => {
+                let view = FileHistoryView::new(session, entry.diff, window, cx);
+                spawn_file_history_pump(window, cx);
+                Self {
+                    focus,
+                    view: Some(view),
+                    area,
+                    placeholder: SharedString::from(""),
+                }
+            }
+            None => Self {
+                focus,
+                view: None,
+                area,
+                placeholder: SharedString::from(
+                    entry
+                        .error
+                        .unwrap_or_else(|| "文件历史：未连接仓库会话（#117）".to_string()),
+                ),
+            },
+        }
+    }
+
+    pub fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+        Self::with_entry_in_area(window, cx, entry, None)
+    }
+
+    pub fn for_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+    ) -> Self {
+        Self::for_area_in_area(window, cx, area_id, None)
+    }
+
+    pub fn for_area_in_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+        area: Option<WeakEntity<DockArea>>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry_in_area(window, cx, entry, area)
+    }
+
+    /// 文件历史视图（会话已连接时）。
+    pub fn file_history_view(&self) -> Option<&FileHistoryView> {
+        self.view.as_ref()
+    }
+
+    pub fn file_history_view_mut(&mut self) -> Option<&mut FileHistoryView> {
+        self.view.as_mut()
+    }
+
+    /// 设置目标文件（默认 follow rename 开）。
+    pub fn set_file(&mut self, path: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(view) = self.view.as_mut() {
+            view.set_file(path, cx);
+        }
+    }
+
+    /// 刷新当前目标（保留 follow）。
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.view.as_mut() {
+            view.refresh(cx);
+        }
+    }
+
+    /// 行点击（虚拟列表回调委托）：选中并联动 Diff。
+    pub fn on_row_clicked(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some(view) = self.view.as_mut() {
+            view.on_history_row_clicked(row, cx);
+        }
+    }
+
+    /// 某条历史记录的 Blame 跳转目标 `(area, path, rev)`。
+    pub fn blame_target_for_row(
+        &self,
+        row: usize,
+    ) -> Option<(WeakEntity<DockArea>, String, String)> {
+        let area = self.area.clone()?;
+        let view = self.view.as_ref()?;
+        let (path, rev) = view.blame_target_for_row(row)?;
+        Some((area, path, rev))
+    }
+
+    pub fn poll_once(&mut self, cx: &mut Context<Self>) -> bool {
+        self.view
+            .as_mut()
+            .map(|view| view.poll_once(cx))
+            .unwrap_or(false)
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.view.as_ref().is_some_and(|view| {
+            matches!(
+                view.state(),
+                crate::file_history_view::FileHistoryLoadState::Loading
+            )
+        })
+    }
+}
+
+impl BasePanel for FileHistoryPanel {
+    fn panel_name(&self) -> &'static str {
+        FILE_HISTORY_PANEL
+    }
+}
+
+impl DockPanel for FileHistoryPanel {
+    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match self.view.as_ref() {
+            Some(view) => match view.path() {
+                Some(path) => SharedString::from(format!("文件历史 · {path}")),
+                None => SharedString::from("文件历史 · 未选择文件"),
+            },
+            None => SharedString::from("文件历史 · 未连接仓库"),
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for FileHistoryPanel {}
+impl Focusable for FileHistoryPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for FileHistoryPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        match self.view.as_mut() {
+            Some(view) => view.render(cx),
+            None => v_flex()
+                .size_full()
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(
+                            "file-history-placeholder",
+                        )))
+                        .test_support()
+                        .aria_label(self.placeholder.clone())
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(self.placeholder.clone()),
+                ),
+        }
+    }
+}
+
+fn spawn_file_history_pump(window: &Window, cx: &mut Context<FileHistoryPanel>) {
+    cx.spawn_in(window, async move |this, cx| {
+        loop {
+            let busy = this.update_in(cx, |panel, window, cx| {
+                let changed = panel.poll_once(cx);
+                if changed {
+                    window.refresh();
+                }
+                panel.is_loading()
+            });
+            let busy = match busy {
+                Ok(busy) => busy,
+                Err(_) => return,
+            };
+            let interval = if busy {
+                FILE_HISTORY_POLL_LOADING
+            } else {
+                FILE_HISTORY_POLL_IDLE
+            };
+            cx.background_executor().timer(interval).await;
+        }
+    })
+    .detach();
+}
+
+// ---------------------------------------------------------------------------
 // 默认布局
 // ---------------------------------------------------------------------------
 
@@ -1079,6 +1923,7 @@ pub fn install_default_layout(
     let commits_entity = cx.new(|cx| {
         CommitListPanel::for_area_in_area(window, cx, Some(area_id), Some(area_weak.clone()))
     });
+    CommitListPanelRegistry::attach(cx, area_id, commits_entity.downgrade());
     let pr_entity =
         cx.new(|cx| PullRequestPanel::for_area(window, cx, Some(area_id), Some(area_weak.clone())));
     PrPanelRegistry::attach(cx, area_id, pr_entity.entity_id());
@@ -1089,8 +1934,15 @@ pub fn install_default_layout(
     let repo_list_id = repo_list.panel_id(cx);
     let commits = panel_handle(commits_entity);
     let pr = panel_handle(pr_entity);
-    let diff = panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, Some(area_id))));
-    let status = panel_handle(cx.new(|cx| StatusPanel::for_area(window, cx, Some(area_id))));
+    let diff_entity = cx
+        .new(|cx| DiffPanel::for_area_in_area(window, cx, Some(area_id), Some(area_weak.clone())));
+    DiffPanelRegistry::attach(cx, area_id, diff_entity.downgrade());
+    let diff = panel_handle(diff_entity);
+    let status_entity = cx.new(|cx| {
+        StatusPanel::for_area_in_area(window, cx, Some(area_id), Some(area_weak.clone()))
+    });
+    StatusPanelRegistry::attach(cx, area_id, status_entity.downgrade());
+    let status = panel_handle(status_entity);
     let commit = panel_handle(cx.new(|cx| CommitPanel::for_area(window, cx, Some(area_id))));
     let conflict_entity = cx.new(|cx| ConflictPanel::for_area(window, cx, Some(area_id)));
     ConflictPanelRegistry::attach(cx, area_id, conflict_entity.downgrade());
@@ -1153,6 +2005,11 @@ pub fn install_default_layout(
         area.set_dock_size(DockPlacement::Bottom, px(620.0), window, cx);
         area.select_panel(batch_id, window, cx);
     }
+    // Blame/文件历史演示/截图模式：展开底 dock 高度（面板随后由
+    // WorkbenchView::new 按 BlameDemoRun 打开）。
+    if cx.has_global::<BlameDemoRun>() {
+        area.set_dock_size(DockPlacement::Bottom, px(460.0), window, cx);
+    }
 }
 
 /// 注册五个面板的恢复 builder。必须在任何 `DockArea::load` 之前调用
@@ -1179,9 +2036,12 @@ pub fn register_workbench_panels(cx: &mut App) {
         // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。
         let area_weak = _ctx.dock_area();
         let area_id = area_weak.upgrade().map(|area| area.entity_id());
-        panel_handle(
-            cx.new(|cx| CommitListPanel::for_area_in_area(window, cx, area_id, Some(area_weak))),
-        )
+        let entity =
+            cx.new(|cx| CommitListPanel::for_area_in_area(window, cx, area_id, Some(area_weak)));
+        if let Some(area_id) = area_id {
+            CommitListPanelRegistry::attach(cx, area_id, entity.downgrade());
+        }
+        panel_handle(entity)
     });
     register_panel(cx, PR_PANEL, |ctx, window, cx| {
         let area_weak = ctx.dock_area();
@@ -1194,12 +2054,23 @@ pub fn register_workbench_panels(cx: &mut App) {
     });
     register_panel(cx, DIFF_PANEL, |_ctx, window, cx| {
         // 布局恢复路径：经 PanelBuildContext 拿到所属 DockArea，再查注册表。
-        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
-        panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, area_id)))
+        let area_weak = _ctx.dock_area();
+        let area_id = area_weak.upgrade().map(|area| area.entity_id());
+        let entity = cx.new(|cx| DiffPanel::for_area_in_area(window, cx, area_id, Some(area_weak)));
+        if let Some(area_id) = area_id {
+            DiffPanelRegistry::attach(cx, area_id, entity.downgrade());
+        }
+        panel_handle(entity)
     });
     register_panel(cx, STATUS_PANEL, |_ctx, window, cx| {
-        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
-        panel_handle(cx.new(|cx| StatusPanel::for_area(window, cx, area_id)))
+        let area_weak = _ctx.dock_area();
+        let area_id = area_weak.upgrade().map(|area| area.entity_id());
+        let entity =
+            cx.new(|cx| StatusPanel::for_area_in_area(window, cx, area_id, Some(area_weak)));
+        if let Some(area_id) = area_id {
+            StatusPanelRegistry::attach(cx, area_id, entity.downgrade());
+        }
+        panel_handle(entity)
     });
     register_panel(cx, COMMIT_PANEL, |_ctx, window, cx| {
         let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
@@ -1219,6 +2090,26 @@ pub fn register_workbench_panels(cx: &mut App) {
         let entity = cx.new(|cx| BatchPanel::for_area(window, cx, area_id, Some(area_weak)));
         if let Some(area_id) = area_id {
             BatchPanelRegistry::attach(cx, area_id, entity.downgrade());
+        }
+        panel_handle(entity)
+    });
+    register_panel(cx, BLAME_PANEL, |ctx, window, cx| {
+        let area_weak = ctx.dock_area();
+        let area_id = area_weak.upgrade().map(|area| area.entity_id());
+        let entity =
+            cx.new(|cx| BlamePanel::for_area_in_area(window, cx, area_id, Some(area_weak)));
+        if let Some(area_id) = area_id {
+            BlamePanelRegistry::attach(cx, area_id, entity.downgrade());
+        }
+        panel_handle(entity)
+    });
+    register_panel(cx, FILE_HISTORY_PANEL, |ctx, window, cx| {
+        let area_weak = ctx.dock_area();
+        let area_id = area_weak.upgrade().map(|area| area.entity_id());
+        let entity =
+            cx.new(|cx| FileHistoryPanel::for_area_in_area(window, cx, area_id, Some(area_weak)));
+        if let Some(area_id) = area_id {
+            FileHistoryPanelRegistry::attach(cx, area_id, entity.downgrade());
         }
         panel_handle(entity)
     });

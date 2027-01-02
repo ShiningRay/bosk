@@ -50,11 +50,13 @@
 //! §4.3 实测教训）。Code Review 以此为门禁。
 
 pub mod batch_ui;
+pub mod blame_view;
 pub mod columns;
 pub mod commit_graph;
 pub mod commit_panel;
 pub mod conflict_panel;
 pub mod diff_view;
+pub mod file_history_view;
 pub mod github_pr;
 pub mod identity_ui;
 pub mod my_work;
@@ -77,6 +79,10 @@ pub use batch_ui::{
     PrecheckDisplayRow, ResultDisplayRow, batch_repo_display, commands_for_decision, conflict_kind,
     default_csv_path, dirty_policy_label, issue_policy_label, operation_display,
 };
+pub use blame_view::{
+    BLAME_POLL_IDLE, BLAME_POLL_LOADING, BLAME_ROW_HEIGHT, BlameLoadState, BlameRows, BlameView,
+    blame_tooltip_text, is_zero_oid, short_oid,
+};
 pub use columns::{
     AddColumnResult, COLUMN_RESIZE_HANDLE_WIDTH, ColumnEntry, ColumnLoadEvent, ColumnLoadKind,
     ColumnLoadStats, ColumnModel, ColumnProject, ColumnScheduler, ColumnTier, ColumnsOptions,
@@ -86,8 +92,9 @@ pub use columns::{
     load_restored_columns_mode, projects_file,
 };
 pub use commit_graph::{
-    BenchRun, COMMIT_GRAPH_WINDOW, CommitGraphRows, CommitGraphSession, GraphModel, GraphShared,
-    JumpHub, JumpRequest, RefRow, RefsHub, RefsSnapshot, SessionEntry, SessionRegistry,
+    BenchRun, COMMIT_GRAPH_WINDOW, CommitFocusHub, CommitFocusRequest, CommitGraphRows,
+    CommitGraphSession, GraphModel, GraphShared, JumpHub, JumpRequest, RefRow, RefsHub,
+    RefsSnapshot, SessionEntry, SessionRegistry,
 };
 pub use commit_panel::{
     COMMIT_STAGED_ROW_HEIGHT, CommitDraft, CommitDraftStore, CommitFailureKind, CommitView,
@@ -102,6 +109,11 @@ pub use diff_view::{
     DIFF_DEGRADE_MAX_BYTES, DIFF_DEGRADE_MAX_LINE_LEN, DIFF_PUMP_INTERVAL, DiffBenchRun,
     DiffBridge, DiffPanelView, FileListPayload, FileMeta, GitRunError, PatchAnalysis, PatchContent,
     PatchPayload, SelectionHub, analyze_core_patch, parse_numstat_z, run_git_bounded,
+};
+pub use file_history_view::{
+    FILE_HISTORY_POLL_IDLE, FILE_HISTORY_POLL_LOADING, FILE_HISTORY_ROW_HEIGHT, FOLLOW_OFF_NOTICE,
+    FileHistoryLoadState, FileHistoryRows, FileHistoryView, file_status_label,
+    history_commit_tooltip, rename_annotation,
 };
 pub use github_pr::{
     DetectedRepo, GitHubPrApi, GitHubRemote, GitRemoteEntry, NOTIFICATION_MAX_EVENTS,
@@ -122,10 +134,14 @@ pub use my_work::{
     MyWorkOptions, MyWorkPhase, MyWorkSnapshot,
 };
 pub use panels::{
-    BatchPanelRegistry, COMMIT_PANEL, CONFLICT_PANEL, CommitListPanel, CommitPanel, ConflictPanel,
-    ConflictPanelRegistry, DiffPanel, PR_PANEL, PrPanelRegistry, PullRequestPanel,
-    RepoListPanelRegistry, SidebarPanel, StatusPanel, activate_conflict_panel, activate_pr_panel,
-    install_default_layout, register_workbench_panels,
+    BLAME_PANEL, BatchPanelRegistry, BlameDemoRun, BlamePanel, BlamePanelRegistry, COMMIT_PANEL,
+    CONFLICT_PANEL, CommitListPanel, CommitListPanelRegistry, CommitPanel, ConflictPanel,
+    ConflictPanelRegistry, DiffPanel, DiffPanelRegistry, FILE_HISTORY_PANEL, FileHistoryPanel,
+    FileHistoryPanelRegistry, PR_PANEL, PrPanelRegistry, PullRequestPanel, RepoListPanelRegistry,
+    SidebarPanel, StatusPanel, StatusPanelRegistry, activate_commit_graph_panel,
+    activate_conflict_panel, activate_diff_panel, activate_pr_panel, install_default_layout,
+    open_blame_panel_for_area, open_file_history_panel_for_area, register_workbench_panels,
+    trigger_commit_jump,
 };
 pub use pr_ops::{
     PrCheckoutError, PrCheckoutOptions, PrCheckoutOutcome, default_pr_worktree_path,
