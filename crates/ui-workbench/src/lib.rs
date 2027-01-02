@@ -24,6 +24,11 @@
 //!   GPUI Kit `DiffConflict` 三方可视化（rebase 语义标签）+ 逐 hunk
 //!   Ours/Theirs/Both/Manual 选择 + 显式写入/标记已解决/Continue/Abort；
 //!   Quick Sync 冲突状态关联）
+//! - #133 AI 冲突合并 UI → 冲突面板逐 hunk / 全部「AI 解决」（[`ai_conflict`]：
+//!   每仓库+provider 同意对话框（精确 N 行提示）、resolution+理由+置信度展示、
+//!   逐 hunk Accept/Reject/手改，Accept 仅映射 `HunkChoice` 仍走显式 apply/stage/
+//!   Continue，schema 回退仅展示冲突；[`ai_settings`] Preferences「AI」页：BYOK
+//!   provider / API key 只进 OS keychain / 脱敏规则 / 同意管理 + 平凡冲突审核队列）
 //! - #105 提交签名 → Preferences [`signing_ui::signing_page`]（Commit Signing
 //!   设置 + plan/apply + GitHub 公钥上传/比对/删除）+ Commit Graph / Diff
 //!   详情签名徽标（本地 `%G?`/verify-commit → Good/Bad/Unknown/Unsigned；
@@ -49,6 +54,8 @@
 //! notify → 重跑视图构建」，非虚拟大列表会把帧率拖到 12fps（plan.md
 //! §4.3 实测教训）。Code Review 以此为门禁。
 
+pub mod ai_conflict;
+pub mod ai_settings;
 pub mod batch_ui;
 pub mod blame_view;
 pub mod columns;
@@ -73,6 +80,19 @@ pub mod status_view;
 pub mod virtual_list;
 pub mod workbench;
 
+pub use ai_conflict::{
+    AiConflictDemoRun, AiConsentPrompt, AiFallbackInfo, AiPanelController, AiRequestScope,
+    AiReviewDecision, HunkAiReview, suggestion_summary_text,
+};
+pub use ai_settings::{
+    AI_CONSENT_FILE_NAME, AiProviderStatus, AiRuntime, AiRuntimeShared, AiTestOverrides,
+    ai_api_key_input_entity, ai_page, ai_runtime_state, ai_text_input_entity, build_redactor,
+    configure_ai_test_overrides, context_options_from_ai_settings, default_key_ref_for_kind,
+    delete_ai_api_key_from_keychain, evaluate_provider_status, grant_conflict_ai_consent,
+    provider_config_from_ai_settings, provider_kind_from_key, revoke_conflict_ai_consent,
+    save_ai_api_key_to_keychain, set_ai_base_url, set_ai_model, set_ai_provider_kind,
+    set_ai_redaction_setting,
+};
 pub use batch_ui::{
     BATCH_EVENT_CALLBACKS_PER_SECOND, BATCH_PANEL, BatchDemoRun, BatchPanel, BatchPhase,
     BatchUiConfig, BatchUiModel, BatchView, ConflictNotice, IssueKind, OperationChoice,
@@ -152,7 +172,10 @@ pub use pr_panel::{
     BranchCleanupRows, CLEANUP_ROW_HEIGHT, PR_FILE_ROW_HEIGHT, PR_ROW_HEIGHT, PrDialogKind,
     PrFileRows, PrListRows, PrViewMode, filter_label,
 };
-pub use preferences::{SettingsGlobal, open_preferences, preferences_pages};
+pub use preferences::{
+    AI_PREFERENCES_PAGE_INDEX, SettingsGlobal, open_preferences, open_preferences_ai,
+    open_preferences_ai_section, preferences_pages,
+};
 pub use repo_list::{
     DEFAULT_STATUS_WORKERS, GroupRow, REPO_LIST_PANEL, REPO_LIST_ROW_HEIGHT, RemoveRepoOutcome,
     RepoEntry, RepoListAutoFocus, RepoListOptions, RepoListPanel, RepoListProjection, RepoListRow,

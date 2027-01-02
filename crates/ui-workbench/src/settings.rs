@@ -12,10 +12,12 @@
 //!
 //! # 安全红线
 //!
-//! 救感值（API key / token / password / secret / credential）绝不写入
+//! 敏感值（API key / token / password / secret / credential）绝不写入
 //! JSON 层：[`SettingsStore::set_user`] / [`set_repo`] 直接拒绝（见
-//! [`is_secret_key`]）；导出路径使用 [`redact_secrets`] 脱敏。keychain
-//! 集成在后续版本落地（见 plan.md §6.2），届时敏感项读写走 OS keychain。
+//! [`is_secret_key`]）；导出路径使用 [`redact_secrets`] 脱敏。API key
+//! 读写经 `ai-resolver::CredentialStore`（生产为 OS keychain，service
+//! `bosk.ai-resolver`），设置 JSON 最多只存非机密的 keychain 引用名
+//! （`ai.key_ref`）与 provider 元数据。
 //!
 //! # git config 兼容项
 //!
@@ -118,6 +120,20 @@ pub mod keys {
     // Identities（issue #92 / docs/plan.md §10.16）：显式「同步到 git config」
     // 开关；默认 false（未写入键即关闭），关闭时绝不写任何 git config。
     pub const IDENTITY_SYNC_ENABLED: &str = "identity.sync_enabled";
+
+    // AI 冲突合并（issue #133 / docs/plan.md §10.6）：只存 provider 元数据、
+    // 非机密 keychain 引用名（key_ref）与脱敏规则开关，绝不存 API key 明文。
+    // 注意：`ai.key_ref` / `redact_*` 最后一段刻意避开 `SECRET_KEY_HINTS`
+    // （`token`/`api_key` 等子串会触发 is_secret_key 拒绝写 JSON）。
+    pub const AI_PROVIDER_KIND: &str = "ai.provider_kind";
+    pub const AI_BASE_URL: &str = "ai.base_url";
+    pub const AI_MODEL: &str = "ai.model";
+    pub const AI_KEY_REF: &str = "ai.key_ref";
+    pub const AI_CONTEXT_LINES: &str = "ai.context_lines";
+    pub const AI_REDACT_BUILTIN_PREFIXES: &str = "ai.redact_builtin_prefixes";
+    pub const AI_REDACT_CUSTOM_PREFIXES: &str = "ai.redact_custom_prefixes";
+    pub const AI_REDACT_BUILTIN_KEYS: &str = "ai.redact_builtin_keys";
+    pub const AI_REDACT_CUSTOM_KEYS: &str = "ai.redact_custom_keys";
 }
 
 /// 允许写入仓库级覆盖层的键（Bosk 专属仓库设置；v1.0 P1 子集）。
@@ -550,6 +566,52 @@ impl Default for SigningSettings {
     }
 }
 
+/// AI 冲突合并分组设置（issue #133 / docs/plan.md §10.6 / §10.13）。
+///
+/// 安全红线：本结构只含非机密配置与 keychain 引用名（`key_ref`）；API key
+/// 明文绝不进入 settings JSON，只经 `ai-resolver::save_api_key` 写入 OS
+/// keychain（`CredentialStore`）。`provider_kind` 默认空串 = 未配置 provider，
+/// 此时冲突面板隐藏全部 AI 功能按钮。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    /// provider 类型：`""`（未配置）/ `openai-compatible` / `openai` / `deepseek` /
+    /// `ollama` / `anthropic`。
+    pub provider_kind: String,
+    /// API base URL（空时取所选 `ProviderKind::default_base_url()`）。
+    pub base_url: String,
+    /// 模型名（非空才可通过 `ProviderConfig::validate`）。
+    pub model: String,
+    /// OS keychain 中的账号引用名（service 固定为 `bosk.ai-resolver`；非明文密钥）。
+    pub key_ref: String,
+    /// 每个冲突 hunk 前后保留的上下文行数（默认 50）。
+    pub context_lines: u32,
+    /// 是否启用默认 token 前缀脱敏规则。
+    pub redact_builtin_prefixes: bool,
+    /// 自定义 token 前缀（逗号 / 空格 / 换行分隔）。
+    pub redact_custom_prefixes: String,
+    /// 是否启用默认敏感键名（password / secret 等）脱敏规则。
+    pub redact_builtin_keys: bool,
+    /// 自定义敏感键名 pattern（逗号 / 空格 / 换行分隔；存的是键名而非值）。
+    pub redact_custom_keys: String,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            provider_kind: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            key_ref: String::new(),
+            context_lines: 50,
+            redact_builtin_prefixes: true,
+            redact_custom_prefixes: String::new(),
+            redact_builtin_keys: true,
+            redact_custom_keys: String::new(),
+        }
+    }
+}
+
 /// 合并后的完整设置视图（分层 resolve 的输出）。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -560,6 +622,7 @@ pub struct Settings {
     pub external: ExternalToolsSettings,
     pub appearance: AppearanceSettings,
     pub accounts: AccountsSettings,
+    pub ai: AiSettings,
 }
 
 // ---------------------------------------------------------------------------

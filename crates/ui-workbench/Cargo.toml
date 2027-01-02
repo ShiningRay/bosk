@@ -68,6 +68,13 @@ workspace-scan = { path = "../workspace-scan" }
 # 依赖，不引入新第三方。
 blame = { path = "../blame" }
 file-history = { path = "../file-history" }
+# AI 冲突合并 UI（issue #133 / docs/plan.md §10.6）：BYOK provider、有界脱敏上下文、
+# 每仓库同意门控、schema 失败回退、SuggestedResolution → HunkChoice 建议映射与
+# 平凡冲突启发式队列全部复用 `ai-resolver` 公开接口（只读使用，不改该 crate）；
+# `ContextOptions::redactor` 的字段类型来自同仓 `crash-reporting::Redactor`，
+# 因此一并声明同仓 path 依赖；不引入任何新第三方 crate。
+ai-resolver = { version = "=0.1.0", path = "../ai-resolver" }
+crash-reporting = { version = "=0.1.0", path = "../crash-reporting" }
 
 # dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
 # 不影响正常构建产物。

@@ -2000,6 +2000,11 @@ pub fn install_default_layout(
         area.set_dock_size(DockPlacement::Bottom, px(460.0), window, cx);
         area.select_panel(conflict_id, window, cx);
     }
+    // AI 冲突合并演示/截图模式：更高的底 dock 以同时容纳同意框/AI 建议卡与三方 Diff。
+    if cx.has_global::<crate::ai_conflict::AiConflictDemoRun>() {
+        area.set_dock_size(DockPlacement::Bottom, px(680.0), window, cx);
+        area.select_panel(conflict_id, window, cx);
+    }
     // 批量演示/截图模式：展开底 dock 并选中批量操作面板。
     if cx.has_global::<BatchDemoRun>() {
         area.set_dock_size(DockPlacement::Bottom, px(620.0), window, cx);

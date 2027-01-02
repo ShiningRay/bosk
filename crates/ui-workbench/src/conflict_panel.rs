@@ -57,6 +57,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ai_resolver::{QueueState, classify_trivial};
 use conflict::{
     AutoMergeSide, ConflictEntry, ConflictState, DEFAULT_MAX_BLOB_BYTES, HunkChoice, MergeSegment,
     OperationKind, ResolvedFile, SideLabels, ThreeWayFile, abort_operation, analyze_three_way,
@@ -74,6 +75,11 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, WeakEntity, Window, div, px, rgb,
 };
 
+use crate::ai_conflict::{
+    AiPanelController, AiRequestScope, AiReviewDecision, queue_item_state_label,
+    suggestion_summary_text,
+};
+use crate::ai_settings::ai_runtime_state;
 use crate::commit_graph::CommitGraphSession;
 use crate::diff_view::AppDiff;
 use crate::panels::ConflictPanel;
@@ -682,6 +688,7 @@ pub struct ConflictView {
     notice: Option<SharedString>,
     error_message: Option<String>,
     last_action: Option<ConflictActionKind>,
+    ai: AiPanelController,
 }
 
 impl ConflictView {
@@ -733,6 +740,7 @@ impl ConflictView {
             window,
             cx,
         );
+        let ai = AiPanelController::new(ai_runtime_state(cx), cx);
         let mut view = Self {
             session,
             repo_path,
@@ -758,6 +766,7 @@ impl ConflictView {
             notice: None,
             error_message: None,
             last_action: None,
+            ai,
         };
         view.spawn_refresh(cx);
         spawn_conflict_pump(window, cx);
@@ -1134,6 +1143,7 @@ impl ConflictView {
         self.loaded = None;
         self.manual_hunk = None;
         self.app_diff.clear(cx);
+        self.ai.clear_file_state();
     }
 
     fn on_diff_event(&mut self, event: &DiffEvent, cx: &mut Context<ConflictPanel>) {
@@ -1181,6 +1191,7 @@ impl ConflictView {
         {
             loaded.choices[hunk_id] = Some(HunkChoice::Manual(text));
             self.recompute_preview();
+            self.ai.note_choice_overridden(hunk_id);
             cx.notify();
         }
     }
@@ -1234,6 +1245,7 @@ impl ConflictView {
         };
         match read_three_way_file_from_entry(&self.repo_path, &entry, DEFAULT_MAX_BLOB_BYTES) {
             Ok(three_way) => {
+                self.ai.clear_file_state();
                 let analysis = analyze_three_way(&three_way);
                 let labels = self.effective_labels();
                 let diff_text = build_diff3_text(&three_way, labels);
@@ -1267,10 +1279,45 @@ impl ConflictView {
                 self.loaded = None;
                 self.manual_hunk = None;
                 self.app_diff.clear(cx);
+                self.ai.clear_file_state();
                 self.error_message = Some(format!("读取三方内容失败：{error}"));
             }
         }
         cx.notify();
+    }
+
+    /// 把 `HunkChoice` 写入内存选择并同步组装预览与 `DiffState`（**绝不写文件、
+    /// 不 stage、不 continue**）。手动编辑框开关由调用方控制。
+    fn apply_hunk_choice_core(
+        &mut self,
+        hunk_id: usize,
+        choice: HunkChoice,
+        cx: &mut Context<ConflictPanel>,
+    ) {
+        let path = match self.loaded.as_ref() {
+            Some(loaded) if hunk_id < loaded.hunks.len() && hunk_id < loaded.choices.len() => {
+                loaded.entry.path.clone()
+            }
+            _ => return,
+        };
+        if let Some(loaded) = self.loaded.as_mut()
+            && let Some(slot) = loaded.choices.get_mut(hunk_id)
+        {
+            *slot = Some(choice.clone());
+        }
+        self.recompute_preview();
+        let resolution = match &choice {
+            HunkChoice::Ours => Some(DiffConflictResolution::Current),
+            HunkChoice::Theirs => Some(DiffConflictResolution::Incoming),
+            HunkChoice::BothOursThenTheirs | HunkChoice::BothTheirsThenOurs => {
+                Some(DiffConflictResolution::Both)
+            }
+            HunkChoice::Manual(_) => None,
+        };
+        self.app_diff.entity().update(cx, |state, cx| {
+            state.resolve_conflict(&path, hunk_id, resolution, cx);
+        });
+        self.error_message = None;
     }
 
     /// 为指定 hunk 选择解决方式（`HunkAction::Manual` 进入手动编辑模式）。
@@ -1299,7 +1346,6 @@ impl ConflictView {
         } else {
             String::new()
         };
-        let path = loaded.entry.path.clone();
         let choice = match action {
             HunkAction::Ours => HunkChoice::Ours,
             HunkAction::Theirs => HunkChoice::Theirs,
@@ -1307,10 +1353,8 @@ impl ConflictView {
             HunkAction::BothTheirsThenOurs => HunkChoice::BothTheirsThenOurs,
             HunkAction::Manual => HunkChoice::Manual(manual_default.clone()),
         };
-        if let Some(loaded) = self.loaded.as_mut() {
-            loaded.choices[hunk_id] = Some(choice.clone());
-        }
-        self.recompute_preview();
+        self.apply_hunk_choice_core(hunk_id, choice.clone(), cx);
+        self.ai.note_choice_overridden(hunk_id);
         if matches!(action, HunkAction::Manual) {
             self.manual_hunk = Some(hunk_id);
             self.manual_input.update(cx, |state, cx| {
@@ -1319,18 +1363,6 @@ impl ConflictView {
         } else if self.manual_hunk == Some(hunk_id) {
             self.manual_hunk = None;
         }
-        let resolution = match action {
-            HunkAction::Ours => Some(DiffConflictResolution::Current),
-            HunkAction::Theirs => Some(DiffConflictResolution::Incoming),
-            HunkAction::BothOursThenTheirs | HunkAction::BothTheirsThenOurs => {
-                Some(DiffConflictResolution::Both)
-            }
-            HunkAction::Manual => None,
-        };
-        self.app_diff.entity().update(cx, |state, cx| {
-            state.resolve_conflict(&path, hunk_id, resolution, cx);
-        });
-        self.error_message = None;
         self.notice = Some(SharedString::from(format!(
             "Hunk #{hunk_id} 已选择：{}",
             choice_label(&choice, labels)
@@ -1358,6 +1390,317 @@ impl ConflictView {
         self.manual_input.update(cx, |state, cx| {
             state.set_value(SharedString::from(text), window, cx);
         });
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // AI 冲突合并（issue #133）：建议、同意、Accept / Reject / 手改、平凡队列
+    // -----------------------------------------------------------------------
+
+    /// AI 面板状态控制器（测试读取建议 / 审核状态 / 同意框 / 回退 / 平凡队列）。
+    pub fn ai(&self) -> &AiPanelController {
+        &self.ai
+    }
+
+    /// 当前是否显示 AI 解决按钮（provider 未配置/不可用时为 false）。
+    pub fn ai_buttons_visible(&self) -> bool {
+        self.ai.is_available()
+    }
+
+    /// 为当前选中文件的指定 hunk 请求 AI 建议（仅建议，不写文件不 add）。
+    pub fn request_ai_hunk(&mut self, hunk_id: usize, cx: &mut Context<ConflictPanel>) -> bool {
+        self.ai.refresh_status(cx);
+        if !self.ai.is_available() {
+            return false;
+        }
+        let Some((three_way, file_path, target)) = self.loaded.as_ref().and_then(|loaded| {
+            let target: Vec<_> = loaded
+                .hunks
+                .iter()
+                .filter(|hunk| hunk.id == hunk_id)
+                .cloned()
+                .collect();
+            if target.is_empty() {
+                None
+            } else {
+                Some((loaded.three_way.clone(), loaded.entry.path.clone(), target))
+            }
+        }) else {
+            return false;
+        };
+        let repo_key = self.repo_path.to_string_lossy().into_owned();
+        let ok = self.ai.request_hunks(
+            &repo_key,
+            &file_path,
+            &three_way,
+            target,
+            AiRequestScope::Hunk(hunk_id),
+            cx,
+        );
+        if ok && self.ai.consent_prompt().is_some() {
+            self.notice = Some(SharedString::from(
+                "首次使用 AI 冲突合并需明确同意：确认发送范围后才发送请求",
+            ));
+        }
+        cx.notify();
+        ok
+    }
+
+    /// 为当前选中文件的全部冲突 hunk 请求 AI 建议。
+    pub fn request_ai_all(&mut self, cx: &mut Context<ConflictPanel>) -> bool {
+        self.request_ai_for_hunk_set(false, cx)
+    }
+
+    /// 平凡队列完成后，将剩余（未被队列处理/接受的非平凡）hunk 交 AI 建议。
+    pub fn request_ai_remaining_after_trivial(&mut self, cx: &mut Context<ConflictPanel>) -> bool {
+        self.request_ai_for_hunk_set(true, cx)
+    }
+
+    fn request_ai_for_hunk_set(
+        &mut self,
+        remaining_only: bool,
+        cx: &mut Context<ConflictPanel>,
+    ) -> bool {
+        self.ai.refresh_status(cx);
+        if !self.ai.is_available() {
+            return false;
+        }
+        let Some(loaded) = self.loaded.as_ref() else {
+            return false;
+        };
+        let three_way = loaded.three_way.clone();
+        let all_hunks = loaded.hunks.clone();
+        let file_path = loaded.entry.path.clone();
+        let ids: Vec<usize> = if remaining_only {
+            self.ai.non_trivial_hunks(&all_hunks)
+        } else {
+            all_hunks.iter().map(|hunk| hunk.id).collect()
+        };
+        let target: Vec<_> = all_hunks
+            .into_iter()
+            .filter(|hunk| ids.contains(&hunk.id))
+            .collect();
+        let repo_key = self.repo_path.to_string_lossy().into_owned();
+        let ok = self.ai.request_hunks(
+            &repo_key,
+            &file_path,
+            &three_way,
+            target,
+            AiRequestScope::Hunks(ids),
+            cx,
+        );
+        if ok && self.ai.consent_prompt().is_some() {
+            self.notice = Some(SharedString::from(
+                "首次使用 AI 冲突合并需明确同意：确认发送范围后才发送请求",
+            ));
+        }
+        cx.notify();
+        ok
+    }
+
+    /// 同意对话框「同意」：调用 `ConsentStore` 记录后发送请求。
+    pub fn accept_ai_consent(&mut self, cx: &mut Context<ConflictPanel>) -> bool {
+        let repo_key = self.repo_path.to_string_lossy().into_owned();
+        let three_way = self.loaded.as_ref().map(|loaded| loaded.three_way.clone());
+        let ok = self.ai.accept_consent(&repo_key, three_way, cx);
+        if ok {
+            self.notice = Some(SharedString::from(
+                "已记录本仓库对该 provider 的冲突合并同意，正在请求 AI 建议…",
+            ));
+        }
+        cx.notify();
+        ok
+    }
+
+    /// 同意对话框「取消 / 不同意」：不记录同意，不发任何请求。
+    pub fn cancel_ai_consent(&mut self, cx: &mut Context<ConflictPanel>) -> bool {
+        let ok = self.ai.cancel_consent();
+        if ok {
+            self.notice = Some(SharedString::from(
+                "已取消 AI 请求：未同意，不会向 provider 发送任何内容",
+            ));
+        }
+        cx.notify();
+        ok
+    }
+
+    /// Accept 某 hunk 的 AI 建议：映射 `SuggestedResolution` → `HunkChoice` 填入内存选择。
+    /// **不写文件、不 stage、不 continue**；仍需用户点击「写入工作区」/「标记已解决」与 Continue。
+    pub fn accept_ai_suggestion(
+        &mut self,
+        hunk_id: usize,
+        cx: &mut Context<ConflictPanel>,
+    ) -> bool {
+        let Some(choice) = self.ai.mark_accepted(hunk_id) else {
+            return false;
+        };
+        let labels = self
+            .loaded
+            .as_ref()
+            .map_or(self.labels, |loaded| loaded.labels);
+        self.apply_hunk_choice_core(hunk_id, choice.clone(), cx);
+        self.notice = Some(SharedString::from(format!(
+            "已 Accept AI 建议 Hunk #{hunk_id}（{}）——仅填入选择，未写文件未 git add；需显式点击写入/标记已解决",
+            choice_label(&choice, labels)
+        )));
+        cx.notify();
+        true
+    }
+
+    /// Reject 某 hunk 的 AI 建议：保持原选择与原工作区不变。
+    pub fn reject_ai_suggestion(
+        &mut self,
+        hunk_id: usize,
+        cx: &mut Context<ConflictPanel>,
+    ) -> bool {
+        let ok = self.ai.mark_rejected(hunk_id);
+        if ok {
+            self.notice = Some(SharedString::from(format!(
+                "已 Reject Hunk #{hunk_id} 的 AI 建议（保持原选择不变，未写文件）"
+            )));
+        }
+        cx.notify();
+        ok
+    }
+
+    /// 对某 hunk 的 AI 建议改走手改路径：打开手动编辑框（若建议为 Manual 则用其文本打底）。
+    pub fn edit_ai_suggestion(
+        &mut self,
+        hunk_id: usize,
+        window: &mut Window,
+        cx: &mut Context<ConflictPanel>,
+    ) -> bool {
+        let Some(prefill) = self.ai.mark_manual_edit(hunk_id) else {
+            return false;
+        };
+        let Some(default_text) = self.loaded.as_ref().and_then(|loaded| {
+            loaded
+                .hunks
+                .iter()
+                .find(|hunk| hunk.id == hunk_id)
+                .map(|hunk| default_manual_text(&loaded.three_way, hunk))
+        }) else {
+            return false;
+        };
+        let manual_text = prefill.unwrap_or(default_text);
+        self.apply_hunk_choice_core(hunk_id, HunkChoice::Manual(manual_text.clone()), cx);
+        self.manual_hunk = Some(hunk_id);
+        self.manual_input.update(cx, |state, cx| {
+            state.set_value(SharedString::from(manual_text), window, cx);
+        });
+        self.notice = Some(SharedString::from(format!(
+            "Hunk #{hunk_id} 已进入手改（AI 建议仅作参考；编辑文本后仍需显式写入/暂存）"
+        )));
+        cx.notify();
+        true
+    }
+
+    /// 启动当前文件的「先解决平凡冲突」队列（纯本地启发式，无需 provider，绝不自动应用）。
+    pub fn start_trivial_queue(&mut self, cx: &mut Context<ConflictPanel>) -> usize {
+        let Some((three_way, hunks)) = self
+            .loaded
+            .as_ref()
+            .map(|loaded| (loaded.three_way.clone(), loaded.hunks.clone()))
+        else {
+            return 0;
+        };
+        let count = self.ai.start_trivial_queue(&three_way, &hunks);
+        if count == 0 {
+            self.notice = Some(SharedString::from(
+                "当前文件未识别到平凡冲突（仅空白差异 / import 排序差异）",
+            ));
+        } else {
+            self.notice = Some(SharedString::from(format!(
+                "已分拣出 {count} 个平凡冲突，开始逐项审核（不自动写文件、不自动 add）"
+            )));
+        }
+        cx.notify();
+        count
+    }
+
+    /// 平凡队列当前项「应用建议（仅选择）」：只填 `HunkChoice`，不写盘不 stage。
+    pub fn trivial_accept_current(&mut self, cx: &mut Context<ConflictPanel>) -> bool {
+        match self.ai.trivial_accept() {
+            Ok(Some((hunk_id, choice))) => {
+                self.apply_hunk_choice_core(hunk_id, choice, cx);
+                let completed = self
+                    .ai
+                    .trivial_queue()
+                    .is_some_and(|queue| queue.state() == QueueState::Completed);
+                self.notice = Some(SharedString::from(if completed {
+                    format!(
+                        "平凡冲突 Hunk #{hunk_id} 已填入选择（未写文件未 add）；队列已完成，请显式写入/标记已解决"
+                    )
+                } else {
+                    format!(
+                        "平凡冲突 Hunk #{hunk_id} 已填入选择（仅内存，未写文件未 add）；继续审核下一项"
+                    )
+                }));
+                cx.notify();
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// 平凡队列当前项「跳过」：保持该 hunk 原选择不变并推进游标。
+    pub fn trivial_skip_current(&mut self, cx: &mut Context<ConflictPanel>) -> bool {
+        match self.ai.trivial_skip() {
+            Ok(Some(hunk_id)) => {
+                self.notice = Some(SharedString::from(format!(
+                    "已跳过平凡冲突 Hunk #{hunk_id}（保持原选择与冲突标记不变）"
+                )));
+                cx.notify();
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn trivial_pause_queue(&mut self, cx: &mut Context<ConflictPanel>) -> bool {
+        match self.ai.trivial_pause() {
+            Ok(()) => {
+                self.notice = Some(SharedString::from(
+                    "平凡冲突队列已暂停（当前项保留，可点击「继续」恢复）",
+                ));
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn trivial_resume_queue(&mut self, cx: &mut Context<ConflictPanel>) -> bool {
+        match self.ai.trivial_resume() {
+            Ok(()) => {
+                self.notice = Some(SharedString::from("已继续平凡冲突审核队列"));
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn close_trivial_queue(&mut self, cx: &mut Context<ConflictPanel>) {
+        self.ai.close_trivial_queue();
         cx.notify();
     }
 
@@ -1586,15 +1929,72 @@ impl ConflictView {
         cx: &mut Context<ConflictPanel>,
     ) -> bool {
         let mut changed = false;
+        self.ai.refresh_status(cx);
         changed |= self.poll_refresh(window, cx);
         changed |= self.poll_action(cx);
+        let current_path = self.selected_path().map(str::to_string);
+        let hunk_ids: Vec<usize> = self.conflict_hunks().iter().map(|hunk| hunk.id).collect();
+        changed |= self.ai.poll(current_path.as_deref(), &hunk_ids);
         if !self.refreshing
             && !self.acting
             && self.last_refresh_started.elapsed() >= CONFLICT_AUTO_REFRESH
         {
             self.spawn_refresh(cx);
         }
+        self.tick_ai_demo(cx);
         changed
+    }
+
+    /// `--ai-conflict-demo` 截图脚本推进（生产未设置 `AiConflictDemoRun` Global，直接返回）。
+    fn tick_ai_demo(&mut self, cx: &mut Context<ConflictPanel>) {
+        if !cx.has_global::<crate::ai_conflict::AiConflictDemoRun>() {
+            return;
+        }
+        let (scene, stage) = {
+            let demo = cx.global::<crate::ai_conflict::AiConflictDemoRun>();
+            (demo.scene.clone(), demo.stage)
+        };
+        match (scene.as_str(), stage) {
+            ("consent", 0) => {
+                if self.loaded.is_some() && self.ai.is_available() && self.request_ai_all(cx) {
+                    cx.global_mut::<crate::ai_conflict::AiConflictDemoRun>()
+                        .stage = 1;
+                }
+            }
+            ("suggestions", 0) => {
+                if self.loaded.is_some() && self.ai.is_available() {
+                    let repo_key = self.repo_path.to_string_lossy().into_owned();
+                    let provider_id = self.ai.status().provider_id.clone();
+                    if crate::ai_settings::grant_conflict_ai_consent(&repo_key, &provider_id, cx)
+                        .is_ok()
+                        && self.request_ai_all(cx)
+                    {
+                        cx.global_mut::<crate::ai_conflict::AiConflictDemoRun>()
+                            .stage = 1;
+                    }
+                }
+            }
+            ("suggestions", 1) => {
+                if !self.ai.is_loading()
+                    && let Some(first_id) = self
+                        .ai
+                        .suggestions()
+                        .first()
+                        .map(|review| review.suggestion.hunk_id)
+                {
+                    self.accept_ai_suggestion(first_id, cx);
+                    cx.global_mut::<crate::ai_conflict::AiConflictDemoRun>()
+                        .stage = 2;
+                }
+            }
+            ("trivial", 0) => {
+                if self.loaded.is_some() && self.start_trivial_queue(cx) > 0 {
+                    cx.global_mut::<crate::ai_conflict::AiConflictDemoRun>()
+                        .stage = 1;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn empty_hint(&self) -> String {
@@ -1618,6 +2018,7 @@ impl ConflictView {
 
     /// 渲染冲突面板内容（工具栏 + 状态/错误 + 文件列表 | 三方可视化 + 逐 hunk + 预览）。
     pub fn render(&mut self, cx: &mut Context<ConflictPanel>) -> AnyElement {
+        self.ai.refresh_status(cx);
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
@@ -1631,6 +2032,9 @@ impl ConflictView {
         let acting = self.acting;
         let labels = self.labels;
         let mode_label = self.app_diff.mode_label();
+        let ai_available = self.ai.is_available();
+        let ai_loading = self.ai.is_loading();
+        let consent_open = self.ai.consent_prompt().is_some();
 
         let toolbar = h_flex()
             .w_full()
@@ -1757,6 +2161,284 @@ impl ConflictView {
                     .child(SharedString::from(quick_sync)),
             );
         }
+        // AI 首次使用同意对话框（未配置 provider 时不可能出现；未点击同意前绝不发请求）。
+        if let Some(prompt) = self.ai.consent_prompt().cloned() {
+            let summary_text = prompt.summary.clone();
+            let detail_text = format!(
+                "仓库：{} · provider_id={} · 文件={} · hunks={:?} · 脱敏替换={} · 上下文截断={} · 用途=conflict_resolution（与提交信息用途隔离）。同意后写入本地同意记录；返回仅为建议，绝不自动 add/continue/commit。",
+                prompt.repo_key,
+                prompt.provider_id,
+                prompt.file_path,
+                prompt.hunk_ids,
+                prompt.redaction_applied,
+                prompt.truncated,
+            );
+            info = info.child(
+                v_flex()
+                    .id(ElementId::Name("conflict-ai-consent-dialog".into()))
+                    .test_support()
+                    .aria_label(format!("AI 同意对话框 · {summary_text}"))
+                    .w_full()
+                    .flex_none()
+                    .p_2()
+                    .rounded_sm()
+                    .border_2()
+                    .border_color(blue)
+                    .bg(rgb(0x162033))
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xdde6f0))
+                            .child("AI 冲突合并 · 首次使用同意确认（每仓库 + provider）"),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name("conflict-ai-consent-lines".into()))
+                            .test_support()
+                            .aria_label(summary_text.clone())
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x9cc3ff))
+                            .child(SharedString::from(summary_text)),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name("conflict-ai-consent-detail".into()))
+                            .test_support()
+                            .aria_label(detail_text.clone())
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xb8c4d4))
+                            .whitespace_normal()
+                            .child(SharedString::from(detail_text)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(chip(
+                                "conflict-ai-consent-accept",
+                                "同意并发送",
+                                false,
+                                !acting,
+                                ChipTone::Primary,
+                                cx,
+                                |this, _window, cx| {
+                                    if let Some(view) = this.conflict_view_mut() {
+                                        view.accept_ai_consent(cx);
+                                    }
+                                },
+                            ))
+                            .child(chip(
+                                "conflict-ai-consent-cancel",
+                                "取消（不发送）",
+                                false,
+                                !acting,
+                                ChipTone::Danger,
+                                cx,
+                                |this, _window, cx| {
+                                    if let Some(view) = this.conflict_view_mut() {
+                                        view.cancel_ai_consent(cx);
+                                    }
+                                },
+                            )),
+                    ),
+            );
+        }
+
+        // 平凡冲突启发式审核队列（支持审核/应用选择/跳过/暂停/继续，不自动应用）。
+        if let Some(queue) = self.ai.trivial_queue() {
+            let state = queue.state();
+            let status_line = format!(
+                "平凡冲突队列 · 状态 {} · 已处理 {}/{} · 剩余 {}",
+                state.label(),
+                queue.cursor(),
+                queue.items().len(),
+                queue.remaining()
+            );
+            let current_item = queue.current().map(|cur| {
+                let text = format!(
+                    "当前项 hunk #{} · {} · {} · 建议：{}",
+                    cur.hunk_id,
+                    cur.kind.label(),
+                    cur.summary,
+                    choice_label(&cur.suggested_choice, labels)
+                );
+                (cur.hunk_id, text)
+            });
+            let item_rows: Vec<(usize, String)> = queue
+                .items()
+                .iter()
+                .take(100)
+                .enumerate()
+                .map(|(ix, item)| {
+                    (
+                        ix,
+                        format!(
+                            "hunk #{} · {} · {} · {}",
+                            item.conflict.hunk_id,
+                            item.conflict.kind.label(),
+                            queue_item_state_label(item.state),
+                            item.conflict.summary
+                        ),
+                    )
+                })
+                .collect();
+            let more_items = queue.items().len().saturating_sub(item_rows.len());
+            let non_trivial_remaining = self.ai.non_trivial_hunks(self.conflict_hunks());
+            let running = state == QueueState::Running;
+            let completed = state == QueueState::Completed;
+
+            let mut box_el = v_flex()
+                .id(ElementId::Name("conflict-trivial-panel".into()))
+                .test_support()
+                .aria_label(status_line.clone())
+                .w_full()
+                .flex_none()
+                .p_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(blue)
+                .bg(rgb(0x141c2b))
+                .gap_1()
+                .child(
+                    div()
+                        .id(ElementId::Name("conflict-trivial-status".into()))
+                        .test_support()
+                        .aria_label(status_line.clone())
+                        .text_size(px(11.0))
+                        .text_color(rgb(0x9cc3ff))
+                        .child(SharedString::from(status_line)),
+                );
+            if let Some((_cur_id, text)) = current_item {
+                box_el = box_el.child(
+                    div()
+                        .id(ElementId::Name("conflict-trivial-current".into()))
+                        .test_support()
+                        .aria_label(text.clone())
+                        .text_size(px(11.0))
+                        .text_color(rgb(0xdde6f0))
+                        .whitespace_normal()
+                        .child(SharedString::from(text)),
+                );
+            }
+            let mut controls = h_flex().gap_2().flex_wrap().items_center().child(chip(
+                "conflict-trivial-accept",
+                "应用此项（仅选择）",
+                false,
+                running,
+                ChipTone::Primary,
+                cx,
+                |this, _window, cx| {
+                    if let Some(view) = this.conflict_view_mut() {
+                        view.trivial_accept_current(cx);
+                    }
+                },
+            ));
+            controls = controls.child(chip(
+                "conflict-trivial-skip",
+                "跳过",
+                false,
+                running,
+                ChipTone::Normal,
+                cx,
+                |this, _window, cx| {
+                    if let Some(view) = this.conflict_view_mut() {
+                        view.trivial_skip_current(cx);
+                    }
+                },
+            ));
+            if running {
+                controls = controls.child(chip(
+                    "conflict-trivial-pause",
+                    "暂停",
+                    false,
+                    true,
+                    ChipTone::Normal,
+                    cx,
+                    |this, _window, cx| {
+                        if let Some(view) = this.conflict_view_mut() {
+                            view.trivial_pause_queue(cx);
+                        }
+                    },
+                ));
+            }
+            if state == QueueState::Paused {
+                controls = controls.child(chip(
+                    "conflict-trivial-resume",
+                    "继续",
+                    false,
+                    true,
+                    ChipTone::Primary,
+                    cx,
+                    |this, _window, cx| {
+                        if let Some(view) = this.conflict_view_mut() {
+                            view.trivial_resume_queue(cx);
+                        }
+                    },
+                ));
+            }
+            if completed && ai_available && !non_trivial_remaining.is_empty() {
+                controls = controls.child(chip(
+                    "conflict-trivial-ai-remaining",
+                    format!("剩余 {} 个非平凡 hunk 交 AI", non_trivial_remaining.len()),
+                    false,
+                    !ai_loading && !consent_open,
+                    ChipTone::Primary,
+                    cx,
+                    |this, _window, cx| {
+                        if let Some(view) = this.conflict_view_mut() {
+                            view.request_ai_remaining_after_trivial(cx);
+                        }
+                    },
+                ));
+            }
+            controls = controls.child(chip(
+                "conflict-trivial-close",
+                "关闭队列",
+                false,
+                true,
+                ChipTone::Normal,
+                cx,
+                |this, _window, cx| {
+                    if let Some(view) = this.conflict_view_mut() {
+                        view.close_trivial_queue(cx);
+                    }
+                },
+            ));
+            box_el = box_el.child(controls);
+
+            let mut list_box = v_flex()
+                .id(ElementId::Name("conflict-trivial-items-list".into()))
+                .test_support()
+                .w_full()
+                .max_h(px(96.0))
+                .overflow_y_scroll()
+                .gap_0p5();
+            for (ix, text) in item_rows {
+                list_box = list_box.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "conflict-trivial-item-{ix}"
+                        ))))
+                        .test_support()
+                        .aria_label(text.clone())
+                        .text_size(px(10.0))
+                        .text_color(rgb(0xb8c4d4))
+                        .child(SharedString::from(text)),
+                );
+            }
+            if more_items > 0 {
+                list_box =
+                    list_box.child(div().text_size(px(10.0)).text_color(rgb(0xb8c4d4)).child(
+                        SharedString::from(format!(
+                            "（另有 {more_items} 项，遵守非虚拟列表 ≤100 行上限仅渲染前 100 项）"
+                        )),
+                    ));
+            }
+            box_el = box_el.child(list_box);
+            info = info.child(box_el);
+        }
+
         let side_text = format!(
             "三方标签（git index 语义，不交换）：base = {} · ours(stage 2) = {} · theirs(stage 3) = {}",
             labels.base, labels.ours, labels.theirs
@@ -1772,6 +2454,62 @@ impl ConflictView {
                 .whitespace_normal()
                 .child(SharedString::from(side_text)),
         );
+        if let Some(fallback) = self.ai.fallback() {
+            let text = format!(
+                "AI 已回退为「仅展示冲突」（响应未通过 schema 校验，不产生建议、未写文件）：{} · 发送摘要：{}",
+                fallback.reason, fallback.summary
+            );
+            info = info.child(
+                div()
+                    .id(ElementId::Name("conflict-ai-fallback".into()))
+                    .test_support()
+                    .aria_label(text.clone())
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(0x2a2416))
+                    .border_1()
+                    .border_color(amber)
+                    .text_size(px(11.0))
+                    .text_color(amber)
+                    .whitespace_normal()
+                    .child(SharedString::from(text)),
+            );
+        }
+        if let Some(ai_error) = self.ai.error() {
+            let text = format!("AI 错误（未写文件、未 git add）：{ai_error}");
+            info = info.child(
+                div()
+                    .id(ElementId::Name("conflict-ai-error".into()))
+                    .test_support()
+                    .aria_label(text.clone())
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(0x2a1f1a))
+                    .border_1()
+                    .border_color(rgb(0xef6e5e))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xef6e5e))
+                    .whitespace_normal()
+                    .child(SharedString::from(text)),
+            );
+        }
+        if let Some(ai_summary) = self.ai.summary() {
+            info = info.child(
+                div()
+                    .id(ElementId::Name("conflict-ai-summary".into()))
+                    .test_support()
+                    .aria_label(ai_summary.to_string())
+                    .w_full()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0x2563eb))
+                    .whitespace_normal()
+                    .child(SharedString::from(ai_summary.to_string())),
+            );
+        }
         if let Some(error) = self.error_message.clone() {
             info = info.child(
                 div()
@@ -1929,6 +2667,104 @@ impl ConflictView {
                         },
                     )),
             );
+            let trivial_count = self.loaded.as_ref().map_or(0, |loaded| {
+                loaded
+                    .hunks
+                    .iter()
+                    .filter(|hunk| classify_trivial(&loaded.three_way, hunk).is_some())
+                    .count()
+            });
+            let ai_provider_label = self.ai.status().provider_label.clone();
+            let ai_reason = self
+                .ai
+                .status()
+                .reason
+                .clone()
+                .unwrap_or_else(|| "未配置 provider".to_string());
+            let mut ai_action_row = h_flex()
+                .w_full()
+                .flex_none()
+                .gap_2()
+                .flex_wrap()
+                .items_center();
+            if ai_available {
+                ai_action_row = ai_action_row
+                    .child(chip(
+                        "conflict-ai-resolve-all",
+                        "AI 解决全部",
+                        false,
+                        !acting && !ai_loading && !consent_open && total > 0,
+                        ChipTone::Primary,
+                        cx,
+                        |this, _window, cx| {
+                            if let Some(view) = this.conflict_view_mut() {
+                                view.request_ai_all(cx);
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(muted)
+                            .child(SharedString::from(format!(
+                                "AI provider：{ai_provider_label}（仅给建议；Accept 后仍需手动写入/暂存）"
+                            ))),
+                    );
+            }
+            right = right.child(ai_action_row);
+            right = right.child(
+                h_flex()
+                    .w_full()
+                    .flex_none()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(chip(
+                        "conflict-trivial-open",
+                        format!("先解决平凡冲突 ({trivial_count})"),
+                        false,
+                        !acting && trivial_count > 0,
+                        ChipTone::Normal,
+                        cx,
+                        |this, _window, cx| {
+                            if let Some(view) = this.conflict_view_mut() {
+                                view.start_trivial_queue(cx);
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(muted)
+                            .child("本地启发式（空白 / import 排序），逐 hunk 审核，可暂停/跳过"),
+                    ),
+            );
+            if !ai_available && total > 0 {
+                let hint = format!(
+                    "AI 解决按钮已隐藏（{ai_reason}）——如需使用请到 Preferences → AI 配置 provider（API key 只存 OS keychain）。"
+                );
+                right = right.child(
+                    div()
+                        .id(ElementId::Name("conflict-ai-unconfigured-hint".into()))
+                        .test_support()
+                        .aria_label(hint.clone())
+                        .text_size(px(10.0))
+                        .text_color(muted)
+                        .whitespace_normal()
+                        .child(SharedString::from(hint)),
+                );
+            }
+            if ai_loading {
+                right = right.child(
+                    div()
+                        .id(ElementId::Name("conflict-ai-loading".into()))
+                        .test_support()
+                        .aria_label("AI 正在生成建议…")
+                        .text_size(px(11.0))
+                        .text_color(rgb(0x9cc3ff))
+                        .child("正在请求 AI 建议（temperature=0；结果仅为建议，不会自动写文件）…"),
+                );
+            }
             if let Some(error) = diff_parse_error {
                 right = right.child(
                     div()
@@ -1950,7 +2786,7 @@ impl ConflictView {
                 .test_support()
                 .w_full()
                 .flex_none()
-                .max_h(px(210.0))
+                .max_h(px(300.0))
                 .overflow_y_scroll()
                 .gap_1();
             if total == 0 {
@@ -2115,6 +2951,116 @@ impl ConflictView {
                                     .h(px(56.0))
                                     .bordered(true),
                             ),
+                    );
+                }
+                if ai_available {
+                    card = card.child(
+                        h_flex()
+                            .w_full()
+                            .flex_none()
+                            .gap_2()
+                            .items_center()
+                            .child(chip(
+                                format!("conflict-hunk-{hunk_id}-ai"),
+                                "AI 解决",
+                                false,
+                                !acting && !ai_loading && !consent_open,
+                                ChipTone::Primary,
+                                cx,
+                                move |this, _window, cx| {
+                                    if let Some(view) = this.conflict_view_mut() {
+                                        view.request_ai_hunk(hunk_id, cx);
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(muted)
+                                    .child("请求 AI 对本 hunk 给建议（首次需同意；不自动写文件）"),
+                            ),
+                    );
+                }
+                if let Some(review) = self.ai.suggestion_for(hunk_id).cloned() {
+                    let summary_text = suggestion_summary_text(&review, loaded_labels);
+                    let note_text = format!(
+                        "理由：{} · Accept 仅映射为 HunkChoice 填入选择；写文件、git add、Continue 仍需你显式点击。",
+                        review.suggestion.reason
+                    );
+                    let review_buttons = h_flex()
+                        .w_full()
+                        .flex_none()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(chip(
+                            format!("conflict-ai-accept-{hunk_id}"),
+                            "Accept 建议",
+                            matches!(review.decision, AiReviewDecision::Accepted),
+                            !acting && !ai_loading,
+                            ChipTone::Primary,
+                            cx,
+                            move |this, _window, cx| {
+                                if let Some(view) = this.conflict_view_mut() {
+                                    view.accept_ai_suggestion(hunk_id, cx);
+                                }
+                            },
+                        ))
+                        .child(chip(
+                            format!("conflict-ai-reject-{hunk_id}"),
+                            "Reject",
+                            matches!(review.decision, AiReviewDecision::Rejected),
+                            !acting && !ai_loading,
+                            ChipTone::Normal,
+                            cx,
+                            move |this, _window, cx| {
+                                if let Some(view) = this.conflict_view_mut() {
+                                    view.reject_ai_suggestion(hunk_id, cx);
+                                }
+                            },
+                        ))
+                        .child(chip(
+                            format!("conflict-ai-edit-{hunk_id}"),
+                            "手改",
+                            matches!(review.decision, AiReviewDecision::ManualEdited),
+                            !acting && !ai_loading,
+                            ChipTone::Normal,
+                            cx,
+                            move |this, window, cx| {
+                                if let Some(view) = this.conflict_view_mut() {
+                                    view.edit_ai_suggestion(hunk_id, window, cx);
+                                }
+                            },
+                        ));
+                    card = card.child(
+                        v_flex()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "conflict-ai-suggestion-{hunk_id}"
+                            ))))
+                            .test_support()
+                            .aria_label(summary_text.clone())
+                            .w_full()
+                            .flex_none()
+                            .p_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(0x4c8bf5))
+                            .bg(rgb(0x162033))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x9cc3ff))
+                                    .whitespace_normal()
+                                    .child(SharedString::from(summary_text)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0xb8c4d4))
+                                    .whitespace_normal()
+                                    .child(SharedString::from(note_text)),
+                            )
+                            .child(review_buttons),
                     );
                 }
                 hunk_list = hunk_list.child(card);
@@ -2288,7 +3234,7 @@ fn spawn_conflict_pump(window: &mut Window, cx: &mut Context<ConflictPanel>) {
                     return false;
                 };
                 view.poll_background(window, cx);
-                view.refreshing || view.acting
+                view.refreshing || view.acting || view.ai.is_loading()
             });
             let busy = match busy {
                 Ok(busy) => busy,
