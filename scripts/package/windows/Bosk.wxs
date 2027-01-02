@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- WiX v4 / v5 MSI definition for Bosk. -->
+<!-- Build via windows.ps1 -Installer wix, or directly:
+     wix build scripts/package/windows/Bosk.wxs -arch x64 -dProductVersion=0.1.0 -dSourceDir=<stage-dir> -o Bosk.msi -->
+<!-- Installs to %LOCALAPPDATA%\Bosk (per-user). Uninstall does not touch %APPDATA%\bosk user settings. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef ProductVersion ?>
+    <?define ProductVersion = "0.1.0" ?>
+  <?endif ?>
+  <?ifndef SourceDir ?>
+    <?define SourceDir = "..\..\target\package-work\windows\stage\bosk-0.1.0-windows-x86_64" ?>
+  <?endif ?>
+
+  <Package
+      Name="Bosk"
+      Language="1033"
+      Version="$(var.ProductVersion)"
+      Manufacturer="ShiningRay"
+      UpgradeCode="{7C3A9E10-4B62-4F1D-9A8E-2D5B6C8F0A1B}"
+      InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Bosk is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="BoskInstallDir" Name="Bosk">
+        <Component Id="CmpUiWorkbench" Guid="{7C3A9E11-0001-4F1D-9A8E-2D5B6C8F0A1B}">
+          <File Id="FileUiWorkbenchExe" Source="$(var.SourceDir)\ui-workbench.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="CmpReadme" Guid="{7C3A9E11-0002-4F1D-9A8E-2D5B6C8F0A1B}">
+          <File Id="FileReadme" Source="$(var.SourceDir)\README.md" KeyPath="yes" />
+        </Component>
+        <Component Id="CmpLicense" Guid="{7C3A9E11-0003-4F1D-9A8E-2D5B6C8F0A1B}">
+          <File Id="FileLicense" Source="$(var.SourceDir)\LICENSE" KeyPath="yes" />
+        </Component>
+        <Component Id="CmpVersionJson" Guid="{7C3A9E11-0005-4F1D-9A8E-2D5B6C8F0A1B}">
+          <File Id="FileVersionJson" Source="$(var.SourceDir)\version.json" KeyPath="yes" />
+        </Component>
+
+        <Directory Id="BoskDocsDir" Name="docs">
+          <Component Id="CmpDocArchitecture" Guid="{7C3A9E11-0010-4F1D-9A8E-2D5B6C8F0A1B}">
+            <File Id="FileDocArchitecture" Source="$(var.SourceDir)\docs\architecture.md" KeyPath="yes" />
+          </Component>
+          <Component Id="CmpDocContributing" Guid="{7C3A9E11-0011-4F1D-9A8E-2D5B6C8F0A1B}">
+            <File Id="FileDocContributing" Source="$(var.SourceDir)\docs\contributing.md" KeyPath="yes" />
+          </Component>
+          <Component Id="CmpDocFeatures" Guid="{7C3A9E11-0012-4F1D-9A8E-2D5B6C8F0A1B}">
+            <File Id="FileDocFeatures" Source="$(var.SourceDir)\docs\features.md" KeyPath="yes" />
+          </Component>
+          <Component Id="CmpDocGettingStarted" Guid="{7C3A9E11-0013-4F1D-9A8E-2D5B6C8F0A1B}">
+            <File Id="FileDocGettingStarted" Source="$(var.SourceDir)\docs\getting-started.md" KeyPath="yes" />
+          </Component>
+          <Component Id="CmpDocPlan" Guid="{7C3A9E11-0014-4F1D-9A8E-2D5B6C8F0A1B}">
+            <File Id="FileDocPlan" Source="$(var.SourceDir)\docs\plan.md" KeyPath="yes" />
+          </Component>
+          <Component Id="CmpDocShortcuts" Guid="{7C3A9E11-0015-4F1D-9A8E-2D5B6C8F0A1B}">
+            <File Id="FileDocShortcuts" Source="$(var.SourceDir)\docs\shortcuts.md" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="BoskMenuDir" Name="Bosk">
+        <Component Id="CmpStartMenuShortcut" Guid="{7C3A9E11-0004-4F1D-9A8E-2D5B6C8F0A1B}">
+          <Shortcut
+              Id="BoskStartMenuShortcut"
+              Name="Bosk"
+              Description="Bosk multi-repository Git client"
+              Target="[BoskInstallDir]ui-workbench.exe"
+              WorkingDirectory="BoskInstallDir" />
+          <RegistryValue Root="HKCU" Key="Software\Bosk" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveBoskMenuDir" On="uninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="Bosk" Level="1">
+      <ComponentRef Id="CmpUiWorkbench" />
+      <ComponentRef Id="CmpReadme" />
+      <ComponentRef Id="CmpLicense" />
+      <ComponentRef Id="CmpVersionJson" />
+      <ComponentRef Id="CmpDocArchitecture" />
+      <ComponentRef Id="CmpDocContributing" />
+      <ComponentRef Id="CmpDocFeatures" />
+      <ComponentRef Id="CmpDocGettingStarted" />
+      <ComponentRef Id="CmpDocPlan" />
+      <ComponentRef Id="CmpDocShortcuts" />
+      <ComponentRef Id="CmpStartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

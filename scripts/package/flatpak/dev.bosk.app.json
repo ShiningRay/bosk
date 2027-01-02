@@ -1,0 +1,38 @@
+{
+  "app-id": "dev.bosk.app",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "24.08",
+  "sdk": "org.freedesktop.Sdk",
+  "command": "ui-workbench",
+  "finish-args": [
+    "--share=ipc",
+    "--share=network",
+    "--socket=fallback-x11",
+    "--socket=wayland",
+    "--device=dri",
+    "--filesystem=host",
+    "--talk-name=org.freedesktop.secrets",
+    "--talk-name=org.freedesktop.Flatpak"
+  ],
+  "modules": [
+    {
+      "name": "bosk",
+      "buildsystem": "simple",
+      "build-commands": [
+        "install -Dm755 ui-workbench /app/bin/ui-workbench",
+        "ln -sf ui-workbench /app/bin/bosk",
+        "install -Dm644 dev.bosk.app.desktop /app/share/applications/dev.bosk.app.desktop",
+        "install -Dm644 dev.bosk.app.metainfo.xml /app/share/metainfo/dev.bosk.app.metainfo.xml",
+        "install -Dm644 LICENSE /app/share/doc/bosk/LICENSE",
+        "install -Dm644 dev.bosk.app.png /app/share/icons/hicolor/256x256/apps/dev.bosk.app.png"
+      ],
+      "sources": [
+        { "type": "file", "path": "ui-workbench" },
+        { "type": "file", "path": "dev.bosk.app.desktop" },
+        { "type": "file", "path": "dev.bosk.app.metainfo.xml" },
+        { "type": "file", "path": "LICENSE" },
+        { "type": "file", "path": "dev.bosk.app.png" }
+      ]
+    }
+  ]
+}
