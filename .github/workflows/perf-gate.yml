@@ -1,0 +1,168 @@
+name: Perf Gate
+
+# Bosk §6.4 性能门禁（issue #43 / docs/plan.md §7 Phase 3）。
+# 独立 workflow，不改 ci.yml；手动触发 + 每周定时。
+#
+# CI 策略（避免共享 runner 噪声误报，报告中会写明 policy）：
+# - 默认 --ci：warn-only（未达标仅告警，退出码保持 0）+ 阈值放宽 1.5×；
+#   strict=true 手动输入可切严格模式（未达标 exit 1）。
+# - 默认 fixtures_mode=small：runner 上没有 repo-1m/dirty-50k，使用 perf-gate
+#   --generate-small 生成真实 git 小型合成夹具（repo-small/dirty-small）并
+#   把冷启动重复次数降到 3；full 模式尝试完整夹具（缺失则跳过并标注）；
+#   skip 模式跳过全部重型 bench 仅产出标注报告。
+# - 报告 Markdown/JSON 上传 artifact，并写入 GitHub Step Summary。
+
+on:
+  workflow_dispatch:
+    inputs:
+      fixtures_mode:
+        description: "small=生成小型合成夹具；full=使用完整 repo-1m/dirty-50k；skip=仅跳过报告"
+        type: choice
+        options:
+          - small
+          - full
+          - skip
+        default: small
+      soak_seconds:
+        description: "静置 RSS 采样秒数（0=跳过；§6.4 完整验证用 600）"
+        type: string
+        default: "0"
+      strict:
+        description: "严格模式（不用 --ci 的 warn-only + 1.5x 放宽）"
+        type: boolean
+        default: false
+  schedule:
+    # 每周一 05:00 UTC 定时跑一次（默认 small + warn-only）。
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  perf-gate:
+    name: perf-gate (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies (GPUI build + Xvfb/Mesa software GL)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libx11-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            xvfb \
+            libgl1-mesa-dri \
+            libegl-mesa0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt -p perf-gate -- --check
+        run: cargo fmt -p perf-gate -- --check
+
+      - name: cargo clippy -p perf-gate --all-targets -- -D warnings
+        run: cargo clippy -p perf-gate --all-targets -- -D warnings
+
+      - name: cargo test -p perf-gate
+        run: cargo test -p perf-gate
+
+      - name: Build release perf-gate + bench binaries
+        run: cargo build --release -p perf-gate -p ui-workbench -p ui-graph
+
+      - name: Run §6.4 perf gate
+        id: gate
+        shell: bash
+        env:
+          INPUT_FIXTURES_MODE: ${{ inputs.fixtures_mode || 'small' }}
+          INPUT_SOAK_SECONDS: ${{ inputs.soak_seconds || '0' }}
+          INPUT_STRICT: ${{ inputs.strict || 'false' }}
+          BOSK_PERF_FIXTURES: ${{ vars.BOSK_PERF_FIXTURES || '' }}
+        run: |
+          set -euo pipefail
+          EXE="target/release/perf-gate"
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            EXE="target/release/perf-gate.exe"
+          fi
+          ARGS=(--report-dir perf-report)
+          MODE="${INPUT_FIXTURES_MODE:-small}"
+          case "$MODE" in
+            small)
+              ARGS+=(--fixtures perf-fixtures --generate-small \
+                --set small_commits=3000 --set small_files=3000 \
+                --set watcher_write_seconds=3 --set watcher_writes_per_round=100 \
+                --cold-runs 3)
+              ;;
+            full)
+              ARGS+=(--fixtures "${BOSK_PERF_FIXTURES:-bench-fixtures}")
+              ;;
+            skip)
+              ARGS+=(--suites none)
+              ;;
+            *)
+              echo "未知 fixtures_mode: $MODE" >&2
+              exit 2
+              ;;
+          esac
+          if [ "${INPUT_STRICT:-false}" = "true" ]; then
+            echo "policy: strict（无 warn-only / 无放宽）"
+          else
+            echo "policy: --ci（warn-only + 阈值放宽 ci_relax_multiplier=1.5×）"
+            ARGS+=(--ci)
+          fi
+          if [ "${INPUT_SOAK_SECONDS:-0}" != "0" ]; then
+            ARGS+=(--soak-seconds "${INPUT_SOAK_SECONDS}")
+          fi
+          echo "perf-gate ${ARGS[*]}"
+          if [ "${RUNNER_OS:-}" = "Linux" ]; then
+            xvfb-run -a "$EXE" "${ARGS[@]}"
+          else
+            "$EXE" "${ARGS[@]}"
+          fi
+
+      - name: Upload perf report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report-${{ matrix.os }}
+          path: perf-report/
+          if-no-files-found: warn
+
+      - name: Write GitHub step summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f perf-report/perf-report.md ]; then
+            cat perf-report/perf-report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "perf-report.md 未生成（门禁步骤可能在写出报告前失败；请查看日志）。" >> "$GITHUB_STEP_SUMMARY"
+          fi

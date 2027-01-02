@@ -1,0 +1,79 @@
+# Bosk 性能预算阈值配置（docs/plan.md §6.4，issue #43）。
+#
+# 本文件随 crate 内置（include_str!），作为默认预算；可用 --config <path>
+# 叠加覆盖，也可用环境变量/命令行覆盖单个键：
+#   - 通用键：BOSK_PERF_<KEY_UPPER>（例如 BOSK_PERF_COLD_RUNS=3）
+#   - 阈值键：BOSK_PERF_LIMIT_<KEY_UPPER>（例如 BOSK_PERF_LIMIT_GRAPH_FIRST_PAINT_MS=400）
+#   - 命令行：--set <key>=<value> / --limit <limit_key>=<value>
+# 单位约定：*_ms 为毫秒；*_fps/_fps_min 为 FPS；*_mb 为 MiB；*_sec(s) 为秒。
+# 方向约定：键名含 `_min` 的阈值为下限（实测 >= 阈值），其余为上限（实测 <= 阈值）。
+
+[general]
+# 冷启动 / graph bench 重复次数；§6.4 要求 10 次取中位数。
+cold_runs = 10
+# ui-workbench --bench / ui-graph --count 的加载窗口（§6.4：10 万提交仓库）。
+graph_max_count = 100000
+# 子进程测量期间的外部 RSS 采样间隔（毫秒）。
+rss_sample_interval_ms = 200
+# 单个 bench 子进程超时（秒）；超时 kill 并记为失败。
+# ui-graph --bench 在 10 万行上逐帧滚动 240px 且无 200 帧上限（60Hz 约 4 分钟），
+# 故默认给足 600s；ui-workbench 各模式通常 < 15s。
+process_timeout_seconds = 600
+# 长驻内存静置采样秒数；0 = 跳过（§6.4 完整验证用 600，即 10 分钟）。
+soak_seconds = 0
+soak_sample_interval_ms = 1000
+# CI 模式（--ci）下阈值放宽倍数：上限 * 倍数，下限 / 倍数；并自动 warn-only。
+# 目的：GitHub runner 共享/虚拟化噪声大，避免误报阻断；本地真机保持 1.0。
+ci_relax_multiplier = 1.5
+# watcher 50k 脏区连续写入压测参数（与 crates/watcher/tests/stress.rs 口径一致）。
+watcher_write_seconds = 6
+watcher_writes_per_round = 500
+watcher_round_pause_ms = 20
+# --generate-small 合成夹具规模（CI 快速冒烟，非全量预算验证）。
+small_commits = 2000
+small_files = 2000
+
+[limits]
+# --- §6.4 冷启动到主窗口可交互（热缓存，10 次中位数） ---
+cold_start_ms_macos = 250
+cold_start_ms_windows = 450
+cold_start_ms_linux = 400
+
+# --- §6.4 打开 10 万提交仓库首屏 Commit Graph 可见 ---
+graph_first_paint_ms = 300
+
+# --- §6.4 历史列表 / 文件树滚动 ---
+scroll_fps_min = 110
+scroll_p99_ms = 16
+
+# --- §6.4 切换普通 commit（diff <= 2,000 行；第一帧上屏） ---
+commit_switch_ms = 80
+# 命中缓存的第一帧上屏。
+commit_switch_cached_ms = 16
+
+# --- §6.4 打开大 Diff（50,000 行变更） ---
+large_diff_skeleton_ms = 150
+# §6.4 要求全量解析/高亮后台渐进完成、不阻塞滚动；沿用滚动帧预算。
+large_diff_scroll_p99_ms = 16
+large_diff_scroll_fps_min = 110
+
+# --- §6.4 工作区 50,000 文件下 status 面板 / 合并刷新 ---
+# status 首屏加载为工程默认目标（§6.4 未给具体数值），可由用户覆盖。
+status_load_ms = 3000
+status_scroll_p99_ms = 16
+status_scroll_fps_min = 110
+# 合并刷新间隔 >= 500ms（crates/watcher 默认 800ms 防抖窗口）。
+watcher_min_refresh_gap_ms = 500
+# 不爆炸：<= 2 批/秒（crates/watcher/tests/stress.rs 口径）。
+watcher_batches_per_sec_max = 2
+
+# --- §6.4 长驻内存（常规工作集 <= 300–500 MB，收紧到 500 MB 上限） ---
+rss_max_mb = 500
+# 静置 10 分钟 RSS 峰值与增长上限（增长上限为工程默认目标）。
+soak_rss_max_mb = 500
+soak_rss_growth_mb = 50
+
+# --- ui-graph 独立切片（--bench --verify）参考预算，与 workbench 同口径 ---
+uigraph_first_paint_ms = 300
+uigraph_scroll_p99_ms = 16
+uigraph_scroll_fps_min = 110

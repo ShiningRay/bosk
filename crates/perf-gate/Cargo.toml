@@ -1,0 +1,19 @@
+# Bosk 性能门禁（docs/plan.md §6.4 / §7 Phase 3，GitHub issue #43）。
+#
+# 零新增第三方依赖：仅 std + 同仓 path 依赖 `watcher`（50k 脏区 status
+# 合并刷新间隔测量；notify 已由 watcher 精确锁定在 workspace Cargo.lock）。
+# 预算阈值配置见 budget.toml，可被外部 --config / 环境变量 / --set / --limit 覆盖。
+[package]
+name = "perf-gate"
+description = "Bosk §6.4 performance budget gate: run built-in benches, sample RSS, evaluate thresholds and emit text/markdown/JSON reports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "perf-gate"
+path = "src/main.rs"
+
+[dependencies]
+watcher = { path = "../watcher" }
