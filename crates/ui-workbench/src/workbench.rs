@@ -637,6 +637,20 @@ impl WorkbenchView {
         // 活动标签仓库的 resolved identity（#92）：命中目录/remote 规则时自动
         // 套用并在顶部提示条（workspace_notice）提示；状态栏显示身份名称与来源。
         view.refresh_active_identity(true, cx);
+        // `--blame-demo`：自动打开夹具文件的文件历史与 Blame 面板供截图。
+        let blame_demo = cx.try_global::<crate::panels::BlameDemoRun>().cloned();
+        if let Some(run) = blame_demo
+            && let Some(tab) = view.tabs.get(view.active)
+        {
+            let area = tab.area.downgrade();
+            crate::panels::open_file_history_panel_for_area(
+                area.clone(),
+                run.path.clone(),
+                window,
+                cx,
+            );
+            crate::panels::open_blame_panel_for_area(area, run.path.clone(), None, window, cx);
+        }
         // 注册表清理挂到视图释放：窗口关闭 → 会话 drop → 后台任务取消。
         cx.on_release(|view, cx| {
             for tab in &view.tabs {
@@ -648,6 +662,11 @@ impl WorkbenchView {
                 ConflictPanelRegistry::detach(cx, tab.area.entity_id());
                 crate::panels::RepoListPanelRegistry::detach(cx, tab.area.entity_id());
                 BatchPanelRegistry::detach(cx, tab.area.entity_id());
+                crate::panels::DiffPanelRegistry::detach(cx, tab.area.entity_id());
+                crate::panels::CommitListPanelRegistry::detach(cx, tab.area.entity_id());
+                crate::panels::StatusPanelRegistry::detach(cx, tab.area.entity_id());
+                crate::panels::BlamePanelRegistry::detach(cx, tab.area.entity_id());
+                crate::panels::FileHistoryPanelRegistry::detach(cx, tab.area.entity_id());
             }
         })
         .detach();
@@ -1229,6 +1248,7 @@ impl WorkbenchView {
             self.active = ix;
             self.ensure_active_session_started();
             self.refresh_active_refs();
+            self.refresh_active_file_panels(cx);
             if let Some(session) = self
                 .tabs
                 .get(self.active)
@@ -1251,6 +1271,21 @@ impl WorkbenchView {
             }
             self.request_save(cx);
             cx.notify();
+        }
+    }
+
+    /// 切标签刷新该标签已打开的 Blame / 文件历史视图（面板本身按标签隔离；
+    /// 这里对当前目标重跑查询，保证展示的是最新工作区内容）。
+    fn refresh_active_file_panels(&self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let area_id = tab.area.entity_id();
+        if let Some(panel) = crate::panels::BlamePanelRegistry::entity(cx, area_id) {
+            panel.update(cx, |panel, cx| panel.refresh(cx));
+        }
+        if let Some(panel) = crate::panels::FileHistoryPanelRegistry::entity(cx, area_id) {
+            panel.update(cx, |panel, cx| panel.refresh(cx));
         }
     }
 

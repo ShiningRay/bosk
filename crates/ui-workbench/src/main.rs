@@ -39,6 +39,9 @@
 //!   默认布局展开并选中底 dock 的批量操作面板，面板自动全选 → dry-run
 //!   预检 → 运行一次 Pull(rebase)（结果含 success / skipped / failed），
 //!   窗口保持打开供人工操作/外部截图。
+//! - `--blame-demo`：issue #117 真机演示/截图模式——构造多作者 + rename +
+//!   12k 行大文件的真实 git 夹具仓库，自动打开该文件的文件历史与 Blame
+//!   面板（底 dock 展开），窗口保持打开供人工操作/外部截图。
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -50,10 +53,11 @@ use gpui_kit::{
     size,
 };
 use ui_workbench::{
-    BatchDemoRun, BenchRun, COMMIT_GRAPH_WINDOW, ColumnsDemoRun, ConflictDemoRun, DiffBenchRun,
-    LayoutStore, RepoListAutoFocus, SettingsGlobal, SettingsStore, SidebarBenchRun, StatusBenchRun,
-    WINDOW_TITLE, WorkbenchView, WorkspaceHub, default_state_dir, install_workspace_hub,
-    preferences_key_bindings, register_workbench_panels, tab_action_bindings,
+    BatchDemoRun, BenchRun, BlameDemoRun, COMMIT_GRAPH_WINDOW, ColumnsDemoRun, ConflictDemoRun,
+    DiffBenchRun, LayoutStore, RepoListAutoFocus, SettingsGlobal, SettingsStore, SidebarBenchRun,
+    StatusBenchRun, WINDOW_TITLE, WorkbenchView, WorkspaceHub, default_state_dir,
+    install_workspace_hub, preferences_key_bindings, register_workbench_panels,
+    tab_action_bindings,
 };
 
 /// bench 默认基准仓库（issue #18：repo-1m 合成基准仓，1,000,000 commits）。
@@ -73,6 +77,7 @@ struct Cli {
     conflict_demo: bool,
     columns_demo: bool,
     batch_demo: bool,
+    blame_demo: bool,
     workspace_roots: Vec<PathBuf>,
 }
 
@@ -89,6 +94,7 @@ fn parse_cli() -> Cli {
         conflict_demo: false,
         columns_demo: false,
         batch_demo: false,
+        blame_demo: false,
         workspace_roots: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -116,6 +122,7 @@ fn parse_cli() -> Cli {
             "--conflict-demo" => cli.conflict_demo = true,
             "--columns-demo" => cli.columns_demo = true,
             "--batch-demo" => cli.batch_demo = true,
+            "--blame-demo" => cli.blame_demo = true,
             "--workspace-root" => {
                 if let Some(dir) = it.next() {
                     cli.workspace_roots.push(PathBuf::from(dir));
@@ -125,6 +132,130 @@ fn parse_cli() -> Cli {
         }
     }
     cli
+}
+
+/// 构造 `--blame-demo` 夹具仓库：多作者 + 12k 行大文件 + 纯 rename + rename
+/// 后修改；返回 `(repo, 目标文件相对路径)`。
+fn build_blame_demo_fixture() -> (PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("bosk-blame-demo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("create blame demo dir");
+    let git = |args: &[&str], author: &str, email: &str, date: &str| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_AUTHOR_NAME", author)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_COMMITTER_NAME", author)
+            .env("GIT_COMMITTER_EMAIL", email)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .expect("spawn git in blame demo fixture");
+        assert!(
+            out.status.success(),
+            "blame demo git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(
+        &["init", "-q", "-b", "main"],
+        "Bosk Demo",
+        "demo@bosk.local",
+        "2023-11-14T22:13:20Z",
+    );
+    git(
+        &["config", "user.email", "demo@bosk.local"],
+        "Bosk Demo",
+        "demo@bosk.local",
+        "2023-11-14T22:13:20Z",
+    );
+    git(
+        &["config", "user.name", "Bosk Demo"],
+        "Bosk Demo",
+        "demo@bosk.local",
+        "2023-11-14T22:13:20Z",
+    );
+    git(
+        &["config", "core.autocrlf", "false"],
+        "Bosk Demo",
+        "demo@bosk.local",
+        "2023-11-14T22:13:20Z",
+    );
+    git(
+        &["config", "commit.gpgsign", "false"],
+        "Bosk Demo",
+        "demo@bosk.local",
+        "2023-11-14T22:13:20Z",
+    );
+    let lines: Vec<String> = (1..=12_000)
+        .map(|i| format!("// line {i:05}: Bosk blame demo content for virtual scrolling"))
+        .collect();
+    std::fs::write(dir.join("src/demo.rs"), lines.join("\n") + "\n").expect("write demo base");
+    git(
+        &["add", "."],
+        "Alice",
+        "alice@bosk.local",
+        "2023-11-14T22:15:00Z",
+    );
+    git(
+        &["commit", "-m", "base commit (12k-line demo file)", "-q"],
+        "Alice",
+        "alice@bosk.local",
+        "2023-11-14T22:15:00Z",
+    );
+    let mut edited = lines.clone();
+    for i in [99usize, 100, 101, 5_000, 5_001] {
+        edited[i] = format!("// line {:05}: Bob edit", i + 1);
+    }
+    std::fs::write(dir.join("src/demo.rs"), edited.join("\n") + "\n").expect("write bob edits");
+    git(
+        &["add", "."],
+        "Bob",
+        "bob@bosk.local",
+        "2023-11-14T22:20:00Z",
+    );
+    git(
+        &["commit", "-m", "bob edits a few lines", "-q"],
+        "Bob",
+        "bob@bosk.local",
+        "2023-11-14T22:20:00Z",
+    );
+    git(
+        &["mv", "src/demo.rs", "src/renamed_demo.rs"],
+        "Carol",
+        "carol@bosk.local",
+        "2023-11-14T22:25:00Z",
+    );
+    git(
+        &["commit", "-m", "rename demo file", "-q"],
+        "Carol",
+        "carol@bosk.local",
+        "2023-11-14T22:25:00Z",
+    );
+    for (i, line) in edited.iter_mut().enumerate().skip(11_990) {
+        *line = format!("// line {:05}: Dave edit", i + 1);
+    }
+    std::fs::write(dir.join("src/renamed_demo.rs"), edited.join("\n") + "\n")
+        .expect("write dave edits");
+    git(
+        &["add", "."],
+        "Dave",
+        "dave@bosk.local",
+        "2023-11-14T22:30:00Z",
+    );
+    git(
+        &["commit", "-m", "dave edits tail lines", "-q"],
+        "Dave",
+        "dave@bosk.local",
+        "2023-11-14T22:30:00Z",
+    );
+    println!(
+        "BLAMEDEMO fixture ready repo={} path=src/renamed_demo.rs lines=12000",
+        dir.display()
+    );
+    (dir, "src/renamed_demo.rs".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -606,6 +737,11 @@ fn main() {
     } else {
         None
     };
+    let blame_demo_fixture = if cli.blame_demo {
+        Some(build_blame_demo_fixture())
+    } else {
+        None
+    };
     if diff_bench_fixture.is_some() {
         println!(
             "DIFFBENCH fixture built in {:.1}s",
@@ -629,6 +765,8 @@ fn main() {
         repos.clone()
     } else if let Some((_, active)) = &batch_demo_fixture {
         vec![active.clone()]
+    } else if let Some((dir, _)) = &blame_demo_fixture {
+        vec![dir.clone()]
     } else if let Some(dir) = &sidebar_bench_fixture {
         vec![dir.clone()]
     } else if let Some((dir, ..)) = &diff_bench_fixture {
@@ -651,7 +789,8 @@ fn main() {
             || cli.status_bench
             || cli.conflict_demo
             || cli.columns_demo
-            || cli.batch_demo =>
+            || cli.batch_demo
+            || cli.blame_demo =>
         {
             std::env::temp_dir().join(format!("bosk-workbench-bench-{}", std::process::id()))
         }
@@ -702,6 +841,9 @@ fn main() {
         saved = None;
     }
     if cli.batch_demo {
+        saved = None;
+    }
+    if cli.blame_demo {
         saved = None;
     }
     println!(
@@ -763,6 +905,12 @@ fn main() {
                 cx.set_global(BatchDemoRun {
                     hold_ms: 60_000,
                     auto: true,
+                });
+            }
+            if let Some((_, path)) = &blame_demo_fixture {
+                cx.set_global(BlameDemoRun {
+                    path: path.clone(),
+                    hold_ms: 60_000,
                 });
             }
 

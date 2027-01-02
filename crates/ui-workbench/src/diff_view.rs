@@ -60,6 +60,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::diff::{
     Diff, DiffEvent, DiffFile, DiffInlineUnit, DiffLinePosition, DiffMode, DiffSide, DiffState,
 };
+use gpui_kit::component::dock::DockArea;
 use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -120,6 +121,8 @@ pub struct CommitSelection {
 struct HubInner {
     generation: u64,
     latest: Option<CommitSelection>,
+    /// 请求 Diff 定位到的文件路径（文件历史 / Blame 联动用）。
+    file: Option<String>,
 }
 
 /// 选中 commit 的广播桥（一个仓库标签一份；cheap clone）。
@@ -132,14 +135,48 @@ pub struct SelectionHub(Arc<Mutex<HubInner>>);
 impl SelectionHub {
     /// 发布一次选中（返回新代数）。subject 任意；base 为首父。
     pub fn publish(&self, oid: Oid, base: Option<Oid>, subject: impl Into<String>) -> u64 {
+        self.publish_impl(oid, base, subject.into(), None, true)
+    }
+
+    /// 发布一次选中并附带要定位的文件路径（文件历史点击条目 → Diff 选中
+    /// 该 commit 并定位到该文件）。
+    pub fn publish_file(
+        &self,
+        oid: Oid,
+        base: Option<Oid>,
+        subject: impl Into<String>,
+        file: impl Into<String>,
+    ) -> u64 {
+        self.publish_impl(oid, base, subject.into(), Some(file.into()), false)
+    }
+
+    fn publish_impl(
+        &self,
+        oid: Oid,
+        base: Option<Oid>,
+        subject: String,
+        file: Option<String>,
+        preserve_same_file: bool,
+    ) -> u64 {
         let mut inner = self.0.lock().expect("selection hub mutex poisoned");
+        let file = if preserve_same_file
+            && inner
+                .latest
+                .as_ref()
+                .is_some_and(|latest| latest.oid == oid && latest.base == base)
+        {
+            inner.file.clone()
+        } else {
+            file
+        };
         inner.generation += 1;
         inner.latest = Some(CommitSelection {
             generation: inner.generation,
             oid,
             base,
-            subject: subject.into(),
+            subject,
         });
+        inner.file = file;
         inner.generation
     }
 
@@ -153,10 +190,21 @@ impl SelectionHub {
 
     /// 取走比 `last_seen` 新的选中（有则回填 `last_seen`）。
     pub fn take_if_newer(&self, last_seen: &mut u64) -> Option<CommitSelection> {
+        self.take_if_newer_with_file(last_seen).map(|(sel, _)| sel)
+    }
+
+    /// 取走比 `last_seen` 新的选中以及附带的目标文件路径。
+    pub fn take_if_newer_with_file(
+        &self,
+        last_seen: &mut u64,
+    ) -> Option<(CommitSelection, Option<String>)> {
         let inner = self.0.lock().expect("selection hub mutex poisoned");
         if inner.generation > *last_seen {
             *last_seen = inner.generation;
-            inner.latest.clone()
+            inner
+                .latest
+                .clone()
+                .map(|selection| (selection, inner.file.clone()))
         } else {
             None
         }
@@ -1257,6 +1305,8 @@ struct FilesShared {
 struct DiffFileRows {
     shared: Arc<Mutex<FilesShared>>,
     panel: WeakEntity<DiffPanelView>,
+    /// 所属 DockArea（行内「Blame」/「文件历史」入口打开对应底 dock 面板）。
+    area: Option<WeakEntity<DockArea>>,
 }
 
 impl RowProvider for DiffFileRows {
@@ -1291,6 +1341,7 @@ impl RowProvider for DiffFileRows {
         };
         let selected = shared.selected == Some(row);
         let path = SharedString::from(file.path.clone());
+        let file_path_for_actions = file.path.clone();
         let rename = file
             .old_path
             .as_ref()
@@ -1321,6 +1372,7 @@ impl RowProvider for DiffFileRows {
             badge_color = rgb(0x2fbf71).into();
         }
         drop(shared);
+        let muted = cx.theme().muted_foreground;
 
         let mut line = h_flex()
             .h(px(FILE_ROW_HEIGHT))
@@ -1359,6 +1411,67 @@ impl RowProvider for DiffFileRows {
                     .child(badge),
             );
         }
+        let area_blame = self.area.clone();
+        let path_blame = file_path_for_actions.clone();
+        line = line.child(
+            div()
+                .id(gpui_kit::ElementId::Name(SharedString::from(format!(
+                    "diff-file-{row}-blame"
+                ))))
+                .test_support()
+                .aria_label(format!("Blame {}", path_blame))
+                .flex_none()
+                .px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_size(px(10.0))
+                .text_color(muted)
+                .hover(|el| el.bg(rgb(0x1f2937)))
+                .on_click(move |_event, window, cx: &mut App| {
+                    cx.stop_propagation();
+                    if let Some(area) = area_blame.clone() {
+                        crate::panels::open_blame_panel_for_area(
+                            area,
+                            path_blame.clone(),
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                })
+                .child("Blame"),
+        );
+        let area_history = self.area.clone();
+        let path_history = file_path_for_actions;
+        line = line.child(
+            div()
+                .id(gpui_kit::ElementId::Name(SharedString::from(format!(
+                    "diff-file-{row}-history"
+                ))))
+                .test_support()
+                .aria_label(format!("文件历史 {}", path_history))
+                .flex_none()
+                .px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_size(px(10.0))
+                .text_color(muted)
+                .hover(|el| el.bg(rgb(0x1f2937)))
+                .on_click(move |_event, window, cx: &mut App| {
+                    cx.stop_propagation();
+                    if let Some(area) = area_history.clone() {
+                        crate::panels::open_file_history_panel_for_area(
+                            area,
+                            path_history.clone(),
+                            window,
+                            cx,
+                        );
+                    }
+                })
+                .child("历史"),
+        );
         line.into_any_element()
     }
 }
@@ -1381,6 +1494,8 @@ pub struct DiffPanelView {
     lazy_mode: bool,
     /// 当前选中文件（文件列表行号）。
     selected_file: Option<usize>,
+    /// 选中 commit 后需定位的文件路径（文件历史联动；apply_list 时消费）。
+    pending_file: Option<String>,
     /// 最近一次选区描述（Diff 组件 SelectionEnded 事件透出）。
     selection_text: Option<SharedString>,
     /// 本地签名验证结果（issue #105；`signing::verify_commit`）。
@@ -1413,6 +1528,17 @@ impl DiffPanelView {
     pub fn new(
         session: Arc<CommitGraphSession>,
         bridge: Arc<DiffBridge>,
+        window: &mut Window,
+        cx: &mut Context<DiffPanelView>,
+    ) -> Self {
+        Self::new_with_area(session, bridge, None, window, cx)
+    }
+
+    /// 带所属 DockArea 构建（文件列表行内「Blame」/「文件历史」入口用）。
+    pub(crate) fn new_with_area(
+        session: Arc<CommitGraphSession>,
+        bridge: Arc<DiffBridge>,
+        area: Option<WeakEntity<DockArea>>,
         window: &mut Window,
         cx: &mut Context<DiffPanelView>,
     ) -> Self {
@@ -1459,6 +1585,7 @@ impl DiffPanelView {
             DiffFileRows {
                 shared: Arc::clone(&files_shared),
                 panel: cx.weak_entity(),
+                area,
             },
             window,
             cx,
@@ -1475,6 +1602,7 @@ impl DiffPanelView {
             patch: PatchView::Idle,
             lazy_mode: false,
             selected_file: None,
+            pending_file: None,
             selection_text: None,
             signature: None,
             signature_loading: false,
@@ -1532,6 +1660,11 @@ impl DiffPanelView {
         &self.patch
     }
 
+    /// 当前选中的文件列表行号（测试断言文件历史 → Diff 定位用）。
+    pub fn selected_file(&self) -> Option<usize> {
+        self.selected_file
+    }
+
     /// 当前选中 commit 的本地签名验证结果（issue #105）。
     pub fn signature(&self) -> Option<&signing::SignatureInfo> {
         self.signature.as_ref()
@@ -1557,10 +1690,21 @@ impl DiffPanelView {
     /// 选中一个 commit（hub 泵、bench 与测试共用入口）：
     /// 发起文件列表 + 全 commit patch 两条流水线（缓存命中同步完成）。
     pub fn select_commit(&mut self, sel: CommitSelection, cx: &mut Context<Self>) {
+        self.select_commit_with_file(sel, None, cx);
+    }
+
+    /// 选中一个 commit 并定位到指定文件（文件历史条目点击联动入口）。
+    pub fn select_commit_with_file(
+        &mut self,
+        sel: CommitSelection,
+        file: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let oid = sel.oid;
         let base = sel.base;
         self.current = Some(sel);
         self.selected_file = None;
+        self.pending_file = file;
         self.lazy_mode = false;
         self.selection_text = None;
         // 签名验证重置并后台执行（本地 verify-commit + 可选 GitHub API）。
@@ -1638,8 +1782,8 @@ impl DiffPanelView {
     /// 后台任务完成后画面会停在骨架屏，见 issue #19 真机截图记录）。
     pub fn poll_once(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        if let Some(sel) = self.bridge.hub.take_if_newer(&mut self.hub_seen) {
-            self.select_commit(sel, cx);
+        if let Some((sel, file)) = self.bridge.hub.take_if_newer_with_file(&mut self.hub_seen) {
+            self.select_commit_with_file(sel, file, cx);
             changed = true;
         }
         changed = self.apply_models_if_ready(cx) || changed;
@@ -1693,13 +1837,22 @@ impl DiffPanelView {
 
     fn apply_list(&mut self, payload: FileListPayload, cx: &mut Context<Self>) {
         let files = payload.files.clone();
+        let pending_file = self.pending_file.take();
         self.files = FilesView::Ready(Arc::clone(&files));
+        let selected = pending_file
+            .as_ref()
+            .and_then(|wanted| {
+                files.iter().position(|file| {
+                    file.path == *wanted || file.old_path.as_deref() == Some(wanted.as_str())
+                })
+            })
+            .or_else(|| (!files.is_empty()).then_some(0));
         {
             let mut shared = self.files_shared.lock().expect("files shared mutex");
             shared.files = Arc::clone(&files);
-            shared.selected = if files.is_empty() { None } else { Some(0) };
+            shared.selected = selected;
         }
-        self.selected_file = if files.is_empty() { None } else { Some(0) };
+        self.selected_file = selected;
         let totals = totals_of(&files);
         self.set_status(format!(
             "commit {} · {} 个文件 · +{} -{}{}（列表 {:.1}ms{}）",
@@ -1796,7 +1949,9 @@ impl DiffPanelView {
                 // 惰性路径：自动加载第一个非二进制文件。
                 let first = {
                     let shared = self.files_shared.lock().expect("files shared mutex");
-                    shared.files.iter().position(|f| !f.binary)
+                    self.selected_file
+                        .filter(|&ix| shared.files.get(ix).is_some_and(|f| !f.binary))
+                        .or_else(|| shared.files.iter().position(|f| !f.binary))
                 };
                 if let Some(ix) = first {
                     self.selected_file = Some(ix);

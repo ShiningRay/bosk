@@ -8681,8 +8681,10 @@ name = "ui-workbench"
 version = "0.1.0"
 dependencies = [
  "batch-engine",
+ "blame",
  "conflict",
  "diff-core",
+ "file-history",
  "git-engine",
  "git-graph",
  "git-write",
