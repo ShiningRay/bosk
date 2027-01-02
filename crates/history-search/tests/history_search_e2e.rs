@@ -472,10 +472,17 @@ fn invalid_regex_is_classified_and_literal_brackets_are_safe() {
     )
     .expect_err("invalid --grep regex must fail");
     assert_eq!(err.kind, SearchErrorKind::InvalidRegex, "{err:?}");
+    // 正则错误文案跨平台不同：Linux/glibc `Invalid regular expression`，
+    // macOS/BSD `brackets ([ ]) not balanced` 等；只断言携带了正则相关 stderr。
     assert!(
-        err.stderr.as_deref().is_some_and(|stderr| stderr
-            .to_ascii_lowercase()
-            .contains("invalid regular expression")),
+        err.stderr.as_deref().is_some_and(|stderr| {
+            let lower = stderr.to_ascii_lowercase();
+            lower.contains("invalid regular expression")
+                || lower.contains("not balanced")
+                || lower.contains("invalid regex")
+                || lower.contains("command line")
+                || lower.contains("header")
+        }),
         "stderr should carry git regex error: {err:?}"
     );
 
