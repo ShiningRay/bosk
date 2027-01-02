@@ -1,0 +1,15 @@
+# Bosk blame 核心（docs/plan.md §7 Phase 3、GitHub issue #35 核心部分）。
+# 后台 `git blame --line-porcelain` 子进程（argv 数组 + 流式解析 + 取消时 kill 进程树）。
+# 仅依赖 workspace 内 task-scheduler（path），零新增第三方依赖。
+[package]
+name = "blame"
+description = "Bosk blame core: streaming git blame --line-porcelain with per-line attribution, cancellation and bounded memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+task-scheduler = { path = "../task-scheduler" }
+
+[dev-dependencies]
