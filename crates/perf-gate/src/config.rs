@@ -96,6 +96,10 @@ pub const GENERAL_KEYS: &[&str] = &[
     "process_timeout_seconds",
     "soak_seconds",
     "soak_sample_interval_ms",
+    "refresh_hz",
+    "refresh_adaptive",
+    "vsync_p99_slack_factor",
+    "vsync_fps_ratio",
     "ci_relax_multiplier",
     "watcher_write_seconds",
     "watcher_writes_per_round",
@@ -122,6 +126,7 @@ pub const LIMIT_KEYS: &[&str] = &[
     "watcher_min_refresh_gap_ms",
     "watcher_batches_per_sec_max",
     "rss_max_mb",
+    "rss_private_max_mb",
     "soak_rss_max_mb",
     "soak_rss_growth_mb",
     "uigraph_first_paint_ms",
@@ -137,6 +142,14 @@ pub struct General {
     pub process_timeout_seconds: u64,
     pub soak_seconds: u64,
     pub soak_sample_interval_ms: u64,
+    /// 显示器刷新率（Hz）；0 = 自动检测（当前仅 Windows 支持主显示器检测）。
+    pub refresh_hz: u64,
+    /// 当刷新率已知且低于 120Hz 时，是否按 vsync 帧周期等价换算滚动/首帧预算。
+    pub refresh_adaptive: bool,
+    /// 60Hz 等低刷新率屏 p99/缓存首帧上限 = max(§6.4 基准, 该系数 × 帧周期 ms)。
+    pub vsync_p99_slack_factor: f64,
+    /// 低刷新率屏 FPS 下限 = min(§6.4 基准, 该比例 × refresh_hz)。
+    pub vsync_fps_ratio: f64,
     pub ci_relax_multiplier: f64,
     pub watcher_write_seconds: u64,
     pub watcher_writes_per_round: u64,
@@ -154,6 +167,10 @@ impl Default for General {
             process_timeout_seconds: 600,
             soak_seconds: 0,
             soak_sample_interval_ms: 1000,
+            refresh_hz: 0,
+            refresh_adaptive: true,
+            vsync_p99_slack_factor: 1.2,
+            vsync_fps_ratio: 0.98,
             ci_relax_multiplier: 1.5,
             watcher_write_seconds: 6,
             watcher_writes_per_round: 500,
@@ -183,6 +200,9 @@ pub struct Limits {
     pub watcher_min_refresh_gap_ms: f64,
     pub watcher_batches_per_sec_max: f64,
     pub rss_max_mb: f64,
+    /// UI bench 峰值私有内存上限（Windows PrivateUsage 提交字节 / Linux RssAnon）。
+    /// 默认 300 MB，取 §6.4「常规工作集 300–500 MB」下沿，严于原 RSS 上限。
+    pub rss_private_max_mb: f64,
     pub soak_rss_max_mb: f64,
     pub soak_rss_growth_mb: f64,
     pub uigraph_first_paint_ms: f64,
@@ -210,6 +230,7 @@ impl Default for Limits {
             watcher_min_refresh_gap_ms: 500.0,
             watcher_batches_per_sec_max: 2.0,
             rss_max_mb: 500.0,
+            rss_private_max_mb: 300.0,
             soak_rss_max_mb: 500.0,
             soak_rss_growth_mb: 50.0,
             uigraph_first_paint_ms: 300.0,
@@ -239,6 +260,7 @@ impl Limits {
             "watcher_min_refresh_gap_ms" => (self.watcher_min_refresh_gap_ms, Direction::Min),
             "watcher_batches_per_sec_max" => (self.watcher_batches_per_sec_max, Direction::Max),
             "rss_max_mb" => (self.rss_max_mb, Direction::Max),
+            "rss_private_max_mb" => (self.rss_private_max_mb, Direction::Max),
             "soak_rss_max_mb" => (self.soak_rss_max_mb, Direction::Max),
             "soak_rss_growth_mb" => (self.soak_rss_growth_mb, Direction::Max),
             "uigraph_first_paint_ms" => (self.uigraph_first_paint_ms, Direction::Max),
@@ -274,6 +296,7 @@ impl Limits {
             "watcher_min_refresh_gap_ms" => self.watcher_min_refresh_gap_ms = value,
             "watcher_batches_per_sec_max" => self.watcher_batches_per_sec_max = value,
             "rss_max_mb" => self.rss_max_mb = value,
+            "rss_private_max_mb" => self.rss_private_max_mb = value,
             "soak_rss_max_mb" => self.soak_rss_max_mb = value,
             "soak_rss_growth_mb" => self.soak_rss_growth_mb = value,
             "uigraph_first_paint_ms" => self.uigraph_first_paint_ms = value,
@@ -350,6 +373,32 @@ impl Budget {
             }
             "soak_sample_interval_ms" => {
                 self.general.soak_sample_interval_ms = parse_u64(raw, key)?.max(50);
+            }
+            "refresh_hz" => {
+                let v = parse_u64(raw, key)?;
+                if v > 1000 {
+                    return Err(format!("refresh_hz 超出合理范围（0..=1000），收到 {v}"));
+                }
+                self.general.refresh_hz = v;
+            }
+            "refresh_adaptive" => {
+                self.general.refresh_adaptive = parse_bool(raw, key)?;
+            }
+            "vsync_p99_slack_factor" => {
+                let v = parse_f64(raw)?;
+                if !v.is_finite() || v < 1.0 || v > 10.0 {
+                    return Err(format!(
+                        "vsync_p99_slack_factor 必须在 [1, 10] 内（>=1 表示不小于帧周期本身），收到 {raw}"
+                    ));
+                }
+                self.general.vsync_p99_slack_factor = v;
+            }
+            "vsync_fps_ratio" => {
+                let v = parse_f64(raw)?;
+                if !v.is_finite() || v <= 0.0 || v > 1.0 {
+                    return Err(format!("vsync_fps_ratio 必须在 (0, 1] 内，收到 {raw}"));
+                }
+                self.general.vsync_fps_ratio = v;
             }
             "ci_relax_multiplier" => {
                 let v = parse_f64(raw)?;
@@ -449,6 +498,16 @@ fn parse_u32(raw: &str, key: &str) -> Result<u32, String> {
         .map_err(|_| format!("{key} 必须为非负整数，收到 {raw:?}"))
 }
 
+fn parse_bool(raw: &str, key: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(format!(
+            "{key} 必须为布尔值（true/false 或 1/0），收到 {raw:?}"
+        )),
+    }
+}
+
 /// 解析极简 TOML：`[section]` 与 `key = value`，支持整行/行尾注释与引号字符串。
 type TomlEntries = Vec<((String, String), String)>;
 
@@ -529,6 +588,10 @@ pub fn render_budget(budget: &Budget) -> String {
     let _ = writeln!(s, "process_timeout_seconds = {}", g.process_timeout_seconds);
     let _ = writeln!(s, "soak_seconds = {}", g.soak_seconds);
     let _ = writeln!(s, "soak_sample_interval_ms = {}", g.soak_sample_interval_ms);
+    let _ = writeln!(s, "refresh_hz = {}", g.refresh_hz);
+    let _ = writeln!(s, "refresh_adaptive = {}", g.refresh_adaptive);
+    let _ = writeln!(s, "vsync_p99_slack_factor = {}", g.vsync_p99_slack_factor);
+    let _ = writeln!(s, "vsync_fps_ratio = {}", g.vsync_fps_ratio);
     let _ = writeln!(s, "ci_relax_multiplier = {}", g.ci_relax_multiplier);
     let _ = writeln!(s, "watcher_write_seconds = {}", g.watcher_write_seconds);
     let _ = writeln!(
@@ -572,6 +635,7 @@ mod tests {
         assert_eq!(budget.limits.commit_switch_cached_ms, 16.0);
         assert_eq!(budget.limits.large_diff_skeleton_ms, 150.0);
         assert_eq!(budget.limits.rss_max_mb, 500.0);
+        assert_eq!(budget.limits.rss_private_max_mb, 300.0);
         assert_eq!(budget.limits.watcher_min_refresh_gap_ms, 500.0);
     }
 
@@ -629,6 +693,27 @@ mod tests {
         assert_eq!(budget.limits.scroll_p99_ms, 20.0);
         assert!(budget.set_any("nope", "1").is_err());
         assert!(budget.set_any("scroll_p99_ms", "0").is_err());
+    }
+
+    #[test]
+    fn refresh_and_vsync_keys_validate_inputs() {
+        let mut budget = Budget::default();
+        budget.set_any("refresh_hz", "60").unwrap();
+        assert_eq!(budget.general.refresh_hz, 60);
+        assert!(budget.set_any("refresh_hz", "5000").is_err());
+        budget.set_any("refresh_adaptive", "false").unwrap();
+        assert!(!budget.general.refresh_adaptive);
+        budget.set_any("refresh_adaptive", "1").unwrap();
+        assert!(budget.general.refresh_adaptive);
+        assert!(budget.set_any("refresh_adaptive", "maybe").is_err());
+        budget.set_any("vsync_p99_slack_factor", "1.2").unwrap();
+        assert!((budget.general.vsync_p99_slack_factor - 1.2).abs() < 1e-9);
+        assert!(budget.set_any("vsync_p99_slack_factor", "0.9").is_err());
+        budget.set_any("vsync_fps_ratio", "0.98").unwrap();
+        assert!((budget.general.vsync_fps_ratio - 0.98).abs() < 1e-9);
+        assert!(budget.set_any("vsync_fps_ratio", "1.5").is_err());
+        budget.set_any("rss_private_max_mb", "280").unwrap();
+        assert_eq!(budget.limits.rss_private_max_mb, 280.0);
     }
 
     #[test]

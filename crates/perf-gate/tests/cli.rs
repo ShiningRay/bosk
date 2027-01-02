@@ -32,6 +32,8 @@ fn help_and_version_exit_zero() {
     assert!(text.contains("perf-gate — Bosk §6.4 性能门禁"));
     assert!(text.contains("--generate-small"));
     assert!(text.contains("--warn-only"));
+    assert!(text.contains("--idle-sample"));
+    assert!(text.contains("--refresh-hz"));
 
     let version = Command::new(bin())
         .arg("--version")
@@ -98,5 +100,42 @@ fn missing_fixtures_skip_with_hint_and_write_reports() {
     assert!(json.contains("\"key\": \"watcher_min_refresh_gap_ms\""));
     // skipped 行不产生 fail exit。
     assert!(json.contains("\"failed\": 0"));
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn idle_sample_alias_and_refresh_hz_are_accepted() {
+    let temp = unique_temp_dir("idle-alias");
+    let fixtures = temp.join("no-fixtures");
+    let report_dir = temp.join("report");
+    // 夹具缺失时 soak suite 跳过原因为「repo-1m 夹具缺失」，证明 --idle-sample 确实启用了静置秒数。
+    let output = Command::new(bin())
+        .args([
+            "--fixtures",
+            fixtures.to_str().unwrap(),
+            "--report-dir",
+            report_dir.to_str().unwrap(),
+            "--suites",
+            "soak",
+            "--idle-sample",
+            "600",
+            "--refresh-hz",
+            "60",
+        ])
+        .output()
+        .expect("run perf-gate with idle-sample");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "stdout:\n{stdout}");
+    assert!(stdout.contains("repo-1m 夹具缺失"), "stdout:\n{stdout}");
+    assert!(
+        !stdout.contains("未启用（--soak-seconds 600"),
+        "不应报未启用"
+    );
+
+    let bad = Command::new(bin())
+        .args(["--refresh-hz", "abc"])
+        .output()
+        .expect("run bad refresh-hz");
+    assert_eq!(bad.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&temp);
 }

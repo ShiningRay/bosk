@@ -2,6 +2,7 @@
 //! 50k 脏区 watcher 合并刷新压测、可选静置 RSS 采样，并输出报告文件。
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -14,17 +15,21 @@ use watcher::RepoWatcher;
 
 use crate::bench_parse::{BenchOutput, parse_verify};
 use crate::config::{Budget, Direction, LimitSpec, Platform};
+use crate::display::{self, VsyncAdjustment};
 use crate::fixture::{
     default_fixtures_dir, ensure_small_fixtures, fixture_generation_hint, looks_like_git_repo,
 };
+use crate::proctree;
 use crate::report::{
     FixtureSummary, Policy, Report, RunRecord, Sample, evaluate, now_utc_string, report_to_json,
     report_to_markdown,
 };
-use crate::rss;
-use crate::stats::median;
+use crate::rss::{self, WorkingSetBreakdown};
+use crate::stats::{mean, median};
 
 pub const SUITE_NAMES: &[&str] = &["graph", "diff", "status", "watcher", "uigraph", "soak"];
+/// 树杀之后等待管道读取线程看到 EOF 的有界宽限（防孙进程持有管道导致永久 join 卡死）。
+const READER_JOIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -42,6 +47,7 @@ pub struct Options {
     pub relax: Option<f64>,
     pub cold_runs: Option<u32>,
     pub soak_seconds: Option<u64>,
+    pub refresh_hz: Option<u64>,
     pub suites: Option<String>,
     pub generate_small: bool,
     pub regenerate_small: bool,
@@ -154,6 +160,10 @@ pub struct RunResult {
     pub stderr: String,
     pub duration_ms: f64,
     pub peak_rss_bytes: Option<u64>,
+    pub peak_private_bytes: Option<u64>,
+    pub end_breakdown: Option<WorkingSetBreakdown>,
+    /// 若在 `READER_JOIN_GRACE` 内读取线程仍未收到 EOF 而被 detach（避免卡死），置 true。
+    pub readers_detached: bool,
 }
 
 impl RunResult {
@@ -170,9 +180,11 @@ pub fn run_command(program: &Path, args: &[String], opts: &RunOpts) -> Result<Ru
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    proctree::prepare_command(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 {} 失败: {e}", program.display()))?;
+    let tree = proctree::ChildTree::bind(&child);
     let pid = child.id();
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -213,60 +225,68 @@ pub fn run_command(program: &Path, args: &[String], opts: &RunOpts) -> Result<Ru
     let start = Instant::now();
     let deadline = start + opts.timeout;
     let mut peak_rss: Option<u64> = None;
+    let mut peak_private: Option<u64> = None;
+    let mut kernel_peak_private: Option<u64> = None;
+    let mut end_breakdown: Option<WorkingSetBreakdown> = None;
     let mut exit_code: Option<i32> = None;
     let mut timed_out = false;
     let mut killed_after_done = false;
     let mut last_sample: Option<Instant> = None;
     let mut marker_seen_at: Option<Instant> = None;
+    let mut child_exited = false;
 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 exit_code = status.code();
+                child_exited = true;
                 break;
             }
             Ok(None) => {}
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                for handle in readers {
-                    let _ = handle.join();
-                }
+                tree.kill_tree_and_wait(&mut child, false);
+                let _ = join_readers_bounded(readers, READER_JOIN_GRACE);
                 return Err(format!("等待 {} 失败: {err}", program.display()));
             }
         }
         let now = Instant::now();
         if last_sample.is_none_or(|t| now.duration_since(t) >= opts.rss_interval) {
-            if let Some(bytes) = rss::sample_rss_bytes(pid) {
-                peak_rss = Some(peak_rss.map_or(bytes, |prev| prev.max(bytes)));
+            if let Some(sample) = rss::sample_memory(pid) {
+                peak_rss =
+                    Some(peak_rss.map_or(sample.rss_bytes, |prev| prev.max(sample.rss_bytes)));
+                if let Some(p) = sample.private_bytes {
+                    peak_private = Some(peak_private.map_or(p, |prev: u64| prev.max(p)));
+                }
+                if sample.kernel_peak_private_bytes.is_some() {
+                    kernel_peak_private = sample.kernel_peak_private_bytes;
+                }
             }
             last_sample = Some(now);
         }
         if let Some(marker) = opts.stop_marker.as_deref() {
             if marker_seen_at.is_none() && stdout_contains_line(&stdout_buf, marker) {
+                // bench 已完成（不影响帧耗时埋点）：在收尾宽限内抓一次工作集构成快照，
+                // 区分私有常驻页与 mmap 的 pack/idx 页缓存。
+                end_breakdown = rss::sample_working_set_breakdown(pid);
                 marker_seen_at = Some(now);
             }
             if let Some(seen_at) = marker_seen_at
                 && now.duration_since(seen_at) >= opts.done_grace
             {
-                let _ = child.kill();
-                let _ = child.wait();
                 killed_after_done = true;
                 break;
             }
         }
         if now >= deadline {
             timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
 
-    for handle in readers {
-        let _ = handle.join();
-    }
+    // 即使直接子进程已自行退出，也清理仍持有管道的孙进程（Job/进程组/后代快照）后再 join。
+    tree.kill_tree_and_wait(&mut child, child_exited);
+    let readers_detached = join_readers_bounded(readers, READER_JOIN_GRACE);
     let stdout = {
         let guard = stdout_buf
             .lock()
@@ -287,7 +307,33 @@ pub fn run_command(program: &Path, args: &[String], opts: &RunOpts) -> Result<Ru
         stderr,
         duration_ms: start.elapsed().as_secs_f64() * 1000.0,
         peak_rss_bytes: peak_rss,
+        peak_private_bytes: match (peak_private, kernel_peak_private) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        },
+        end_breakdown,
+        readers_detached,
     })
+}
+
+/// 有界等待读取线程结束：正常在树杀后毫秒级 EOF 退出；极端情况下（不可控非后代句柄持有者）
+/// 超时后 drop JoinHandle（detach），线程仅持有 `Arc<Mutex<Vec<u8>>>` 缓冲，不会悬垂引用或卡死主流程。
+fn join_readers_bounded(readers: Vec<thread::JoinHandle<()>>, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    while readers.iter().any(|h| !h.is_finished()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut detached = false;
+    for handle in readers {
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            detached = true;
+            drop(handle);
+        }
+    }
+    detached
 }
 
 fn stdout_contains_line(buf: &Arc<Mutex<Vec<u8>>>, marker: &str) -> bool {
@@ -430,6 +476,10 @@ fn record_from_run(
     parsed: &BenchOutput,
     success: bool,
 ) -> RunRecord {
+    let (_, end_priv_res, end_mapped_res, end_img_res) = res
+        .end_breakdown
+        .map(|b| b.to_mb_parts())
+        .unwrap_or((0.0, None, None, None));
     RunRecord {
         suite: suite.to_string(),
         mode: mode.to_string(),
@@ -440,6 +490,10 @@ fn record_from_run(
         killed_after_done: res.killed_after_done,
         duration_ms: res.duration_ms,
         peak_rss_mb: res.peak_rss_bytes.map(bytes_to_mb),
+        peak_private_mb: res.peak_private_bytes.map(bytes_to_mb),
+        end_private_resident_mb: end_priv_res,
+        end_file_mapped_resident_mb: end_mapped_res,
+        end_image_resident_mb: end_img_res,
         done_marker: parsed.done,
         error: if success {
             None
@@ -447,7 +501,13 @@ fn record_from_run(
             Some(failure_detail(res, parsed))
         },
         metrics: parsed.flat_numbers(),
-        flags: parsed.flat_texts(),
+        flags: {
+            let mut flags = parsed.flat_texts();
+            if res.readers_detached {
+                flags.insert("readers_detached".to_string(), "true".to_string());
+            }
+            flags
+        },
     }
 }
 
@@ -543,6 +603,11 @@ struct Gate<'a> {
     samples: Vec<Sample>,
     runs: Vec<RunRecord>,
     peak: PeakTracker,
+    peak_private: PeakTracker,
+    suite_peaks: BTreeMap<&'static str, f64>,
+    breakdowns: Vec<(String, WorkingSetBreakdown)>,
+    warnings: Vec<String>,
+    report_dir: &'a Path,
 }
 
 impl<'a> Gate<'a> {
@@ -552,6 +617,21 @@ impl<'a> Gate<'a> {
             rss_interval: Duration::from_millis(self.budget.general.rss_sample_interval_ms),
             stop_marker: Some(stop_marker.to_string()),
             done_grace: Duration::from_millis(done_grace_ms),
+        }
+    }
+
+    fn track_run_memory(&mut self, suite: &'static str, source: &str, res: &RunResult) {
+        self.peak.update(res.peak_rss_bytes, source);
+        self.peak_private.update(res.peak_private_bytes, source);
+        if let Some(bytes) = res.peak_rss_bytes {
+            let entry = self.suite_peaks.entry(suite).or_insert(0.0);
+            let mb = bytes_to_mb(bytes);
+            if mb > *entry {
+                *entry = mb;
+            }
+        }
+        if let Some(bd) = res.end_breakdown {
+            self.breakdowns.push((source.to_string(), bd));
         }
     }
 
@@ -590,9 +670,10 @@ impl<'a> Gate<'a> {
                     let success = !res.timed_out
                         && (res.natural_success() || res.killed_after_done)
                         && parsed.done;
-                    self.peak.update(
-                        res.peak_rss_bytes,
+                    self.track_run_memory(
+                        "graph",
                         &format!("ui-workbench --bench run {}", attempt + 1),
+                        &res,
                     );
                     let record = record_from_run("graph", &mode, &argv, &res, &parsed, success);
                     if success {
@@ -715,7 +796,7 @@ impl<'a> Gate<'a> {
         ));
         self.samples.push(median_sample(
             "graph_scroll_fps",
-            "历史列表滚动帧率（≥110 FPS 目标，中位数）",
+            "历史列表滚动帧率（中位数）",
             "fps",
             "scroll_fps_min",
             src,
@@ -725,7 +806,7 @@ impl<'a> Gate<'a> {
         ));
         self.samples.push(median_sample(
             "graph_scroll_p99_ms",
-            "滚动帧耗时 p99（<16 ms 目标，中位数）",
+            "滚动帧耗时 p99（中位数）",
             "ms",
             "scroll_p99_ms",
             src,
@@ -790,7 +871,7 @@ impl<'a> Gate<'a> {
         ));
         self.samples.push(Sample::skipped(
             "graph_scroll_fps",
-            "历史列表滚动帧率（≥110 FPS 目标，中位数）",
+            "历史列表滚动帧率（中位数）",
             "fps",
             "scroll_fps_min",
             src,
@@ -798,7 +879,7 @@ impl<'a> Gate<'a> {
         ));
         self.samples.push(Sample::skipped(
             "graph_scroll_p99_ms",
-            "滚动帧耗时 p99（<16 ms 目标，中位数）",
+            "滚动帧耗时 p99（中位数）",
             "ms",
             "scroll_p99_ms",
             src,
@@ -822,8 +903,7 @@ impl<'a> Gate<'a> {
                 let success = !res.timed_out
                     && (res.natural_success() || res.killed_after_done)
                     && parsed.done;
-                self.peak
-                    .update(res.peak_rss_bytes, "ui-workbench --diff-bench");
+                self.track_run_memory("diff", "ui-workbench --diff-bench", &res);
                 let record = record_from_run("diff", "diff-bench", &argv, &res, &parsed, success);
                 if !success {
                     let reason = format!("diff bench 未完成：{}", failure_detail(&res, &parsed));
@@ -906,7 +986,7 @@ impl<'a> Gate<'a> {
                 ));
                 self.samples.push(single_sample(
                     "large_diff_scroll_fps",
-                    "50k Diff 滚动帧率（≥110 FPS 目标）",
+                    "50k Diff 滚动帧率",
                     "fps",
                     "large_diff_scroll_fps_min",
                     src,
@@ -1007,7 +1087,7 @@ impl<'a> Gate<'a> {
         ));
         self.samples.push(Sample::skipped(
             "large_diff_scroll_fps",
-            "50k Diff 滚动帧率（≥110 FPS 目标）",
+            "50k Diff 滚动帧率",
             "fps",
             "large_diff_scroll_fps_min",
             src,
@@ -1051,7 +1131,7 @@ impl<'a> Gate<'a> {
         ));
         self.samples.push(Sample::missing(
             "large_diff_scroll_fps",
-            "50k Diff 滚动帧率（≥110 FPS 目标）",
+            "50k Diff 滚动帧率",
             "fps",
             "large_diff_scroll_fps_min",
             src,
@@ -1081,8 +1161,7 @@ impl<'a> Gate<'a> {
                     && (res.natural_success() || res.killed_after_done)
                     && parsed.done
                     && entries.is_some_and(|v| v > 0.0);
-                self.peak
-                    .update(res.peak_rss_bytes, "ui-workbench --status-bench");
+                self.track_run_memory("status", "ui-workbench --status-bench", &res);
                 let record =
                     record_from_run("status", "status-bench", &argv, &res, &parsed, success);
                 if !success {
@@ -1252,7 +1331,6 @@ impl<'a> Gate<'a> {
                     timed_out: false,
                     killed_after_done: false,
                     duration_ms: m.duration_ms,
-                    peak_rss_mb: None,
                     done_marker: true,
                     error: if m.batches > 0 {
                         None
@@ -1260,7 +1338,7 @@ impl<'a> Gate<'a> {
                         Some("压测期间未收到 ChangeBatch".to_string())
                     },
                     metrics,
-                    flags: BTreeMap::new(),
+                    ..Default::default()
                 });
                 let detail = format!(
                     "{}；写入 {} 次（{} 文件，{} 秒）；批次数 {}（{:.2} 批/秒）；单批最大路径 {}；截断批 {}",
@@ -1403,8 +1481,7 @@ impl<'a> Gate<'a> {
                 let success = !res.timed_out
                     && (res.natural_success() || res.killed_after_done)
                     && parsed.done;
-                self.peak
-                    .update(res.peak_rss_bytes, "ui-graph --bench --verify");
+                self.track_run_memory("uigraph", "ui-graph --bench --verify", &res);
                 let record =
                     record_from_run("uigraph", "bench+verify", &argv, &res, &parsed, success);
                 if !success {
@@ -1601,7 +1678,7 @@ impl<'a> Gate<'a> {
     }
 
     fn push_rss_row(&mut self) {
-        let label = "UI bench 运行期峰值 RSS（常规工作集 ≤300–500 MB）";
+        let label = "UI bench 运行期峰值 RSS（总 WorkingSet，含 mmap pack/idx 页缓存）";
         let src = "external RSS sampler";
         let api = if cfg!(target_os = "windows") {
             "K32GetProcessMemoryInfo"
@@ -1612,6 +1689,28 @@ impl<'a> Gate<'a> {
         } else {
             "unsupported"
         };
+        let ui_runs_attempted = self.runs.iter().any(|r| {
+            matches!(r.suite.as_str(), "graph" | "diff" | "status" | "uigraph")
+                && r.mode != "in-process"
+        });
+        let suite_summary = {
+            let names = [
+                ("graph", "workbench --bench"),
+                ("diff", "workbench --diff-bench"),
+                ("status", "workbench --status-bench"),
+                ("uigraph", "ui-graph --bench"),
+            ];
+            names
+                .iter()
+                .filter_map(|(k, label)| {
+                    self.suite_peaks
+                        .get(k)
+                        .map(|mb| format!("{label} {mb:.1} MB"))
+                })
+                .collect::<Vec<_>>()
+                .join("；")
+        };
+
         if let Some(bytes) = self.peak.bytes {
             self.samples.push(Sample::measured(
                 "rss_peak_mb",
@@ -1620,15 +1719,12 @@ impl<'a> Gate<'a> {
                 bytes_to_mb(bytes),
                 "rss_max_mb",
                 src,
-                &format!("峰值来自 {}；系统接口 {}", self.peak.source, api),
+                &format!(
+                    "峰值来自 {}；各场景峰值：{suite_summary}；系统接口 {api}；总 WorkingSet/VmRSS 含 mmap pack/idx 文件页缓存（OS 可回收），私有口径见 rss_private_peak_mb",
+                    self.peak.source
+                ),
             ));
-            return;
-        }
-        let ui_runs_attempted = self.runs.iter().any(|r| {
-            matches!(r.suite.as_str(), "graph" | "diff" | "status" | "uigraph")
-                && r.mode != "in-process"
-        });
-        if !rss::supported() {
+        } else if !rss::supported() {
             self.samples.push(Sample::skipped(
                 "rss_peak_mb",
                 label,
@@ -1656,6 +1752,134 @@ impl<'a> Gate<'a> {
                 "未运行 UI bench（二进制或夹具缺失，或未选择对应 suite）",
             ));
         }
+
+        let priv_label = "UI bench 运行期峰值私有内存（私有工作集上界，不含文件页缓存）";
+        let priv_api = if cfg!(target_os = "windows") {
+            "PrivateUsage 私有提交字节（Windows 内核 PeakPrivateUsage 峰值，≥私有常驻工作集）"
+        } else {
+            "/proc/<pid>/status RssAnon（匿名常驻页）"
+        };
+        if !rss::private_supported() {
+            self.samples.push(Sample::skipped(
+                "rss_private_peak_mb",
+                priv_label,
+                "MB",
+                "rss_private_max_mb",
+                src,
+                "当前平台未实现私有内存口径（Windows PrivateUsage / Linux RssAnon）",
+            ));
+        } else if let Some(bytes) = self.peak_private.bytes {
+            self.samples.push(
+                Sample::measured(
+                    "rss_private_peak_mb",
+                    priv_label,
+                    "MB",
+                    bytes_to_mb(bytes),
+                    "rss_private_max_mb",
+                    src,
+                    &format!(
+                        "峰值来自 {}；口径 {priv_api}；各场景峰值总 RSS：{suite_summary}",
+                        self.peak_private.source
+                    ),
+                )
+                .with_target_note("§6.4 常规工作集（不含已缓存文件 buffer）取私有口径，300 MB 为 300–500 MB 区间下沿"),
+            );
+        } else if ui_runs_attempted {
+            self.samples.push(Sample::missing(
+                "rss_private_peak_mb",
+                priv_label,
+                "MB",
+                "rss_private_max_mb",
+                src,
+                "UI bench 已启动但未采到私有内存数据",
+            ));
+        } else {
+            self.samples.push(Sample::skipped(
+                "rss_private_peak_mb",
+                priv_label,
+                "MB",
+                "rss_private_max_mb",
+                src,
+                "未运行 UI bench（二进制或夹具缺失，或未选择对应 suite）",
+            ));
+        }
+
+        let mut max_priv_res: Option<(f64, &str)> = None;
+        let mut max_mapped_res: Option<(f64, &str)> = None;
+        for (source, bd) in &self.breakdowns {
+            if let Some(p) = bd.private_resident_bytes {
+                let mb = bytes_to_mb(p);
+                if max_priv_res.is_none_or(|(cur, _)| mb > cur) {
+                    max_priv_res = Some((mb, source.as_str()));
+                }
+            }
+            if let Some(m) = bd.file_mapped_resident_bytes {
+                let mb = bytes_to_mb(m);
+                if max_mapped_res.is_none_or(|(cur, _)| mb > cur) {
+                    max_mapped_res = Some((mb, source.as_str()));
+                }
+            }
+        }
+        if let Some((mb, source)) = max_priv_res {
+            self.samples.push(Sample::info(
+                "rss_private_resident_max_mb",
+                "bench 结束快照私有常驻内存最大值（信息）",
+                "MB",
+                mb,
+                src,
+                &format!(
+                    "快照最高值来自 {source}（各 run 报告后 QueryWorkingSetEx / smaps_rollup）"
+                ),
+            ));
+        }
+        if let Some((mb, source)) = max_mapped_res {
+            self.samples.push(Sample::info(
+                "rss_file_mapped_snapshot_max_mb",
+                "bench 结束快照文件映射常驻页最大值（MEM_MAPPED，含 pack/idx，信息）",
+                "MB",
+                mb,
+                src,
+                &format!(
+                    "快照最高值来自 {source}；文件映射页属于 OS 页缓存、可回收，不计入私有工作集"
+                ),
+            ));
+        }
+        info_if_present(
+            &mut self.samples,
+            "graph_peak_rss_mb",
+            "ui-workbench --bench 各次峰值 RSS 最大值（信息）",
+            "MB",
+            src,
+            self.suite_peaks.get("graph").copied(),
+            "总 WorkingSet（含 mmap 页缓存），用于按场景定位 RSS 峰值",
+        );
+        info_if_present(
+            &mut self.samples,
+            "diff_peak_rss_mb",
+            "ui-workbench --diff-bench 峰值 RSS（信息）",
+            "MB",
+            src,
+            self.suite_peaks.get("diff").copied(),
+            "总 WorkingSet",
+        );
+        info_if_present(
+            &mut self.samples,
+            "status_peak_rss_mb",
+            "ui-workbench --status-bench 峰值 RSS（信息）",
+            "MB",
+            src,
+            self.suite_peaks.get("status").copied(),
+            "总 WorkingSet",
+        );
+        info_if_present(
+            &mut self.samples,
+            "uigraph_peak_rss_mb",
+            "ui-graph --bench 峰值 RSS（信息）",
+            "MB",
+            src,
+            self.suite_peaks.get("uigraph").copied(),
+            "总 WorkingSet（含 mmap 页缓存）",
+        );
     }
 
     fn run_soak(&mut self) {
@@ -1696,10 +1920,41 @@ impl<'a> Gate<'a> {
                 metrics.insert("samples".to_string(), soak.samples.len() as f64);
                 metrics.insert("duration_ms".to_string(), soak.duration_ms);
                 let early = soak.early_exit_code;
-                self.peak.update(soak.peak_rss_bytes, "ui-workbench soak");
+                let csv_path = self.report_dir.join("soak-rss-samples.csv");
+                let csv_note = match fs::write(&csv_path, render_soak_csv(&soak.samples)) {
+                    Ok(()) => format!("完整逐点序列已写入 {}", csv_path.display()),
+                    Err(e) => {
+                        let msg = format!("写入 {} 失败: {e}", csv_path.display());
+                        self.warnings.push(format!("soak CSV 写出失败：{msg}"));
+                        msg
+                    }
+                };
+                let (_, end_priv_res, end_mapped_res, end_img_res) = soak
+                    .end_breakdown
+                    .map(|b| b.to_mb_parts())
+                    .unwrap_or((0.0, None, None, None));
+                let breakdown_note = match (soak.baseline_breakdown, soak.end_breakdown) {
+                    (Some(start_bd), Some(end_bd)) => {
+                        format!(
+                            "首尾工作集快照：起点 [{}] → 终点 [{}]",
+                            start_bd.describe(),
+                            end_bd.describe()
+                        )
+                    }
+                    _ => "首尾工作集构成快照未采集（当前平台不支持或进程已退出）".to_string(),
+                };
+                if let Some(slope) = soak.slope_mb_per_min {
+                    metrics.insert("rss_slope_mb_per_min".to_string(), slope);
+                }
+                if let Some(robust) = soak.robust_growth_mb {
+                    metrics.insert("rss_robust_growth_mb".to_string(), robust);
+                }
+                if let Some(ppeak) = soak.peak_private_bytes {
+                    metrics.insert("private_peak_mb".to_string(), bytes_to_mb(ppeak));
+                }
                 self.runs.push(RunRecord {
                     suite: "soak".to_string(),
-                    mode: "idle RSS soak".to_string(),
+                    mode: "idle RSS soak (normal mode, no --bench)".to_string(),
                     argv,
                     exit_code: early,
                     success: early.is_none() && soak.samples.len() >= 2,
@@ -1707,6 +1962,10 @@ impl<'a> Gate<'a> {
                     killed_after_done: early.is_none(),
                     duration_ms: soak.duration_ms,
                     peak_rss_mb: soak.peak_rss_bytes.map(bytes_to_mb),
+                    peak_private_mb: soak.peak_private_bytes.map(bytes_to_mb),
+                    end_private_resident_mb: end_priv_res,
+                    end_file_mapped_resident_mb: end_mapped_res,
+                    end_image_resident_mb: end_img_res,
                     done_marker: false,
                     error: early.map(|code| format!("进程提前退出 exit={code}")),
                     metrics,
@@ -1728,12 +1987,18 @@ impl<'a> Gate<'a> {
                             "soak_rss_max_mb",
                             src,
                             &format!(
-                                "{}；静置 {} s，采样 {} 次（每 {} ms），系统接口 {}",
+                                "{}；静置 {} s（实际 {:.1}s），采样 {} 次（每 {} ms），峰值私有内存 {} MB；{}；{}；{}",
                                 self.fixture_suffix(self.repo_path),
                                 seconds,
+                                soak.duration_ms / 1000.0,
                                 soak.samples.len(),
                                 self.budget.general.soak_sample_interval_ms,
-                                "外部 RSS sampler"
+                                soak.peak_private_bytes
+                                    .map(|b| format!("{:.1}", bytes_to_mb(b)))
+                                    .unwrap_or_else(|| "—".to_string()),
+                                breakdown_note,
+                                csv_note,
+                                "总 WorkingSet 含 mmap pack/idx 页缓存，私有增长见 soak_private_*",
                             ),
                         ));
                     }
@@ -1744,23 +2009,72 @@ impl<'a> Gate<'a> {
                     Some(growth) => {
                         self.samples.push(Sample::measured(
                             "soak_rss_growth_mb",
-                            "长驻内存静置 RSS 增长（5s 基线后）",
+                            "长驻内存静置 RSS 增长（末次-5s基线端点差）",
                             "MB",
                             growth,
                             "soak_rss_growth_mb",
                             src,
                             &format!(
-                                "采样 {} 次；增长 = 末次 - 基线（{}）",
+                                "采样 {} 次；端点增长 = 末次 - 基线（{}）；窗口中位数差 {:.2} MB；OLS 斜率 {} MB/min；端点差受瞬时采样值影响，稳定泄漏判断同时参考窗口差与斜率",
                                 soak.samples.len(),
                                 if soak.duration_ms > 10_000.0 {
                                     ">=5s 首次采样"
                                 } else {
                                     "中点后首次采样"
-                                }
+                                },
+                                soak.robust_growth_mb.unwrap_or(0.0),
+                                soak.slope_mb_per_min
+                                    .map(|v| format!("{v:.4}"))
+                                    .unwrap_or_else(|| "—".to_string()),
                             ),
                         ));
                     }
                     None => self.push_soak_missing(src, "静置采样点不足（<2），无法计算 RSS 增长"),
+                }
+                if let Some(p_growth) = soak.private_growth_mb {
+                    self.samples.push(Sample::info(
+                        "soak_private_growth_mb",
+                        "长驻内存静置私有内存端点增长（信息，不含 mmap 页缓存）",
+                        "MB",
+                        p_growth,
+                        src,
+                        &format!(
+                            "私有口径 {}；端点差 {:.2} MB，窗口中位数差 {} MB，OLS 斜率 {} MB/min；峰值私有 {} MB；{}",
+                            if cfg!(target_os = "windows") {
+                                "PrivateUsage 私有提交字节"
+                            } else {
+                                "RssAnon 匿名常驻页"
+                            },
+                            p_growth,
+                            soak.private_robust_growth_mb
+                                .map(|v| format!("{v:.2}"))
+                                .unwrap_or_else(|| "—".to_string()),
+                            soak.private_slope_mb_per_min
+                                .map(|v| format!("{v:.4}"))
+                                .unwrap_or_else(|| "—".to_string()),
+                            soak.peak_private_bytes
+                                .map(|b| format!("{:.1}", bytes_to_mb(b)))
+                                .unwrap_or_else(|| "—".to_string()),
+                            csv_note
+                        ),
+                    ));
+                }
+                if let Some(r) = soak.robust_growth_mb {
+                    self.samples.push(Sample::info(
+                        "soak_rss_robust_growth_mb",
+                        "长驻内存静置 RSS 窗口中位数增长（信息，抗端点毛刺）",
+                        "MB",
+                        r,
+                        src,
+                        &format!(
+                            "基线窗口中位数 → 尾窗口中位数之差（{}）",
+                            if soak.duration_ms >= 120_000.0 {
+                                "基线 5–65s，尾窗口末 60s"
+                            } else {
+                                "短采样：首 1/4 样本 → 末 1/4 样本"
+                            }
+                        ),
+                    ));
                 }
             }
             Err(err) => {
@@ -1788,7 +2102,7 @@ impl<'a> Gate<'a> {
         ));
         self.samples.push(Sample::skipped(
             "soak_rss_growth_mb",
-            "长驻内存静置 RSS 增长（5s 基线后）",
+            "长驻内存静置 RSS 增长（末次-5s基线端点差）",
             "MB",
             "soak_rss_growth_mb",
             src,
@@ -1807,7 +2121,7 @@ impl<'a> Gate<'a> {
         ));
         self.samples.push(Sample::missing(
             "soak_rss_growth_mb",
-            "长驻内存静置 RSS 增长（5s 基线后）",
+            "长驻内存静置 RSS 增长（末次-5s基线端点差）",
             "MB",
             "soak_rss_growth_mb",
             src,
@@ -1945,14 +2259,122 @@ fn run_watcher_stress(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoakSample {
+    pub elapsed_ms: f64,
+    pub rss_bytes: u64,
+    pub private_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrowthStats {
+    pub endpoint_growth_mb: f64,
+    pub robust_growth_mb: f64,
+    pub slope_mb_per_min: f64,
+}
+
+/// 纯函数：由 `(elapsed_ms, value_mb)` 序列计算端点增长、窗口中位数差与 OLS 斜率。
+/// - 端点增长：末点 - 基线点（时长 >10s 时基线为 >=5s 首样本，否则中点后首样本），与旧口径一致；
+/// - 窗口中位数差：时长 >=120s 时取 5–65s 基线窗口与末 60s 尾窗口中位数之差，短采样取首/末 1/4 样本中位数之差；
+/// - OLS 斜率：基线点之后所有样本的一元线性回归斜率，单位 MB/分钟。
+pub fn compute_growth_stats(points: &[(f64, f64)], duration_ms: f64) -> Option<GrowthStats> {
+    if points.len() < 2 || !duration_ms.is_finite() || duration_ms <= 0.0 {
+        return None;
+    }
+    let baseline_idx = if duration_ms > 10_000.0 {
+        points.iter().position(|(ms, _)| *ms >= 5000.0).unwrap_or(0)
+    } else {
+        points
+            .iter()
+            .position(|(ms, _)| *ms >= duration_ms / 2.0)
+            .unwrap_or(0)
+    };
+    let endpoint_growth_mb = points[points.len() - 1].1 - points[baseline_idx].1;
+
+    let (base_vals, tail_vals): (Vec<f64>, Vec<f64>) = if duration_ms >= 120_000.0 {
+        let b: Vec<f64> = points
+            .iter()
+            .filter(|(ms, _)| *ms >= 5_000.0 && *ms < 65_000.0)
+            .map(|(_, v)| *v)
+            .collect();
+        let t: Vec<f64> = points
+            .iter()
+            .filter(|(ms, _)| *ms >= (duration_ms - 60_000.0).max(5_000.0))
+            .map(|(_, v)| *v)
+            .collect();
+        if b.is_empty() || t.is_empty() {
+            return None;
+        }
+        (b, t)
+    } else {
+        let q = (points.len() / 4).max(1);
+        (
+            points[..q].iter().map(|(_, v)| *v).collect(),
+            points[points.len() - q..].iter().map(|(_, v)| *v).collect(),
+        )
+    };
+    let robust_growth_mb = median(&tail_vals)? - median(&base_vals)?;
+
+    let xs: Vec<f64> = points[baseline_idx..].iter().map(|(ms, _)| *ms).collect();
+    let ys: Vec<f64> = points[baseline_idx..].iter().map(|(_, v)| *v).collect();
+    let slope_mb_per_min = if xs.len() >= 2 {
+        let mx = mean(&xs)?;
+        let my = mean(&ys)?;
+        let sxx: f64 = xs.iter().map(|x| (x - mx) * (x - mx)).sum();
+        if sxx > 0.0 {
+            let sxy: f64 = xs
+                .iter()
+                .zip(ys.iter())
+                .map(|(x, y)| (x - mx) * (y - my))
+                .sum();
+            sxy / sxx * 60_000.0
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    Some(GrowthStats {
+        endpoint_growth_mb,
+        robust_growth_mb,
+        slope_mb_per_min,
+    })
+}
+
+/// 将静置采样逐点序列渲染为 CSV（elapsed_ms, rss_mb, private_mb；无私有数据时留空）。
+pub fn render_soak_csv(samples: &[SoakSample]) -> String {
+    let mut out = String::from("elapsed_ms,rss_mb,private_mb\n");
+    for s in samples {
+        let priv_col = s
+            .private_bytes
+            .map(|b| format!("{:.3}", bytes_to_mb(b)))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{:.0},{:.3},{priv_col}",
+            s.elapsed_ms,
+            bytes_to_mb(s.rss_bytes)
+        );
+    }
+    out
+}
+
 #[derive(Debug, Default)]
 struct SoakResult {
-    samples: Vec<(f64, u64)>,
+    samples: Vec<SoakSample>,
     duration_ms: f64,
     peak_rss_bytes: Option<u64>,
     max_rss_bytes: Option<u64>,
     growth_mb: Option<f64>,
+    robust_growth_mb: Option<f64>,
+    slope_mb_per_min: Option<f64>,
+    peak_private_bytes: Option<u64>,
+    private_growth_mb: Option<f64>,
+    private_robust_growth_mb: Option<f64>,
+    private_slope_mb_per_min: Option<f64>,
     early_exit_code: Option<i32>,
+    baseline_breakdown: Option<WorkingSetBreakdown>,
+    end_breakdown: Option<WorkingSetBreakdown>,
 }
 
 fn run_soak_process(
@@ -1966,14 +2388,19 @@ fn run_soak_process(
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    proctree::prepare_command(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 {} 失败: {e}", program.display()))?;
+    let tree = proctree::ChildTree::bind(&child);
     let pid = child.id();
     let start = Instant::now();
     let deadline = start + duration;
-    let mut samples: Vec<(f64, u64)> = Vec::new();
+    let duration_target_ms = duration.as_secs_f64() * 1000.0;
+    let warmup_ms = (duration_target_ms / 2.0).min(5000.0);
+    let mut samples: Vec<SoakSample> = Vec::new();
     let mut early_exit_code: Option<i32> = None;
+    let mut baseline_breakdown: Option<WorkingSetBreakdown> = None;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1982,14 +2409,21 @@ fn run_soak_process(
             }
             Ok(None) => {}
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree.kill_tree_and_wait(&mut child, false);
                 return Err(format!("等待 {} 失败: {err}", program.display()));
             }
         }
         let now = Instant::now();
-        if let Some(bytes) = rss::sample_rss_bytes(pid) {
-            samples.push((now.duration_since(start).as_secs_f64() * 1000.0, bytes));
+        let elapsed_ms = now.duration_since(start).as_secs_f64() * 1000.0;
+        if let Some(mem) = rss::sample_memory(pid) {
+            samples.push(SoakSample {
+                elapsed_ms,
+                rss_bytes: mem.rss_bytes,
+                private_bytes: mem.private_bytes,
+            });
+            if baseline_breakdown.is_none() && elapsed_ms >= warmup_ms {
+                baseline_breakdown = rss::sample_working_set_breakdown(pid);
+            }
         }
         if now >= deadline {
             break;
@@ -1998,38 +2432,45 @@ fn run_soak_process(
         let sleep_for = interval.min(remaining).max(Duration::from_millis(10));
         thread::sleep(sleep_for);
     }
-    if early_exit_code.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let peak_rss_bytes = samples.iter().map(|(_, bytes)| *bytes).max();
-    let max_rss_bytes = peak_rss_bytes;
-    let growth_mb = if samples.len() >= 2 {
-        let baseline_idx = if duration_ms > 10_000.0 {
-            samples
-                .iter()
-                .position(|(ms, _)| *ms >= 5000.0)
-                .unwrap_or(0)
-        } else {
-            samples
-                .iter()
-                .position(|(ms, _)| *ms >= duration_ms / 2.0)
-                .unwrap_or(0)
-        };
-        let first = samples[baseline_idx].1 as f64;
-        let last = samples[samples.len() - 1].1 as f64;
-        Some((last - first) / (1024.0 * 1024.0))
+    let end_breakdown = if early_exit_code.is_none() {
+        rss::sample_working_set_breakdown(pid)
     } else {
         None
     };
+    if early_exit_code.is_none() {
+        tree.kill_tree_and_wait(&mut child, false);
+    } else {
+        tree.kill_tree_and_wait(&mut child, true);
+    }
+    let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let peak_rss_bytes = samples.iter().map(|s| s.rss_bytes).max();
+    let max_rss_bytes = peak_rss_bytes;
+    let rss_points: Vec<(f64, f64)> = samples
+        .iter()
+        .map(|s| (s.elapsed_ms, bytes_to_mb(s.rss_bytes)))
+        .collect();
+    let rss_stats = compute_growth_stats(&rss_points, duration_ms);
+    let private_points: Vec<(f64, f64)> = samples
+        .iter()
+        .filter_map(|s| s.private_bytes.map(|b| (s.elapsed_ms, bytes_to_mb(b))))
+        .collect();
+    let priv_stats = compute_growth_stats(&private_points, duration_ms);
+    let peak_private_bytes = samples.iter().filter_map(|s| s.private_bytes).max();
     Ok(SoakResult {
         samples,
         duration_ms,
         peak_rss_bytes,
         max_rss_bytes,
-        growth_mb,
+        growth_mb: rss_stats.map(|s| s.endpoint_growth_mb),
+        robust_growth_mb: rss_stats.map(|s| s.robust_growth_mb),
+        slope_mb_per_min: rss_stats.map(|s| s.slope_mb_per_min),
+        peak_private_bytes,
+        private_growth_mb: priv_stats.map(|s| s.endpoint_growth_mb),
+        private_robust_growth_mb: priv_stats.map(|s| s.robust_growth_mb),
+        private_slope_mb_per_min: priv_stats.map(|s| s.slope_mb_per_min),
         early_exit_code,
+        baseline_breakdown,
+        end_breakdown,
     })
 }
 
@@ -2084,6 +2525,16 @@ pub fn run(opts: Options) -> Result<RunOutcome, String> {
     if let Some(seconds) = opts.soak_seconds {
         budget.general.soak_seconds = seconds;
     }
+    if let Some(hz) = opts.refresh_hz {
+        budget
+            .set_general("refresh_hz", &hz.to_string())
+            .map_err(|e| format!("--refresh-hz {hz}: {e}"))?;
+    }
+    let refresh = display::resolve_refresh_hz(budget.general.refresh_hz);
+    let mut eval_budget = budget.clone();
+    let vsync_adj: Option<VsyncAdjustment> = refresh.effective_hz.and_then(|hz| {
+        display::apply_vsync_adjustment(&mut eval_budget.limits, &budget.general, hz)
+    });
     let env_relax = match nonempty_env("BOSK_PERF_RELAX") {
         Some(raw) => Some(
             raw.trim()
@@ -2178,13 +2629,22 @@ pub fn run(opts: Options) -> Result<RunOutcome, String> {
             .to_string(),
     );
     notes.push(
-        "长驻内存 §6.4 完整 10 分钟静置需 --soak-seconds 600；默认跳过，仅以 UI bench 运行期峰值 RSS 作常规工作集门禁。"
+        "长驻内存 §6.4 完整 10 分钟静置需 --soak-seconds 600（或别名 --idle-sample 600）；默认跳过，未跑时表格标「跳过」。"
             .to_string(),
     );
     notes.push(
-        "§6.4 的滚动 ≥110 FPS / p99 <16 ms 对应 120Hz 屏；60Hz vsync 屏帧间隔天然约 16.67 ms（约 60 FPS），默认阈值不放松，可用 --set/--limit 显式覆盖后复测。"
+        "长驻内存口径：rss_peak_mb 保留总 WorkingSet/VmRSS 峰值硬门禁（含 gix mmap 的 pack/idx 文件页缓存，属于 OS 可回收页）；rss_private_peak_mb 为私有内存硬门禁（Windows PrivateUsage / Linux RssAnon，上限取 rss_private_max_mb，不含文件页缓存），各 run 另附报告后工作集构成快照（私有常驻 / MEM_MAPPED 文件映射 / MEM_IMAGE 镜像）。"
             .to_string(),
     );
+    notes.push(format!("刷新率判定：{}", refresh.describe()));
+    if let Some(adj) = &vsync_adj {
+        notes.push(adj.summary_note.clone());
+    } else {
+        notes.push(
+            "未启用 vsync 等效阈值（刷新率未知、>=120Hz 或 refresh_adaptive=false）：滚动与缓存首帧阈值严格取配置原值，不做自动放宽。"
+                .to_string(),
+        );
+    }
     notes.push(
         "watcher 压测直接改写 dirty 夹具的工作区文件（与 crates/watcher/tests/stress.rs 同口径，不改变 tracker 结构）。"
             .to_string(),
@@ -2214,6 +2674,12 @@ pub fn run(opts: Options) -> Result<RunOutcome, String> {
         notes: fixture_notes,
     };
 
+    let report_dir = opts
+        .report_dir
+        .unwrap_or_else(|| PathBuf::from("target/perf-gate"));
+    fs::create_dir_all(&report_dir)
+        .map_err(|e| format!("创建报告目录 {} 失败: {e}", report_dir.display()))?;
+
     let mut gate = Gate {
         budget: &budget,
         platform,
@@ -2227,6 +2693,11 @@ pub fn run(opts: Options) -> Result<RunOutcome, String> {
         samples: Vec::new(),
         runs: Vec::new(),
         peak: PeakTracker::default(),
+        peak_private: PeakTracker::default(),
+        suite_peaks: BTreeMap::new(),
+        breakdowns: Vec::new(),
+        warnings: Vec::new(),
+        report_dir: &report_dir,
     };
 
     for suite in SUITE_NAMES {
@@ -2261,9 +2732,19 @@ pub fn run(opts: Options) -> Result<RunOutcome, String> {
         gate.push_soak_skipped("ui-workbench <repo> 静置", "未选择该 suite（--suites）");
     }
 
-    let samples = std::mem::take(&mut gate.samples);
+    let mut samples = std::mem::take(&mut gate.samples);
     let runs = std::mem::take(&mut gate.runs);
-    let rows = evaluate(samples, &budget, &policy);
+    notes.extend(gate.warnings.iter().cloned());
+    if let Some(adj) = &vsync_adj {
+        for sample in samples.iter_mut() {
+            if let Some(key) = sample.limit_key.as_deref()
+                && let Some(note) = adj.notes_by_limit_key.get(key)
+            {
+                sample.target_note = Some(note.clone());
+            }
+        }
+    }
+    let rows = evaluate(samples, &eval_budget, &policy);
     let report = Report {
         generated_at_utc: now_utc_string(),
         platform,
@@ -2276,11 +2757,6 @@ pub fn run(opts: Options) -> Result<RunOutcome, String> {
     };
     let json = report_to_json(&report);
     let markdown = report_to_markdown(&report);
-    let report_dir = opts
-        .report_dir
-        .unwrap_or_else(|| PathBuf::from("target/perf-gate"));
-    fs::create_dir_all(&report_dir)
-        .map_err(|e| format!("创建报告目录 {} 失败: {e}", report_dir.display()))?;
     let json_path = report_dir.join("perf-report.json");
     let markdown_path = report_dir.join("perf-report.md");
     fs::write(&json_path, &json).map_err(|e| format!("写入 {} 失败: {e}", json_path.display()))?;
@@ -2373,6 +2849,55 @@ mod tests {
     }
 
     #[test]
+    fn growth_stats_constant_linear_and_short_runs() {
+        assert!(compute_growth_stats(&[], 10_000.0).is_none());
+        assert!(compute_growth_stats(&[(0.0, 1.0)], 10_000.0).is_none());
+        // 600s 线性增长：1s +0.01 MB → 每分钟 +0.6 MB；端点差 ≈ 尾-基线。
+        let linear: Vec<(f64, f64)> = (0..=600)
+            .map(|s| (s as f64 * 1000.0, 450.0 + s as f64 * 0.01))
+            .collect();
+        let st = compute_growth_stats(&linear, 600_000.0).expect("linear stats");
+        assert!((st.slope_mb_per_min - 0.6).abs() < 1e-9, "{st:?}");
+        // 基线窗口 5..64s 共 60 点中位数 = (450.34+450.35)/2 = 450.345；尾窗口 540..=600s 中位数 t=570 → 455.70，差 5.355。
+        assert!((st.robust_growth_mb - 5.355).abs() < 1e-9, "{st:?}");
+        assert!((st.endpoint_growth_mb - 5.95).abs() < 1e-6);
+        // 完全稳定：增长与斜率均 ≈ 0。
+        let flat: Vec<(f64, f64)> = (0..=600).map(|s| (s as f64 * 1000.0, 448.0)).collect();
+        let st_flat = compute_growth_stats(&flat, 600_000.0).unwrap();
+        assert!(st_flat.endpoint_growth_mb.abs() < 1e-9);
+        assert!(st_flat.robust_growth_mb.abs() < 1e-9);
+        assert!(st_flat.slope_mb_per_min.abs() < 1e-9);
+        // 短采样 <10s 取中点后首样本做端点基线。
+        let short: Vec<(f64, f64)> = (0..=60)
+            .map(|i| (i as f64 * 100.0, 100.0 + i as f64))
+            .collect();
+        let st_short = compute_growth_stats(&short, 6_000.0).unwrap();
+        assert!((st_short.endpoint_growth_mb - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn soak_csv_has_header_and_rows() {
+        let samples = vec![
+            SoakSample {
+                elapsed_ms: 0.0,
+                rss_bytes: 100 * 1024 * 1024,
+                private_bytes: Some(50 * 1024 * 1024),
+            },
+            SoakSample {
+                elapsed_ms: 1000.0,
+                rss_bytes: 101 * 1024 * 1024,
+                private_bytes: None,
+            },
+        ];
+        let csv = render_soak_csv(&samples);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "elapsed_ms,rss_mb,private_mb");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1], "0,100.000,50.000");
+        assert_eq!(lines[2], "1000,101.000,");
+    }
+
+    #[test]
     fn run_command_captures_output_and_exit_code() {
         let opts = RunOpts {
             timeout: Duration::from_secs(10),
@@ -2438,5 +2963,50 @@ mod tests {
         assert!(!res.timed_out);
         assert!(res.stdout.contains("BENCH done"));
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn run_command_reaps_grandchildren_holding_stdout_pipes() {
+        // 回归测试（issue #129 实测卡死 10 分钟以上）：孙进程继承 stdout 睡眠 30s，
+        // 父进程输出 done 后 runner 必须杀掉整棵进程树，让 reader 收到 EOF 自然结束
+        // （readers_detached=false 证明不是靠 2s 有界 detach 跳过，而是孙进程真的被回收）。
+        let opts = RunOpts {
+            timeout: Duration::from_secs(15),
+            rss_interval: Duration::from_millis(50),
+            stop_marker: Some("BENCH done".to_string()),
+            done_grace: Duration::from_millis(100),
+        };
+        let start = Instant::now();
+        let res = if cfg!(target_os = "windows") {
+            let script = "Start-Process -FilePath powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 30' -NoNewWindow; Write-Output 'BENCH done'; Start-Sleep -Seconds 30";
+            run_command(
+                Path::new("powershell"),
+                &[
+                    "-NoProfile".to_string(),
+                    "-Command".to_string(),
+                    script.to_string(),
+                ],
+                &opts,
+            )
+        } else {
+            let script = "(sleep 30) & echo 'BENCH done'; exec sleep 30";
+            run_command(
+                Path::new("sh"),
+                &["-c".to_string(), script.to_string()],
+                &opts,
+            )
+        }
+        .expect("spawn grandchild pipe script");
+        assert!(res.killed_after_done, "should stop after marker");
+        assert!(res.stdout.contains("BENCH done"));
+        assert!(
+            !res.readers_detached,
+            "孙进程持有 stdout 管道未随树杀关闭（reader 超时 detach）"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "树杀+管道回收耗时不应接近孙进程寿命，实测 {:?}",
+            start.elapsed()
+        );
     }
 }

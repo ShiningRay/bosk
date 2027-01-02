@@ -22,6 +22,8 @@ perf-gate — Bosk §6.4 性能门禁（issue #43）
   --limit <KEY=VALUE>     覆盖阈值键（可重复；如 --limit graph_first_paint_ms=350）
   --cold-runs <N>         冷启动 / graph bench 重复次数（默认 10，取中位数）
   --soak-seconds <N>      静置 RSS 采样秒数（默认 0 跳过；§6.4 完整验证用 600）
+  --idle-sample <N>       --soak-seconds 的长时静置采样别名（如 --idle-sample 600，写 soak-rss-samples.csv）
+  --refresh-hz <HZ>       显示器刷新率（默认 0=自动检测；Windows 自动检测，其它平台未知时保持 120Hz 严格基准）
   --generate-small        生成/使用小型合成夹具 repo-small / dirty-small 快速冒烟
   --regenerate-small      重建小型合成夹具
 
@@ -39,7 +41,7 @@ perf-gate — Bosk §6.4 性能门禁（issue #43）
 环境变量:
   BOSK_PERF_FIXTURES / BOSK_BENCH_FIXTURES   夹具根目录
   BOSK_PERF_CONFIG                          外部 TOML 配置
-  BOSK_PERF_COLD_RUNS, BOSK_PERF_SOAK_SECONDS, ...
+  BOSK_PERF_COLD_RUNS, BOSK_PERF_SOAK_SECONDS, BOSK_PERF_REFRESH_HZ, ...
   BOSK_PERF_LIMIT_GRAPH_FIRST_PAINT_MS, ... 单阈值覆盖
   BOSK_PERF_WARN_ONLY=1, BOSK_PERF_RELAX=1.5, BOSK_PERF_SUITES=graph,diff
   BOSK_UI_WORKBENCH_BIN, BOSK_UI_GRAPH_BIN
@@ -108,6 +110,19 @@ fn parse_args() -> Result<Option<Options>, String> {
                     raw.parse::<u64>()
                         .map_err(|_| format!("--soak-seconds 需要非负整数，收到 {raw:?}"))?,
                 );
+            }
+            "--idle-sample" => {
+                let raw = next_value(&mut args, &arg)?;
+                opts.soak_seconds = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("--idle-sample 需要非负整数秒数，收到 {raw:?}"))?,
+                );
+            }
+            "--refresh-hz" => {
+                let raw = next_value(&mut args, &arg)?;
+                opts.refresh_hz = Some(raw.parse::<u64>().map_err(|_| {
+                    format!("--refresh-hz 需要非负整数 Hz（0=自动），收到 {raw:?}")
+                })?);
             }
             "--suites" => opts.suites = Some(next_value(&mut args, &arg)?),
             "--relax" => {

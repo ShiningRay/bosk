@@ -22,6 +22,20 @@ process_timeout_seconds = 600
 # 长驻内存静置采样秒数；0 = 跳过（§6.4 完整验证用 600，即 10 分钟）。
 soak_seconds = 0
 soak_sample_interval_ms = 1000
+# 显示器刷新率（Hz）：0 = 自动检测（仅 Windows 经 EnumDisplaySettingsW 检测主显示器；
+# 其它平台或不支持时保持 §6.4 120Hz 严格基准阈值，可用 --refresh-hz 或 --set refresh_hz 指定）。
+refresh_hz = 0
+# vsync 等价口径（issue #129）：刷新率已知且 < 120Hz 时，
+#   滚动 p99 上限 = max(scroll_*_p99_ms, vsync_p99_slack_factor * 1000 / refresh_hz)
+#   滚动 FPS 下限 = min(scroll_*_fps_min, vsync_fps_ratio * refresh_hz)
+#   缓存命中首帧上限 = max(commit_switch_cached_ms, vsync_p99_slack_factor * 1000 / refresh_hz)
+# 依据：vsync 屏帧间隔被量化在整数倍帧周期（60Hz≈16.67ms），p99<16ms 物理上不可能达到；
+# 1.2×帧周期（60Hz 约 20ms）容忍调度抖动但仍会拦住漏帧（2×帧周期≈33.3ms）；
+# FPS 下限 0.98×刷新率 要求接近满帧（60Hz 下 ≥58.8 FPS，59Hz 报告值下 ≥57.82 FPS，允许 p50=16.69ms 的 59.9fps 舍入），掉到半帧率即失败。
+# 120Hz 及以上计算结果等于原 §6.4 阈值（max(16, 10)=16、min(110, 117.6)=110），不放松高刷屏判据。
+refresh_adaptive = true
+vsync_p99_slack_factor = 1.2
+vsync_fps_ratio = 0.98
 # CI 模式（--ci）下阈值放宽倍数：上限 * 倍数，下限 / 倍数；并自动 warn-only。
 # 目的：GitHub runner 共享/虚拟化噪声大，避免误报阻断；本地真机保持 1.0。
 ci_relax_multiplier = 1.5
@@ -69,6 +83,12 @@ watcher_batches_per_sec_max = 2
 
 # --- §6.4 长驻内存（常规工作集 <= 300–500 MB，收紧到 500 MB 上限） ---
 rss_max_mb = 500
+# 私有内存峰值预算（issue #129 新增，严于 500 MB）：Windows 取 PrivateUsage（私有提交字节，
+# 为私有常驻工作集的上界），Linux 取 RssAnon（匿名常驻页）。gix 遍历仓库时 mmap 的 pack/idx
+# 文件页属于 OS 页缓存（MEM_MAPPED，可回收/共享），不计入私有工作集；§6.4 原文亦注明
+# 「常规工作集 ≤ 300–500 MB（不含已缓存的文件内容大 buffer）」。这里取 300 MB 下沿做硬门禁。
+# rss_max_mb=500 与 rss_peak_mb 仍保留并按总 WorkingSet/VmRSS 严格判定，不隐藏原口径。
+rss_private_max_mb = 300
 # 静置 10 分钟 RSS 峰值与增长上限（增长上限为工程默认目标）。
 soak_rss_max_mb = 500
 soak_rss_growth_mb = 50
