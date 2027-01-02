@@ -536,10 +536,94 @@ fn gpg_failure_with_output(
     error
 }
 
+/// Parsed `gpg --version` result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpgVersion {
+    /// GPG program that answered.
+    pub program: PathBuf,
+    /// Version string, e.g. `2.4.9`.
+    pub version: String,
+    /// First non-empty `gpg --version` line.
+    pub raw: String,
+}
+
+/// Parse the version token from `gpg --version` output.
+pub fn parse_gpg_version(output: &str) -> Result<String, SigningError> {
+    let first_line = first_nonempty_line(output).ok_or_else(|| SigningError::Parse {
+        context: "gpg version",
+        message: "gpg --version returned empty output".to_owned(),
+    })?;
+    for token in first_line.split_whitespace() {
+        let candidate = token.trim_matches(|ch: char| {
+            !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+'))
+        });
+        if candidate
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
+            && candidate.chars().any(|ch| ch.is_ascii_digit())
+        {
+            return Ok(candidate.to_owned());
+        }
+    }
+    Err(SigningError::Parse {
+        context: "gpg version",
+        message: format!("no version found in {first_line:?}"),
+    })
+}
+
+/// Run `gpg --version` with the default detected gpg program.
+pub fn gpg_version() -> Result<GpgVersion, SigningError> {
+    let program = detect_gpg_program()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "gpg".to_owned());
+    gpg_version_with(&program)
+}
+
+/// Run `<program> --version` (injectable binary path for tests).
+pub fn gpg_version_with(program: &str) -> Result<GpgVersion, SigningError> {
+    let args = vec!["--version".to_owned()];
+    let output = run_command(program, &args, "gpg version", None, &[], None)?;
+    if !output.success {
+        return Err(command_failed("gpg version", program, &args, &output));
+    }
+    let text = if output.stdout.trim().is_empty() {
+        &output.stderr
+    } else {
+        &output.stdout
+    };
+    let raw = first_nonempty_line(text).unwrap_or("").to_owned();
+    let version = parse_gpg_version(text)?;
+    Ok(GpgVersion {
+        program: PathBuf::from(program),
+        version,
+        raw,
+    })
+}
+
+/// True when `gpg --version` succeeds with the detected gpg program.
+pub fn gpg_available() -> bool {
+    gpg_version().is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn parses_gpg_version_variants() {
+        assert_eq!(
+            parse_gpg_version("gpg (GnuPG) 2.4.9\nlibgcrypt 1.12.2\n").unwrap(),
+            "2.4.9"
+        );
+        assert_eq!(
+            parse_gpg_version("gpg (GnuPG/MacGPG2) 2.4.1\n").unwrap(),
+            "2.4.1"
+        );
+        assert!(parse_gpg_version("").is_err());
+        assert!(parse_gpg_version("gpg (GnuPG)\n").is_err());
+    }
 
     #[test]
     fn parses_multiple_uids_subkeys_and_expiration() {

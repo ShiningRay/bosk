@@ -20,6 +20,14 @@
 //!   comment, optionally queries fingerprints via `ssh-keygen -lf`, generates
 //!   `<email> namespaces="git" <pubkey>` lines and idempotently upserts them
 //!   into an allowed signers file.
+//! - **SSH agent / key listing** ([`ssh_agent`]): probes `ssh-add -l`
+//!   ([`list_ssh_agent_keys`]), handles missing agents / no identities without
+//!   panicking, detects `SSH_AUTH_SOCK`, and merges `~/.ssh/*.pub` keys with
+//!   agent identities into [`SshKeyListing`] with accurate `in_agent` flags.
+//! - **GPG environment check** ([`gpg`]): [`gpg_available`] / [`gpg_version`]
+//!   run `gpg --version` and parse [`GpgVersion`]. Pinentry dialogs are
+//!   configured externally by gpg-agent/pinentry; Bosk does not embed or
+//!   configure pinentry.
 //! - **git config** ([`config`]): reads/writes `gpg.format`,
 //!   `user.signingkey`, `commit.gpgsign`, `tag.gpgsign`, `gpg.program`,
 //!   `gpg.ssh.program`, `gpg.ssh.allowedSignersFile` through `git config`
@@ -48,6 +56,7 @@ pub mod gpg;
 pub mod model;
 mod process;
 pub mod ssh;
+pub mod ssh_agent;
 pub mod verify;
 
 pub use args::{commit_sign_args, tag_sign_args};
@@ -59,8 +68,9 @@ pub use config::{
 };
 pub use error::SigningError;
 pub use gpg::{
-    GpgKey, GpgKeygenRequest, GpgOptions, GpgSubkey, detect_gpg_program, generate_gpg_key,
-    generate_gpg_key_with, list_secret_keys, list_secret_keys_with, parse_colons,
+    GpgKey, GpgKeygenRequest, GpgOptions, GpgSubkey, GpgVersion, detect_gpg_program,
+    generate_gpg_key, generate_gpg_key_with, gpg_available, gpg_version, gpg_version_with,
+    list_secret_keys, list_secret_keys_with, parse_colons, parse_gpg_version,
     render_gpg_batch_params,
 };
 pub use model::{
@@ -71,6 +81,12 @@ pub use ssh::{
     AllowedSignersUpdate, SshPublicKey, allowed_signers_line, detect_ssh_keygen_program,
     list_ssh_public_keys, list_ssh_public_keys_with_fingerprints, parse_ssh_public_key,
     remove_allowed_signer, ssh_key_fingerprint, unique_emails, upsert_allowed_signer,
+};
+pub use ssh_agent::{
+    SshAgentInfo, SshAgentKey, SshAgentOptions, SshAgentState, SshKeyEntry, SshKeyListOptions,
+    SshKeyListing, detect_ssh_add_program, list_ssh_agent_keys, list_ssh_agent_keys_with,
+    list_ssh_keys, list_ssh_keys_with, normalize_agent_key_type, parse_ssh_add_list, ssh_auth_sock,
+    ssh_auth_sock_from,
 };
 pub use verify::{
     VerifyOptions, combine_verify_output, first_output_line, parse_git_goodness,
