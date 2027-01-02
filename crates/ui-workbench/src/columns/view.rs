@@ -36,7 +36,7 @@ use crate::columns::model::{
     ColumnEntry, ColumnLoadKind, ColumnLoadStats, ColumnModel, ColumnTier, DEFAULT_COLUMN_WIDTH,
     MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, VISIBLE_POLL_INTERVAL, clamp_width,
 };
-use crate::columns::project::{ProjectStore, ProjectsFile};
+use crate::columns::projects::{ProjectStore, ProjectsFile};
 use crate::columns::scheduler::{ColumnScheduler, RefreshReason, RefreshRequest};
 use crate::commit_graph::{CommitGraphSession, SessionEntry};
 use crate::diff_view::DiffBridge;

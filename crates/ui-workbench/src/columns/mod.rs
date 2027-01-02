@@ -8,7 +8,7 @@
 //!   Project 保存切换 / 列级错误边界 / 非焦点列仅轻量状态）。
 
 pub mod model;
-pub mod project;
+pub mod projects;
 pub mod scheduler;
 pub mod view;
 
@@ -18,6 +18,6 @@ pub use model::{
     DEFAULT_PROJECT_NAME, MAX_COLUMN_WIDTH, MAX_VISIBLE_COLUMNS, MIN_COLUMN_WIDTH, ProjectColumn,
     VISIBLE_POLL_INTERVAL, clamp_width,
 };
-pub use project::{PROJECTS_FILE_NAME, PROJECTS_VERSION, ProjectStore, ProjectsFile};
+pub use projects::{PROJECTS_FILE_NAME, PROJECTS_VERSION, ProjectStore, ProjectsFile};
 pub use scheduler::{ColumnScheduler, RefreshReason, RefreshRequest, SlotStats};
 pub use view::{ColumnsOptions, ColumnsView, load_restored_columns_mode, projects_file};
