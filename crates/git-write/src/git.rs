@@ -370,16 +370,19 @@ pub(crate) fn classify_commit_failure(
     stdout: &str,
     stderr: &str,
 ) -> WriteError {
-    let combined_lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    let combined = format!("{stderr}\n{stdout}");
+    let combined_lower = combined.to_ascii_lowercase();
     let summary = first_nonempty_line(stderr)
         .or_else(|| first_nonempty_line(stdout))
         .unwrap_or("no output");
     if is_lock_conflict(&combined_lower) {
+        let lock_path = extract_lock_path(stdout, stderr);
+        let hint = lock_conflict_hint(lock_path.as_deref());
         return WriteError {
             kind: WriteErrorKind::LockConflict,
             context: "commit",
             message: format!(
-                "git commit failed{}: {summary}",
+                "git commit failed{}: {summary}{hint}",
                 exit_code
                     .map(|code| format!(" (exit {code})"))
                     .unwrap_or_default()
@@ -393,14 +396,18 @@ pub(crate) fn classify_commit_failure(
     if let Some(signing_kind) = classify_signing_failure(&format!("{stderr}\n{stdout}")) {
         return signing_write_error("commit signing", exit_code, stderr, signing_kind);
     }
+    let permission = is_permission_failure(&combined_lower);
     let message = format!(
-        "git commit failed{}: {}",
+        "git commit failed{}: {}{}",
         exit_code
             .map(|code| format!(" (exit {code})"))
             .unwrap_or_default(),
-        summary
+        summary,
+        if permission { permission_hint() } else { "" }
     );
-    let kind = if is_precondition(&combined_lower) {
+    let kind = if permission {
+        WriteErrorKind::Other
+    } else if is_precondition(&combined_lower) {
         WriteErrorKind::Precondition
     } else {
         WriteErrorKind::Other
@@ -453,10 +460,98 @@ pub(crate) fn first_nonempty_line(text: &str) -> Option<&str> {
 }
 
 pub(crate) fn is_lock_conflict(lower: &str) -> bool {
+    if is_permission_failure(lower)
+        && !lower.contains("file exists")
+        && !lower.contains("already exists")
+    {
+        return false;
+    }
     lower.contains("index.lock")
         || lower.contains("head.lock")
         || (lower.contains("unable to create") && lower.contains(".lock"))
         || lower.contains("another git process seems to be running")
+}
+
+/// 权限拒绝 / 只读仓库（不是锁冲突，重试无意义）。
+pub(crate) fn is_permission_failure(lower: &str) -> bool {
+    [
+        "permission denied",
+        "access is denied",
+        "operation not permitted",
+        "read-only file system",
+        "readonly database",
+        "read-only database",
+        "is read-only",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// 权限失败时的恢复提示（追加到错误消息）。
+pub(crate) fn permission_hint() -> &'static str {
+    "; permission denied or read-only repository: git-write made no changes to index/HEAD/worktree. Restore write permission (or clear the read-only attribute/ACL) on the repository .git directory/index, then retry."
+}
+
+/// 从 git 输出中提取锁文件路径（`Unable to create '<path>': File exists` 等）。
+pub(crate) fn extract_lock_path(stdout: &str, stderr: &str) -> Option<String> {
+    let combined = format!("{stderr}\n{stdout}");
+    for line in combined.lines() {
+        for marker in ["Unable to create '", "unable to create '"] {
+            if let Some(start) = line.find(marker) {
+                let rest = &line[start + marker.len()..];
+                if let Some(end) = rest.find('\'') {
+                    let raw = &rest[..end];
+                    if !raw.is_empty() {
+                        return Some(normalize_display_path_str(raw));
+                    }
+                }
+            }
+        }
+    }
+    for line in combined.lines() {
+        for token in line.split_whitespace() {
+            let cleaned = token
+                .trim_matches(|ch: char| matches!(ch, '\'' | '"' | ':' | ',' | ';' | '(' | ')'));
+            if cleaned.ends_with(".lock") && cleaned.len() > ".lock".len() {
+                return Some(normalize_display_path_str(cleaned));
+            }
+        }
+    }
+    None
+}
+
+/// 锁冲突恢复提示（含路径时带出路径；默认绝不自动删除锁）。
+pub(crate) fn lock_conflict_hint(lock_path: Option<&str>) -> String {
+    let location = lock_path
+        .map(|path| format!("lock file: {path}; "))
+        .unwrap_or_default();
+    format!(
+        "; {location}another git process may be using this repository (running git command, IDE/GUI, watcher or background fetch) or a stale lock was left behind. Wait for active git operations to finish, confirm no git process is using the repository, then manually remove the stale lock file if needed; git-write never deletes locks automatically."
+    )
+}
+
+/// 把路径字符串统一为当前平台的原生分隔符（Windows 将 `/` 转为 `\\`）。
+pub(crate) fn normalize_display_path_str(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        path.replace('/', "\\")
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
+}
+
+/// 把 `PathBuf` 统一为当前平台的原生分隔符。
+pub(crate) fn normalize_native_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
 }
 
 fn is_precondition(lower: &str) -> bool {

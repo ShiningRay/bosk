@@ -344,6 +344,11 @@ impl GitCliWriteEngine {
         on_event: &mut dyn FnMut(WriteEvent),
     ) -> Result<StashPushResult, StashError> {
         validate_stash_push_options(&options)?;
+        crate::safety::preflight_write(self.repo(), "stash push").map_err(|error| {
+            StashError::Failed {
+                error: Box::new(error),
+            }
+        })?;
         let before = self.stash_list()?;
         let before_top = before.first().map(|entry| entry.oid.clone());
         let argv = self.stash_push_argv(&options);
@@ -414,6 +419,11 @@ impl GitCliWriteEngine {
     ) -> Result<StashApplyResult, StashError> {
         let stash_ref = stash_ref.unwrap_or(DEFAULT_STASH_REF);
         validate_stash_ref(stash_ref)?;
+        crate::safety::preflight_write(self.repo(), "stash").map_err(|error| {
+            StashError::Failed {
+                error: Box::new(error),
+            }
+        })?;
         let oid = self.resolve_stash_ref(stash_ref)?;
         let context = operation.context();
         let argv = match operation {
@@ -486,6 +496,11 @@ impl GitCliWriteEngine {
     ) -> Result<StashDropOutcome, StashError> {
         let stash_ref = stash_ref.unwrap_or(DEFAULT_STASH_REF);
         validate_stash_ref(stash_ref)?;
+        crate::safety::preflight_write(self.repo(), "stash drop").map_err(|error| {
+            StashError::Failed {
+                error: Box::new(error),
+            }
+        })?;
         let oid = self.resolve_stash_ref(stash_ref)?;
         let argv = self.stash_drop_argv(stash_ref);
         on_event(WriteEvent::Command { argv: argv.clone() });
@@ -676,6 +691,7 @@ fn readback_failure(context: &'static str, message: String) -> StashError {
 fn capture_failure(context: &'static str, capture: &git::GitCapture) -> StashError {
     let lower = format!("{}\n{}", capture.stderr, capture.stdout).to_ascii_lowercase();
     let lock = git::is_lock_conflict(&lower);
+    let permission = !lock && git::is_permission_failure(&lower);
     let kind = if lock {
         WriteErrorKind::LockConflict
     } else {
@@ -684,12 +700,19 @@ fn capture_failure(context: &'static str, capture: &git::GitCapture) -> StashErr
     let summary = git::first_nonempty_line(&capture.stderr)
         .or_else(|| git::first_nonempty_line(&capture.stdout))
         .unwrap_or("no output");
+    let hint = if lock {
+        git::lock_conflict_hint(git::extract_lock_path(&capture.stdout, &capture.stderr).as_deref())
+    } else if permission {
+        git::permission_hint().to_owned()
+    } else {
+        String::new()
+    };
     StashError::Failed {
         error: Box::new(WriteError {
             kind,
             context,
             message: format!(
-                "git {context} failed{}: {summary}",
+                "git {context} failed{}: {summary}{hint}",
                 exit_suffix(capture.exit_code)
             ),
             lock_conflict: lock,
@@ -717,8 +740,11 @@ fn conflict_detection_failure(context: &'static str, error: impl std::fmt::Displ
 fn classify_stash_failure(context: &'static str, output: &git::WriteCommandOutput) -> StashError {
     let lower = format!("{}\n{}", output.stderr, output.stdout).to_ascii_lowercase();
     let lock = git::is_lock_conflict(&lower);
+    let permission = !lock && git::is_permission_failure(&lower);
     let kind = if lock {
         WriteErrorKind::LockConflict
+    } else if permission {
+        WriteErrorKind::Other
     } else if is_stash_precondition(&lower) {
         WriteErrorKind::Precondition
     } else {
@@ -727,12 +753,19 @@ fn classify_stash_failure(context: &'static str, output: &git::WriteCommandOutpu
     let summary = git::first_nonempty_line(&output.stderr)
         .or_else(|| git::first_nonempty_line(&output.stdout))
         .unwrap_or("no output");
+    let hint = if lock {
+        git::lock_conflict_hint(git::extract_lock_path(&output.stdout, &output.stderr).as_deref())
+    } else if permission {
+        git::permission_hint().to_owned()
+    } else {
+        String::new()
+    };
     StashError::Failed {
         error: Box::new(WriteError {
             kind,
             context,
             message: format!(
-                "git {context} failed{}: {summary}",
+                "git {context} failed{}: {summary}{hint}",
                 exit_suffix(output.exit_code)
             ),
             lock_conflict: lock,

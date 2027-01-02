@@ -221,6 +221,11 @@ impl GitCliWriteEngine {
         if let Some(start) = start {
             validate_start_point(start, "branch create")?;
         }
+        crate::safety::preflight_write(self.repo(), "branch create").map_err(|error| {
+            BranchError::Failed {
+                error: Box::new(error),
+            }
+        })?;
         on_event(WriteEvent::Command {
             argv: argv.to_vec(),
         });
@@ -246,6 +251,11 @@ impl GitCliWriteEngine {
         on_event: &mut dyn FnMut(WriteEvent),
     ) -> Result<WriteOutcome, BranchError> {
         validate_branch_name(name, "branch delete")?;
+        crate::safety::preflight_write(self.repo(), "branch delete").map_err(|error| {
+            BranchError::Failed {
+                error: Box::new(error),
+            }
+        })?;
         self.preflight_delete_branch(name)?;
         on_event(WriteEvent::Command {
             argv: argv.to_vec(),
@@ -274,6 +284,11 @@ impl GitCliWriteEngine {
     ) -> Result<WriteOutcome, BranchError> {
         validate_branch_name(old, "branch rename")?;
         validate_branch_name(new, "branch rename")?;
+        crate::safety::preflight_write(self.repo(), "branch rename").map_err(|error| {
+            BranchError::Failed {
+                error: Box::new(error),
+            }
+        })?;
         on_event(WriteEvent::Command {
             argv: argv.to_vec(),
         });
@@ -301,6 +316,11 @@ impl GitCliWriteEngine {
     ) -> Result<WriteOutcome, BranchError> {
         validate_remote(remote, "remote branch delete")?;
         validate_branch_name(name, "remote branch delete")?;
+        crate::safety::preflight_write(self.repo(), "remote branch delete").map_err(|error| {
+            BranchError::Failed {
+                error: Box::new(error),
+            }
+        })?;
         on_event(WriteEvent::Command {
             argv: argv.to_vec(),
         });
@@ -327,6 +347,11 @@ impl GitCliWriteEngine {
         on_event: &mut dyn FnMut(WriteEvent),
     ) -> Result<CheckoutOutcome, BranchError> {
         validate_branch_name(name, "checkout")?;
+        crate::safety::preflight_write(self.repo(), "checkout").map_err(|error| {
+            BranchError::Failed {
+                error: Box::new(error),
+            }
+        })?;
         self.preflight_checkout(Some(name), options)?;
         on_event(WriteEvent::Command {
             argv: argv.to_vec(),
@@ -354,6 +379,11 @@ impl GitCliWriteEngine {
         options: BranchOpOptions,
         on_event: &mut dyn FnMut(WriteEvent),
     ) -> Result<CheckoutOutcome, BranchError> {
+        crate::safety::preflight_write(self.repo(), "checkout").map_err(|error| {
+            BranchError::Failed {
+                error: Box::new(error),
+            }
+        })?;
         self.preflight_checkout(None, options)?;
         on_event(WriteEvent::Command {
             argv: argv.to_vec(),
@@ -512,19 +542,31 @@ fn combined_lower(output: &MutationOutput) -> String {
     format!("{}\n{}", output.stderr, output.stdout).to_ascii_lowercase()
 }
 
-fn lock_conflict(output: &MutationOutput) -> bool {
-    git::is_lock_conflict(&combined_lower(output))
+fn mutation_failure_details(output: &MutationOutput) -> (bool, bool, String) {
+    let lower = combined_lower(output);
+    let lock = git::is_lock_conflict(&lower);
+    let permission = !lock && git::is_permission_failure(&lower);
+    let hint = if lock {
+        git::lock_conflict_hint(git::extract_lock_path(&output.stdout, &output.stderr).as_deref())
+    } else if permission {
+        git::permission_hint().to_owned()
+    } else {
+        String::new()
+    };
+    (lock, permission, hint)
 }
 
 fn classify_create_failure(name: &str, output: &MutationOutput) -> BranchError {
-    let lock = lock_conflict(output);
+    let (lock, permission, hint) = mutation_failure_details(output);
     let kind = if lock {
         WriteErrorKind::LockConflict
+    } else if permission {
+        WriteErrorKind::Other
     } else {
         WriteErrorKind::Precondition
     };
     let message = format!(
-        "git branch failed for '{name}'{}: {}",
+        "git branch failed for '{name}'{}: {}{hint}",
         exit_suffix(output.exit_code),
         failure_summary(&output.stdout, &output.stderr)
     );
@@ -542,7 +584,7 @@ fn classify_create_failure(name: &str, output: &MutationOutput) -> BranchError {
 }
 
 fn classify_delete_failure(name: &str, output: &MutationOutput) -> BranchError {
-    let lock = lock_conflict(output);
+    let (lock, permission, hint) = mutation_failure_details(output);
     let lower = combined_lower(output);
     if !lock && lower.contains("not fully merged") {
         return BranchError::NotMerged {
@@ -552,11 +594,13 @@ fn classify_delete_failure(name: &str, output: &MutationOutput) -> BranchError {
     }
     let kind = if lock {
         WriteErrorKind::LockConflict
+    } else if permission {
+        WriteErrorKind::Other
     } else {
         WriteErrorKind::Precondition
     };
     let message = format!(
-        "git branch delete failed for '{name}'{}: {}",
+        "git branch delete failed for '{name}'{}: {}{hint}",
         exit_suffix(output.exit_code),
         failure_summary(&output.stdout, &output.stderr)
     );
@@ -574,14 +618,16 @@ fn classify_delete_failure(name: &str, output: &MutationOutput) -> BranchError {
 }
 
 fn classify_rename_failure(old: &str, new: &str, output: &MutationOutput) -> BranchError {
-    let lock = lock_conflict(output);
+    let (lock, permission, hint) = mutation_failure_details(output);
     let kind = if lock {
         WriteErrorKind::LockConflict
+    } else if permission {
+        WriteErrorKind::Other
     } else {
         WriteErrorKind::Precondition
     };
     let message = format!(
-        "git branch -m failed for '{old}' -> '{new}'{}: {}",
+        "git branch -m failed for '{old}' -> '{new}'{}: {}{hint}",
         exit_suffix(output.exit_code),
         failure_summary(&output.stdout, &output.stderr)
     );
@@ -599,20 +645,22 @@ fn classify_rename_failure(old: &str, new: &str, output: &MutationOutput) -> Bra
 }
 
 fn classify_checkout_failure(target: &str, output: &MutationOutput) -> BranchError {
-    let lock = lock_conflict(output);
+    let (lock, permission, hint) = mutation_failure_details(output);
     let kind = if lock {
         WriteErrorKind::LockConflict
+    } else if permission {
+        WriteErrorKind::Other
     } else {
         WriteErrorKind::Precondition
     };
     let lower = combined_lower(output);
-    let hint = if !lock && lower.contains("would be overwritten") {
+    let overwrite_hint = if !lock && lower.contains("would be overwritten") {
         " (local changes or untracked files would be overwritten by checkout)"
     } else {
         ""
     };
     let message = format!(
-        "git switch failed for {target}{}{hint}: {}",
+        "git switch failed for {target}{}{overwrite_hint}: {}{hint}",
         exit_suffix(output.exit_code),
         failure_summary(&output.stdout, &output.stderr)
     );
@@ -634,17 +682,19 @@ fn classify_remote_delete_failure(
     name: &str,
     output: &MutationOutput,
 ) -> BranchError {
-    let lock = lock_conflict(output);
+    let (lock, permission, hint) = mutation_failure_details(output);
     let lower = combined_lower(output);
     let kind = if lock {
         WriteErrorKind::LockConflict
+    } else if permission {
+        WriteErrorKind::Other
     } else if lower.contains("remote ref does not exist") || lower.contains("unable to delete") {
         WriteErrorKind::Precondition
     } else {
         WriteErrorKind::Remote
     };
     let message = format!(
-        "git push --delete failed for remote branch '{name}' on '{remote}'{}: {}",
+        "git push --delete failed for remote branch '{name}' on '{remote}'{}: {}{hint}",
         exit_suffix(output.exit_code),
         failure_summary(&output.stdout, &output.stderr)
     );
