@@ -17,6 +17,10 @@
 //! - #96 提交 / Amend → 底 dock [`panels::CommitPanel`]（[`commit_panel`]：
 //!   暂存列表 + 多行提交信息编辑框 + 提交/Amend/allow-empty/签名覆盖 +
 //!   钩子拒绝输出与按仓库草稿保留；写路径全部经 `git-write` API）
+//! - #94 冲突解决 → 底 dock [`panels::ConflictPanel`]（[`conflict_panel`]：
+//!   GPUI Kit `DiffConflict` 三方可视化（rebase 语义标签）+ 逐 hunk
+//!   Ours/Theirs/Both/Manual 选择 + 显式写入/标记已解决/Continue/Abort；
+//!   Quick Sync 冲突状态关联）
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
 //!
@@ -28,6 +32,7 @@
 
 pub mod commit_graph;
 pub mod commit_panel;
+pub mod conflict_panel;
 pub mod diff_view;
 pub mod github_pr;
 pub mod my_work;
@@ -50,6 +55,10 @@ pub use commit_panel::{
     COMMIT_STAGED_ROW_HEIGHT, CommitDraft, CommitDraftStore, CommitFailureKind, CommitView,
     stored_commit_draft, submit_gate,
 };
+pub use conflict_panel::{
+    CONFLICT_FILE_ROW_HEIGHT, ConflictActionKind, ConflictBanner, ConflictDemoRun,
+    ConflictSnapshot, DiffConflictInfo, HunkAction, build_diff3_text, choice_label, hunk_side_text,
+};
 pub use diff_view::{
     AppDiff, ChangedFile, CommitSelection, DIFF_CACHE_MAX_ENTRIES, DIFF_CACHE_MAX_PATCH_BYTES,
     DIFF_DEGRADE_MAX_BYTES, DIFF_DEGRADE_MAX_LINE_LEN, DIFF_PUMP_INTERVAL, DiffBenchRun,
@@ -70,8 +79,9 @@ pub use my_work::{
     MyWorkOptions, MyWorkPhase, MyWorkSnapshot,
 };
 pub use panels::{
-    COMMIT_PANEL, CommitListPanel, CommitPanel, DiffPanel, PR_PANEL, PrPanelRegistry,
-    PullRequestPanel, SidebarPanel, StatusPanel, activate_pr_panel, install_default_layout,
+    COMMIT_PANEL, CONFLICT_PANEL, CommitListPanel, CommitPanel, ConflictPanel,
+    ConflictPanelRegistry, DiffPanel, PR_PANEL, PrPanelRegistry, PullRequestPanel, SidebarPanel,
+    StatusPanel, activate_conflict_panel, activate_pr_panel, install_default_layout,
     register_workbench_panels,
 };
 pub use pr_ops::{

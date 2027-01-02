@@ -22,9 +22,12 @@ use gpui_kit::{
 };
 
 use crate::commit_graph::{CommitGraphSession, SessionEntry, SessionRegistry};
+use crate::conflict_panel::ConflictBanner;
 use crate::github_pr::{PrConfig, PrHub, PrPhase, PrSnapshot};
 use crate::my_work::{MyWorkHub, MyWorkOptions, MyWorkPhase, MyWorkSnapshot};
-use crate::panels::{activate_pr_panel, install_default_layout};
+use crate::panels::{
+    ConflictPanelRegistry, activate_conflict_panel, activate_pr_panel, install_default_layout,
+};
 use crate::preferences::{SettingsGlobal, open_preferences};
 use crate::state::{LayoutStore, TabState, WorkbenchState};
 use crate::virtual_list::{RowProvider, VirtualListDelegate, virtual_list_state};
@@ -421,6 +424,8 @@ pub struct WorkbenchView {
     /// 各标签 PR Hub 已观测 revision（后台泵去重）。
     seen_pr_revisions: Vec<u64>,
     seen_my_work_revision: u64,
+    /// 活动标签仓库的冲突横幅摘要（来自该标签 ConflictPanel 的刷新快照）。
+    conflict_banner: Option<ConflictBanner>,
 }
 
 impl WorkbenchView {
@@ -503,6 +508,7 @@ impl WorkbenchView {
             my_work_list,
             seen_pr_revisions: Vec::new(),
             seen_my_work_revision: 0,
+            conflict_banner: None,
         };
         for (ix, (path, tab_state)) in entries.into_iter().enumerate() {
             view.tabs
@@ -533,6 +539,7 @@ impl WorkbenchView {
                 }
                 SessionRegistry::detach(cx, tab.area.entity_id());
                 crate::panels::PrPanelRegistry::detach(cx, tab.area.entity_id());
+                ConflictPanelRegistry::detach(cx, tab.area.entity_id());
             }
         })
         .detach();
@@ -806,12 +813,45 @@ impl WorkbenchView {
             self.seen_my_work_revision = my_work_revision;
             changed = true;
         }
+        if self.refresh_conflict_banner(cx) {
+            changed = true;
+        }
         if changed {
             self.notification_list.update(cx, |_, cx| cx.notify());
             self.my_work_list.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
         changed
+    }
+
+    /// 活动标签冲突面板的横幅摘要（有冲突/进行中操作时展示在标签栏下方）。
+    pub fn conflict_banner(&self) -> Option<&ConflictBanner> {
+        self.conflict_banner.as_ref()
+    }
+
+    /// 活动标签的冲突面板实体（测试与诊断用；未构建时为 None）。
+    pub fn active_conflict_panel(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<gpui_kit::Entity<crate::panels::ConflictPanel>> {
+        let area_id = self.tabs.get(self.active)?.area.entity_id();
+        ConflictPanelRegistry::entity(cx, area_id)
+    }
+
+    /// 从活动标签 ConflictPanel 的最新快照刷新横幅；有变化返回 true。
+    fn refresh_conflict_banner(&mut self, cx: &mut Context<Self>) -> bool {
+        let banner = self.tabs.get(self.active).and_then(|tab| {
+            let entity = ConflictPanelRegistry::entity(cx, tab.area.entity_id())?;
+            entity
+                .read(cx)
+                .conflict_view()
+                .and_then(|view| view.banner())
+        });
+        if banner == self.conflict_banner {
+            return false;
+        }
+        self.conflict_banner = banner;
+        true
     }
 
     /// 手动刷新所有标签的通知（限频仅约束自动轮询，手动不受限）。
@@ -965,6 +1005,9 @@ impl WorkbenchView {
                 }
             }
             self.sync_settings_repo_path(cx);
+            if self.refresh_conflict_banner(cx) {
+                cx.notify();
+            }
             self.request_save(cx);
             cx.notify();
         }
@@ -1513,6 +1556,55 @@ impl gpui_kit::Render for WorkbenchView {
                     .text_color(rgb(0xe5b445))
                     .whitespace_normal()
                     .child(notice),
+            );
+        }
+        if let Some(banner) = self.conflict_banner.clone() {
+            let summary = banner.summary();
+            root = root.child(
+                h_flex()
+                    .id(ElementId::Name(SharedString::from(
+                        "workbench-conflict-banner",
+                    )))
+                    .test_support()
+                    .aria_label(summary.clone())
+                    .w_full()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .bg(rgb(0x2a1f1a))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xf0b44c))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(SharedString::from(summary)),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(
+                                "workbench-open-conflict-panel",
+                            )))
+                            .test_support()
+                            .flex_none()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(border)
+                            .text_color(foreground)
+                            .hover(|el| el.bg(rgb(0x1f2937)))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                let area = this.active_area().map(|area| area.downgrade());
+                                activate_conflict_panel(area.as_ref(), window, cx);
+                            }))
+                            .child("打开冲突面板"),
+                    ),
             );
         }
         if self.show_notifications {

@@ -13,7 +13,9 @@
 //! 虚拟列表 + watcher 防抖刷新）、#66 GitHub PR（[`PullRequestPanel`]，
 //! 只读 PR 列表 / 详情 / checks / diff）、#96 提交 / Amend（[`CommitPanel`]
 //! → [`crate::commit_panel::CommitView`]，暂存列表 + 信息编辑框 +
-//! 提交/Amend + 钩子输出）。Dock 位置由布局 JSON 决定，不在面板内写死。
+//! 提交/Amend + 钩子输出）、#94 冲突解决（[`ConflictPanel`] →
+//! [`crate::conflict_panel::ConflictView`]，三方可视化 + 逐 hunk 选择 +
+//! 显式 apply/stage/Continue/Abort）。Dock 位置由布局 JSON 决定，不在面板内写死。
 
 use gpui_kit::WeakEntity;
 use gpui_kit::component::dock::{
@@ -31,6 +33,7 @@ use serde_json::json;
 
 use crate::commit_graph::{CommitGraphSession, CommitGraphView, SessionEntry, SessionRegistry};
 use crate::commit_panel::CommitView;
+use crate::conflict_panel::{ConflictDemoRun, ConflictView};
 use crate::diff_view::DiffPanelView;
 use crate::sidebar::SidebarView;
 use crate::status_view::{StatusBenchRun, StatusView};
@@ -43,6 +46,7 @@ pub const COMMIT_LIST_PANEL: &str = "CommitListPanel";
 pub const DIFF_PANEL: &str = "DiffPanel";
 pub const STATUS_PANEL: &str = "StatusPanel";
 pub const COMMIT_PANEL: &str = "CommitPanel";
+pub const CONFLICT_PANEL: &str = "ConflictPanel";
 
 /// 默认 Dock 布局的区域尺寸（逻辑像素）。
 pub const LEFT_DOCK_SIZE: Pixels = px(260.0);
@@ -78,6 +82,64 @@ impl PrPanelRegistry {
             cx.global_mut::<PrPanelRegistry>().entries.remove(&area_id);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 冲突面板注册表（横幅「打开冲突面板」→ 选中活动标签的 ConflictPanel 签）
+// ---------------------------------------------------------------------------
+
+/// DockArea EntityId → ConflictPanel 弱实体（每标签一份；面板恢复 / 默认
+/// 装配时 attach，窗口释放时 detach）。
+#[derive(Default)]
+pub struct ConflictPanelRegistry {
+    entries: std::collections::HashMap<EntityId, WeakEntity<ConflictPanel>>,
+}
+
+impl gpui_kit::Global for ConflictPanelRegistry {}
+
+impl ConflictPanelRegistry {
+    /// 记录某标签 DockArea 的冲突面板。
+    pub fn attach(cx: &mut App, area_id: EntityId, panel: WeakEntity<ConflictPanel>) {
+        cx.default_global::<ConflictPanelRegistry>()
+            .entries
+            .insert(area_id, panel);
+    }
+
+    /// 查弱实体引用（升级可能失败 = 面板已释放）。
+    pub fn lookup(cx: &App, area_id: EntityId) -> Option<WeakEntity<ConflictPanel>> {
+        cx.try_global::<ConflictPanelRegistry>()
+            .and_then(|registry| registry.entries.get(&area_id).cloned())
+    }
+
+    /// 查已升级的面板实体（横幅读取冲突状态 / 切换面板签用）。
+    pub fn entity(cx: &App, area_id: EntityId) -> Option<Entity<ConflictPanel>> {
+        Self::lookup(cx, area_id).and_then(|weak| weak.upgrade())
+    }
+
+    /// 解除某标签的映射。
+    pub fn detach(cx: &mut App, area_id: EntityId) {
+        if cx.has_global::<ConflictPanelRegistry>() {
+            cx.global_mut::<ConflictPanelRegistry>()
+                .entries
+                .remove(&area_id);
+        }
+    }
+}
+
+/// 点击冲突横幅时切换到所属标签的冲突面板（若面板尚未构建则静默忽略）。
+pub fn activate_conflict_panel(
+    area: Option<&WeakEntity<DockArea>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(area) = area.and_then(|area| area.upgrade()) else {
+        return;
+    };
+    let Some(panel_entity) = ConflictPanelRegistry::entity(cx, area.entity_id()) else {
+        return;
+    };
+    let panel_id = gpui_kit::component::dock::PanelId::from(panel_entity.entity_id());
+    area.update(cx, |area, cx| area.select_panel(panel_id, window, cx));
 }
 
 /// 点击 PR 徽标时切换到所属标签的 PR 面板（若面板尚未构建则静默忽略；
@@ -757,11 +819,147 @@ impl Render for CommitPanel {
 }
 
 // ---------------------------------------------------------------------------
+// 冲突解决（底 dock tab；#94：三方可视化 + 逐 hunk + 显式 Continue/Abort）
+// ---------------------------------------------------------------------------
+
+/// 底部冲突解决面板（issue #94 / #29 UI 部分）。面板名冻结为
+/// `ConflictPanel`（持久化契约）；内容实现见 [`ConflictView`]。
+pub struct ConflictPanel {
+    focus: FocusHandle,
+    view: Option<ConflictView>,
+    /// 无会话时的占位说明（未连接仓库 → 提示并禁用操作）。
+    placeholder: SharedString,
+}
+
+impl ConflictPanel {
+    /// 无仓库上下文的构建（测试用）：仅提示，不提供冲突操作。
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            view: None,
+            placeholder: SharedString::from("冲突：未连接仓库会话（#94）——请先打开仓库标签"),
+        }
+    }
+
+    /// 以显式会话构建（测试注入 / 特殊装配路径用）。
+    pub fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: std::sync::Arc<CommitGraphSession>,
+    ) -> Self {
+        Self::with_entry(
+            window,
+            cx,
+            SessionEntry {
+                session: Some(session),
+                error: None,
+                diff: None,
+            },
+        )
+    }
+
+    /// 面板构建的正式入口：按 DockArea EntityId 从注册表取该标签的会话
+    /// （与 [`CommitPanel::for_area`] 同一装配纪律；切换标签即切换仓库）。
+    pub fn for_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry(window, cx, entry)
+    }
+
+    fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+        let focus = cx.focus_handle();
+        match entry.session {
+            Some(session) => Self {
+                focus,
+                view: Some(ConflictView::new(session, window, cx)),
+                placeholder: SharedString::from(""),
+            },
+            None => Self {
+                focus,
+                view: None,
+                placeholder: SharedString::from(
+                    entry
+                        .error
+                        .unwrap_or_else(|| "冲突：未连接仓库会话（#94）".to_string()),
+                ),
+            },
+        }
+    }
+
+    /// 冲突视图（会话已连接时）。
+    pub fn conflict_view(&self) -> Option<&ConflictView> {
+        self.view.as_ref()
+    }
+
+    /// 冲突视图（可变；选择/刷新/动作/轮询入口，测试与泵共用）。
+    pub fn conflict_view_mut(&mut self) -> Option<&mut ConflictView> {
+        self.view.as_mut()
+    }
+}
+
+impl BasePanel for ConflictPanel {
+    fn panel_name(&self) -> &'static str {
+        CONFLICT_PANEL
+    }
+}
+
+impl DockPanel for ConflictPanel {
+    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match self.view.as_ref() {
+            Some(view) => match view.operation_kind() {
+                Some(kind) => SharedString::from(format!("冲突 · {}", kind.label())),
+                None if !view.entries().is_empty() => {
+                    SharedString::from(format!("冲突 · {} 个文件", view.entries().len()))
+                }
+                None => SharedString::from("冲突 · 无进行中操作"),
+            },
+            None => SharedString::from("冲突 · 未连接仓库"),
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for ConflictPanel {}
+impl Focusable for ConflictPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for ConflictPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        match self.view.as_mut() {
+            Some(view) => view.render(cx),
+            None => v_flex()
+                .size_full()
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from("conflict-placeholder")))
+                        .test_support()
+                        .aria_label(self.placeholder.clone())
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(self.placeholder.clone()),
+                )
+                .into_any_element(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 默认布局
 // ---------------------------------------------------------------------------
 
 /// 装配默认布局：center=CommitList / GitHub PR 双签、left dock=Sidebar、
-/// bottom dock=Diff/Status/Commit 三签。运行时与 GPUI 测试共用，保证
+/// bottom dock=Diff/Status/Commit/Conflict 四签。运行时与 GPUI 测试共用，保证
 /// 「默认布局 ⇔ 持久化默认结构」单一事实来源。
 pub fn install_default_layout(
     area: &mut DockArea,
@@ -787,7 +985,11 @@ pub fn install_default_layout(
     let diff = panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, Some(area_id))));
     let status = panel_handle(cx.new(|cx| StatusPanel::for_area(window, cx, Some(area_id))));
     let commit = panel_handle(cx.new(|cx| CommitPanel::for_area(window, cx, Some(area_id))));
+    let conflict_entity = cx.new(|cx| ConflictPanel::for_area(window, cx, Some(area_id)));
+    ConflictPanelRegistry::attach(cx, area_id, conflict_entity.downgrade());
+    let conflict = panel_handle(conflict_entity);
     let status_id = status.panel_id(cx);
+    let conflict_id = conflict.panel_id(cx);
 
     area.set_center(
         DockLayout::tabs()
@@ -807,7 +1009,8 @@ pub fn install_default_layout(
         DockLayout::tabs()
             .panel_view(diff, cx)
             .panel_view(status, cx)
-            .panel_view(commit, cx),
+            .panel_view(commit, cx)
+            .panel_view(conflict, cx),
         window,
         cx,
     );
@@ -818,6 +1021,11 @@ pub fn install_default_layout(
     if cx.has_global::<StatusBenchRun>() {
         area.set_dock_size(DockPlacement::Bottom, px(360.0), window, cx);
         area.select_panel(status_id, window, cx);
+    }
+    // 冲突演示/截图模式：展开底 dock 并选中冲突面板。
+    if cx.has_global::<ConflictDemoRun>() {
+        area.set_dock_size(DockPlacement::Bottom, px(460.0), window, cx);
+        area.select_panel(conflict_id, window, cx);
     }
 }
 
@@ -862,15 +1070,23 @@ pub fn register_workbench_panels(cx: &mut App) {
         let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
         panel_handle(cx.new(|cx| CommitPanel::for_area(window, cx, area_id)))
     });
+    register_panel(cx, CONFLICT_PANEL, |_ctx, window, cx| {
+        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
+        let entity = cx.new(|cx| ConflictPanel::for_area(window, cx, area_id));
+        if let Some(area_id) = area_id {
+            ConflictPanelRegistry::attach(cx, area_id, entity.downgrade());
+        }
+        panel_handle(entity)
+    });
 }
 
 /// 默认布局对应的最小持久化结构（供测试断言；与 install_default_layout
-/// 的装配一一对应：center TabPanel[Commit, PR]、left 1、bottom 3 签）。
+/// 的装配一一对应：center TabPanel[Commit, PR]、left 1、bottom 4 签）。
 pub fn expected_default_shape() -> serde_json::Value {
     json!({
         "center": { "panel_name": "StackPanel" },
-        "panels": [COMMIT_LIST_PANEL, PR_PANEL, SIDEBAR_PANEL, DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL],
+        "panels": [COMMIT_LIST_PANEL, PR_PANEL, SIDEBAR_PANEL, DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL, CONFLICT_PANEL],
         "center_tabs": [COMMIT_LIST_PANEL, PR_PANEL],
-        "bottom_tabs": [DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL],
+        "bottom_tabs": [DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL, CONFLICT_PANEL],
     })
 }

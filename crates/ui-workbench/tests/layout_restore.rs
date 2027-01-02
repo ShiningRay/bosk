@@ -40,7 +40,7 @@ fn default_layout_dumps_and_restores_identically(cx: &mut TestAppContext) {
         "load(json(dump)) must reproduce the same layout structure"
     );
 
-    // 默认形状：center=CommitList/PR 双签、left=Sidebar、bottom=Diff/Status/Commit 三签、
+    // 默认形状：center=CommitList/PR 双签、left=Sidebar、bottom=Diff/Status/Commit/Conflict 四签、
     // 三个 dock 全开、版本号随布局走。
     assert_eq!(restored.version, Some(STATE_VERSION as usize));
     assert_eq!(restored.center.panel_name, "StackPanel");
@@ -68,8 +68,8 @@ fn default_layout_dumps_and_restores_identically(cx: &mut TestAppContext) {
             .iter()
             .map(|c| c.panel_name.as_str())
             .collect::<Vec<_>>(),
-        vec!["DiffPanel", "StatusPanel", "CommitPanel"],
-        "bottom dock holds Diff, Status and Commit as three tabs"
+        vec!["DiffPanel", "StatusPanel", "CommitPanel", "ConflictPanel"],
+        "bottom dock holds Diff, Status, Commit and Conflict as four tabs"
     );
     assert_eq!(bottom.panel().info.active_index(), Some(0));
     assert!(json.contains("\"left_dock\"") && json.contains("\"bottom_dock\""));
