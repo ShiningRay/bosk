@@ -837,11 +837,23 @@ fn run_swap_flow(plan: &ApplyPlan) -> ApplyReport {
             TargetKind::Directory => copy_dir_contents(&plan.prepared_source, &new_sibling)?,
             TargetKind::Binary => {
                 fs::copy(&plan.prepared_source, &new_sibling)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&new_sibling, fs::Permissions::from_mode(0o755))?;
-                }
+            }
+        }
+        // Unix 下确保主可执行文件带可执行权限：部分打包工具（如 Windows 上 Python zipfile）
+        // 写入的 zip 不保留 Unix exec 位，安装主程序必须保证可执行。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_path = match plan.kind {
+                TargetKind::Directory => new_sibling.join(&plan.binary_rel_path),
+                TargetKind::Binary => new_sibling.clone(),
+            };
+            if bin_path.is_file() {
+                let cur_mode = fs::metadata(&bin_path)?.permissions().mode();
+                fs::set_permissions(
+                    &bin_path,
+                    fs::Permissions::from_mode((cur_mode & 0o777) | 0o755),
+                )?;
             }
         }
         Ok(())

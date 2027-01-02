@@ -389,8 +389,9 @@ pub fn make_zip(entries: &[(String, Vec<u8>)], deflate: bool) -> Vec<u8> {
         out.extend_from_slice(&compressed);
 
         // Central Directory Header
+        let base_name = name.rsplit('/').next().unwrap_or(name);
         let unix_mode: u32 =
-            if name.ends_with(".exe") || name.contains("MacOS/") || !name.contains('.') {
+            if base_name.ends_with(".exe") || name.contains("MacOS/") || !base_name.contains('.') {
                 0o755
             } else {
                 0o644
