@@ -24,6 +24,9 @@
 //!   GPUI Kit `DiffConflict` 三方可视化（rebase 语义标签）+ 逐 hunk
 //!   Ours/Theirs/Both/Manual 选择 + 显式写入/标记已解决/Continue/Abort；
 //!   Quick Sync 冲突状态关联）
+//! - #135 AI 提交信息 UI → 提交面板「✨ 生成信息」（`Cmd/Ctrl+G`）→ 草稿待确认
+//!   （对比 / 采用 / 撤销 / 更简洁 / 更详细 / 换措辞），同意用途 `commit_message`
+//!   与冲突合并隔离，暂存区树哈希 stale 提示，规则模板静默回退；只填草稿绝不自动提交
 //! - #133 AI 冲突合并 UI → 冲突面板逐 hunk / 全部「AI 解决」（[`ai_conflict`]：
 //!   每仓库+provider 同意对话框（精确 N 行提示）、resolution+理由+置信度展示、
 //!   逐 hunk Accept/Reject/手改，Accept 仅映射 `HunkChoice` 仍走显式 apply/stage/
@@ -54,6 +57,7 @@
 //! notify → 重跑视图构建」，非虚拟大列表会把帧率拖到 12fps（plan.md
 //! §4.3 实测教训）。Code Review 以此为门禁。
 
+pub mod ai_commit;
 pub mod ai_conflict;
 pub mod ai_settings;
 pub mod batch_ui;
@@ -80,6 +84,11 @@ pub mod status_view;
 pub mod virtual_list;
 pub mod workbench;
 
+pub use ai_commit::{
+    AiCommitConsentPrompt, AiCommitController, AiCommitMsgDemoRun, COMMIT_AI_KEY_CONTEXT,
+    CommitAiProbe, CommitVariant, GenerateCommitMessage, commit_key_bindings,
+    commit_mode_for_options, draft_compare_summary, probe_commit, variant_directive,
+};
 pub use ai_conflict::{
     AiConflictDemoRun, AiConsentPrompt, AiFallbackInfo, AiPanelController, AiRequestScope,
     AiReviewDecision, HunkAiReview, suggestion_summary_text,
@@ -87,11 +96,12 @@ pub use ai_conflict::{
 pub use ai_settings::{
     AI_CONSENT_FILE_NAME, AiProviderStatus, AiRuntime, AiRuntimeShared, AiTestOverrides,
     ai_api_key_input_entity, ai_page, ai_runtime_state, ai_text_input_entity, build_redactor,
-    configure_ai_test_overrides, context_options_from_ai_settings, default_key_ref_for_kind,
-    delete_ai_api_key_from_keychain, evaluate_provider_status, grant_conflict_ai_consent,
-    provider_config_from_ai_settings, provider_kind_from_key, revoke_conflict_ai_consent,
-    save_ai_api_key_to_keychain, set_ai_base_url, set_ai_model, set_ai_provider_kind,
-    set_ai_redaction_setting,
+    commit_message_options_from_ai_settings, configure_ai_test_overrides,
+    context_options_from_ai_settings, default_key_ref_for_kind, delete_ai_api_key_from_keychain,
+    evaluate_provider_status, grant_commit_message_ai_consent, grant_conflict_ai_consent,
+    provider_config_from_ai_settings, provider_kind_from_key, revoke_commit_message_ai_consent,
+    revoke_conflict_ai_consent, save_ai_api_key_to_keychain, set_ai_base_url, set_ai_model,
+    set_ai_provider_kind, set_ai_redaction_setting, set_ai_rule_template_fallback,
 };
 pub use batch_ui::{
     BATCH_EVENT_CALLBACKS_PER_SECOND, BATCH_PANEL, BatchDemoRun, BatchPanel, BatchPhase,

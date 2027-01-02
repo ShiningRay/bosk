@@ -27,17 +27,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ai_resolver::{CommitMessageDraft, CommitMode};
 use git_engine::{StatusEntry, WriteError};
 use git_write::{CommitError, CommitOutcome, CommitRequest, GitCliWriteEngine};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, TestSupportExt as _, Window, div, px, rgb,
 };
 
+use crate::ai_commit::{
+    AiCommitController, CommitAiProbe, CommitVariant, GenerateCommitMessage,
+    commit_mode_for_options, draft_compare_summary,
+};
+use crate::ai_settings::{ai_runtime_state, grant_commit_message_ai_consent};
 use crate::commit_graph::CommitGraphSession;
 use crate::panels::CommitPanel;
 use crate::status_view::{StatusCounts, StatusRow, StatusViewData};
@@ -284,6 +290,10 @@ pub struct CommitView {
     hook_output: Option<String>,
     notice: Option<SharedString>,
     status_text: SharedString,
+    ai: AiCommitController,
+    ai_probe: Option<CommitAiProbe>,
+    ai_probe_mode: CommitMode,
+    show_ai_compare: bool,
 }
 
 impl CommitView {
@@ -310,6 +320,7 @@ impl CommitView {
                 if matches!(event, InputEvent::Change) {
                     let value = state.read(cx).value().to_string();
                     if let Some(view) = this.commit_view_mut() {
+                        view.ai.note_editor_changed(&value);
                         view.draft.message = value;
                         view.persist_draft(cx);
                         view.refresh_status_text();
@@ -328,6 +339,8 @@ impl CommitView {
             cx,
         );
         let engine = GitCliWriteEngine::new(repo_path.clone());
+        let ai_probe_mode = commit_mode_for_options(draft.amend);
+        let ai = AiCommitController::new(ai_runtime_state(cx), cx);
         let mut view = Self {
             session,
             repo_path,
@@ -351,7 +364,12 @@ impl CommitView {
             hook_output: None,
             notice: None,
             status_text: SharedString::from("正在加载暂存区…"),
+            ai,
+            ai_probe: None,
+            ai_probe_mode,
+            show_ai_compare: true,
         };
+        view.refresh_ai_probe();
         view.session.refresh_status();
         view.poll_status(cx);
         spawn_commit_pump(window, cx);
@@ -450,6 +468,331 @@ impl CommitView {
         self.disabled_reason(cx).is_none()
     }
 
+    // -----------------------------------------------------------------------
+    // AI 提交信息草稿（issue #135 / docs/plan.md §10.7）：只产草稿，绝不自动提交
+    // -----------------------------------------------------------------------
+
+    fn commit_mode(&self) -> CommitMode {
+        commit_mode_for_options(self.draft.amend)
+    }
+
+    fn refresh_ai_probe(&mut self) {
+        let mode = self.commit_mode();
+        self.ai_probe_mode = mode;
+        self.ai_probe = crate::ai_commit::probe_commit(&self.repo_path, mode).ok();
+    }
+
+    /// 立即刷新本地 diff / 树哈希探测与 AI provider 可用性（测试与按钮点击前调用）。
+    pub fn refresh_ai_context(&mut self, cx: &mut Context<CommitPanel>) {
+        self.refresh_ai_probe();
+        self.ai.refresh_status(cx);
+        cx.notify();
+    }
+
+    pub fn ai(&self) -> &AiCommitController {
+        &self.ai
+    }
+
+    pub fn ai_mut(&mut self) -> &mut AiCommitController {
+        &mut self.ai
+    }
+
+    pub fn ai_draft(&self) -> Option<&CommitMessageDraft> {
+        self.ai.draft()
+    }
+
+    pub fn ai_draft_stale(&self) -> bool {
+        self.ai
+            .draft_is_stale(self.ai_probe.as_ref().map(|probe| probe.tree_hash.as_str()))
+    }
+
+    pub fn ai_consent_open(&self) -> bool {
+        self.ai.consent_prompt().is_some()
+    }
+
+    pub fn ai_generate_visible(&self) -> bool {
+        self.ai.shows_ai_generate_button()
+    }
+
+    pub fn ai_diff_empty(&self) -> bool {
+        self.ai_probe
+            .as_ref()
+            .map(|probe| probe.is_empty_diff())
+            .unwrap_or(true)
+    }
+
+    pub fn ai_generate_enabled(&self) -> bool {
+        self.ai.is_available() && !self.ai.is_loading() && !self.submitting && !self.ai_diff_empty()
+    }
+
+    /// 「✨ 生成信息」按钮禁用原因（`None` 表示可用或未配置隐藏）。
+    pub fn ai_generate_disabled_reason(&self) -> Option<String> {
+        if !self.ai.is_available() {
+            return None;
+        }
+        if self.submitting {
+            return Some("正在提交中…".to_string());
+        }
+        if self.ai.is_loading() {
+            return Some("正在后台生成提交信息草稿…".to_string());
+        }
+        if self.ai_diff_empty() {
+            let text = self
+                .ai_probe
+                .as_ref()
+                .filter(|probe| probe.untracked_count > 0)
+                .map(|probe| {
+                    format!(
+                        "diff 为空：{} 个未跟踪文件请先暂存再生成",
+                        probe.untracked_count
+                    )
+                })
+                .unwrap_or_else(|| {
+                    if self.draft.amend {
+                        "Amend 算出的 diff 为空（纯改信息 amend 不可生成）".to_string()
+                    } else {
+                        "算出的提交 diff 为空（无暂存变更），不可生成".to_string()
+                    }
+                });
+            return Some(text);
+        }
+        None
+    }
+
+    /// 当前编辑框与待确认草稿的对比摘要文本（草稿存在时）。
+    pub fn ai_compare_text(&self, cx: &App) -> Option<String> {
+        self.ai
+            .draft()
+            .map(|draft| draft_compare_summary(&self.message_value(cx), draft))
+    }
+
+    pub fn poll_ai(&mut self, window: &mut Window, cx: &mut Context<CommitPanel>) -> bool {
+        self.ai.refresh_status(cx);
+        if self.commit_mode() != self.ai_probe_mode {
+            self.refresh_ai_probe();
+        }
+        let changed = self.ai.poll(&self.repo_path);
+        if changed {
+            cx.notify();
+        }
+        self.tick_ai_commit_demo(window, cx);
+        changed
+    }
+
+    pub fn start_ai_generate(&mut self, cx: &mut Context<CommitPanel>) -> bool {
+        if self.submitting {
+            return false;
+        }
+        self.refresh_ai_probe();
+        let mode = self.commit_mode();
+        let message = self.message_value(cx);
+        let ok = self
+            .ai
+            .request_generate(&self.repo_path, mode, &message, cx);
+        cx.notify();
+        ok
+    }
+
+    pub fn start_rule_template_generate(&mut self, cx: &mut Context<CommitPanel>) -> bool {
+        if self.submitting {
+            return false;
+        }
+        self.refresh_ai_probe();
+        let ok = self
+            .ai
+            .generate_rule_template(&self.repo_path, self.commit_mode(), cx);
+        cx.notify();
+        ok
+    }
+
+    pub fn accept_ai_consent(&mut self, cx: &mut Context<CommitPanel>) -> bool {
+        if self.submitting {
+            return false;
+        }
+        self.refresh_ai_probe();
+        let mode = self.commit_mode();
+        let message = self.message_value(cx);
+        let ok = self.ai.accept_consent(&self.repo_path, mode, &message, cx);
+        cx.notify();
+        ok
+    }
+
+    pub fn cancel_ai_consent(&mut self, cx: &mut Context<CommitPanel>) -> bool {
+        let ok = self.ai.cancel_consent();
+        cx.notify();
+        ok
+    }
+
+    pub fn adopt_ai_draft(&mut self, window: &mut Window, cx: &mut Context<CommitPanel>) -> bool {
+        let current = self.message_value(cx);
+        let Some(text) = self.ai.adopt_draft(&current) else {
+            return false;
+        };
+        self.draft.message = text.clone();
+        self.message.update(cx, |state, cx| {
+            state.set_value(SharedString::from(text), window, cx);
+        });
+        self.persist_draft(cx);
+        self.refresh_status_text();
+        cx.notify();
+        true
+    }
+
+    pub fn discard_ai_draft(&mut self, cx: &mut Context<CommitPanel>) -> bool {
+        let ok = self.ai.discard_draft();
+        cx.notify();
+        ok
+    }
+
+    pub fn undo_ai_adopt(&mut self, window: &mut Window, cx: &mut Context<CommitPanel>) -> bool {
+        let current = self.message_value(cx);
+        let Some(original) = self.ai.undo_adopt(&current) else {
+            return false;
+        };
+        self.draft.message = original.clone();
+        self.message.update(cx, |state, cx| {
+            state.set_value(SharedString::from(original), window, cx);
+        });
+        self.persist_draft(cx);
+        self.refresh_status_text();
+        cx.notify();
+        true
+    }
+
+    pub fn regenerate_ai_variant(
+        &mut self,
+        variant: CommitVariant,
+        cx: &mut Context<CommitPanel>,
+    ) -> bool {
+        if self.submitting {
+            return false;
+        }
+        self.refresh_ai_probe();
+        let mode = self.commit_mode();
+        let message = self.message_value(cx);
+        let ok = self
+            .ai
+            .regenerate_variant(variant, &self.repo_path, mode, &message, cx);
+        cx.notify();
+        ok
+    }
+
+    pub fn regenerate_ai_draft(&mut self, cx: &mut Context<CommitPanel>) -> bool {
+        self.regenerate_ai_variant(CommitVariant::Standard, cx)
+    }
+
+    pub fn toggle_ai_compare(&mut self, cx: &mut Context<CommitPanel>) {
+        self.show_ai_compare = !self.show_ai_compare;
+        cx.notify();
+    }
+
+    /// `--ai-commit-msg-demo` 截图脚本推进（生产未设置 Global，直接返回）。
+    fn tick_ai_commit_demo(&mut self, window: &mut Window, cx: &mut Context<CommitPanel>) {
+        if !cx.has_global::<crate::ai_commit::AiCommitMsgDemoRun>() {
+            return;
+        }
+        let (scene, stage) = {
+            let demo = cx.global::<crate::ai_commit::AiCommitMsgDemoRun>();
+            (demo.scene.clone(), demo.stage)
+        };
+        if self.entries.is_none() || self.submitting {
+            return;
+        }
+        let repo_key = self.repo_path.to_string_lossy().into_owned();
+        let provider_id = self.ai.status().provider_id.clone();
+        match (scene.as_str(), stage) {
+            ("consent", 0) => {
+                if self.ai.is_available() && !self.ai_diff_empty() && !self.ai.is_loading() {
+                    self.set_message("wip: 手写草稿（同意前保持不变）", window, cx);
+                    if self.start_ai_generate(cx) && self.ai.consent_prompt().is_some() {
+                        cx.global_mut::<crate::ai_commit::AiCommitMsgDemoRun>()
+                            .stage = 1;
+                    }
+                }
+            }
+            ("draft", 0) | ("stale", 0) | ("fallback", 0) => {
+                if self.ai.is_available()
+                    && !self.ai_diff_empty()
+                    && grant_commit_message_ai_consent(&repo_key, &provider_id, cx).is_ok()
+                {
+                    if scene == "draft" {
+                        self.set_message("wip: 用户手写草稿（未采用前不被覆盖）", window, cx);
+                    }
+                    if self.start_ai_generate(cx) {
+                        cx.global_mut::<crate::ai_commit::AiCommitMsgDemoRun>()
+                            .stage = 1;
+                    }
+                }
+            }
+            ("draft", 1) | ("fallback", 1) => {
+                if !self.ai.is_loading() && self.ai.draft().is_some() {
+                    cx.global_mut::<crate::ai_commit::AiCommitMsgDemoRun>()
+                        .stage = 2;
+                }
+            }
+            ("variant", 0) => {
+                if self.ai.is_available()
+                    && !self.ai_diff_empty()
+                    && grant_commit_message_ai_consent(&repo_key, &provider_id, cx).is_ok()
+                {
+                    self.set_message("wip: 原始手写说明（保持不覆盖）", window, cx);
+                    if self.start_ai_generate(cx) {
+                        cx.global_mut::<crate::ai_commit::AiCommitMsgDemoRun>()
+                            .stage = 1;
+                    }
+                }
+            }
+            ("variant", 1) => {
+                if !self.ai.is_loading()
+                    && self.ai.draft().is_some()
+                    && self.regenerate_ai_variant(CommitVariant::Detailed, cx)
+                {
+                    cx.global_mut::<crate::ai_commit::AiCommitMsgDemoRun>()
+                        .stage = 2;
+                }
+            }
+            ("variant", 2) => {
+                if !self.ai.is_loading()
+                    && self.ai.variant() == CommitVariant::Detailed
+                    && self.ai.draft().is_some_and(|d| d.body.is_some())
+                {
+                    cx.global_mut::<crate::ai_commit::AiCommitMsgDemoRun>()
+                        .stage = 3;
+                }
+            }
+            ("stale", 1) => {
+                if !self.ai.is_loading() && self.ai.draft().is_some() {
+                    // 真实修改 index：写入一个新文件并 git add 到暂存区。
+                    let extra_path = self.repo_path.join("src/stale_added.rs");
+                    let _ = std::fs::write(&extra_path, "pub fn staged_later() -> bool { true }\n");
+                    let added = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&self.repo_path)
+                        .args(["add", "src/stale_added.rs"])
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .status()
+                        .map(|status| status.success())
+                        .unwrap_or(false);
+                    if added {
+                        self.session.refresh_status();
+                        self.refresh_ai_probe();
+                        cx.global_mut::<crate::ai_commit::AiCommitMsgDemoRun>()
+                            .stage = 2;
+                    }
+                }
+            }
+            ("stale", 2) => {
+                self.poll_status(cx);
+                self.refresh_ai_probe();
+                if self.ai_draft_stale() {
+                    cx.global_mut::<crate::ai_commit::AiCommitMsgDemoRun>()
+                        .stage = 3;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn persist_draft(&self, cx: &mut Context<CommitPanel>) {
         cx.default_global::<CommitDraftStore>()
             .set(&self.repo_path, self.draft.clone());
@@ -503,6 +846,7 @@ impl CommitView {
             }
             self.staged_list.update(cx, |_, cx| cx.notify());
         }
+        self.refresh_ai_probe();
         self.refresh_status_text();
         cx.notify();
         true
@@ -530,6 +874,7 @@ impl CommitView {
         cx: &mut Context<CommitPanel>,
     ) {
         let message = message.into();
+        self.ai.note_editor_changed(&message);
         self.draft.message = message.clone();
         self.message.update(cx, |state, cx| {
             state.set_value(SharedString::from(message), window, cx);
@@ -542,6 +887,7 @@ impl CommitView {
     /// 设置 Amend 勾选（写回草稿存储）。
     pub fn set_amend(&mut self, amend: bool, cx: &mut Context<CommitPanel>) {
         self.draft.amend = amend;
+        self.refresh_ai_probe();
         self.persist_draft(cx);
         self.refresh_status_text();
         cx.notify();
@@ -625,6 +971,7 @@ impl CommitView {
 
     /// 取回后台提交结果并更新 UI；有结果返回 true。
     pub fn poll_job(&mut self, window: &mut Window, cx: &mut Context<CommitPanel>) -> bool {
+        let _ = self.poll_ai(window, cx);
         let (result, in_flight) = {
             let mut slot = self
                 .job
@@ -670,10 +1017,12 @@ impl CommitView {
                     short_oid(&outcome.oid)
                 )));
                 // 写后刷新：Status 面板 / Sidebar refs / Commit Graph 流式重载。
+                self.ai.clear_after_commit();
                 self.session.refresh_status();
                 self.session.refresh_refs();
                 let _ = self.session.reload_commits();
                 self.poll_status(cx);
+                self.refresh_ai_probe();
             }
             Err(error) => {
                 self.last_outcome = None;
@@ -735,7 +1084,15 @@ impl CommitView {
         let draft = self.draft.clone();
         let submitting = self.submitting;
 
-        let toolbar = h_flex()
+        self.ai.refresh_status(cx);
+        let ai_available = self.ai.is_available();
+        let ai_loading = self.ai.is_loading();
+        let ai_gen_enabled = self.ai_generate_enabled();
+        let ai_disabled_reason = self.ai_generate_disabled_reason();
+        let show_local_rule = self.ai.shows_local_rule_template_button();
+        let local_rule_enabled = !ai_loading && !submitting && !self.ai_diff_empty();
+
+        let mut toolbar = h_flex()
             .w_full()
             .flex_none()
             .px_2()
@@ -756,18 +1113,82 @@ impl CommitView {
                     .text_size(px(11.0))
                     .text_color(muted)
                     .child(status_text),
-            )
-            .child(action_chip(
-                "commit-refresh",
-                "刷新",
-                enabled,
+            );
+        if ai_available {
+            toolbar = toolbar.child(ai_chip(
+                "commit-ai-generate",
+                "✨ 生成信息",
+                ai_gen_enabled,
+                0x9cc3ff,
                 cx,
                 |this, _window, cx| {
                     if let Some(view) = this.commit_view_mut() {
-                        view.refresh_now(cx);
+                        view.start_ai_generate(cx);
                     }
                 },
             ));
+            if let Some(reason) = ai_disabled_reason {
+                toolbar = toolbar.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(
+                            "commit-ai-generate-hint",
+                        )))
+                        .test_support()
+                        .aria_label(reason.clone())
+                        .max_w(px(220.0))
+                        .flex_none()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(10.0))
+                        .text_color(muted)
+                        .child(SharedString::from(reason)),
+                );
+            }
+        } else {
+            toolbar = toolbar.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("commit-ai-unconfigured-hint")))
+                    .test_support()
+                    .aria_label(if show_local_rule {
+                        "未配置 AI provider（「✨ 生成信息」已隐藏，可用纯本地规则模板或去 Preferences → AI 配置）"
+                    } else {
+                        "未配置 AI provider（AI 生成已隐藏；去 Preferences → AI 配置 provider）"
+                    })
+                    .text_size(px(10.0))
+                    .text_color(muted)
+                    .child(if show_local_rule {
+                        "AI 未配置（可用本地规则模板）"
+                    } else {
+                        "AI 未配置"
+                    }),
+            );
+            if show_local_rule {
+                toolbar = toolbar.child(ai_chip(
+                    "commit-rule-template-generate",
+                    "本地规则模板",
+                    local_rule_enabled,
+                    0x2fbf71,
+                    cx,
+                    |this, _window, cx| {
+                        if let Some(view) = this.commit_view_mut() {
+                            view.start_rule_template_generate(cx);
+                        }
+                    },
+                ));
+            }
+        }
+        toolbar = toolbar.child(action_chip(
+            "commit-refresh",
+            "刷新",
+            enabled,
+            cx,
+            |this, _window, cx| {
+                if let Some(view) = this.commit_view_mut() {
+                    view.refresh_now(cx);
+                }
+            },
+        ));
 
         let mut left = v_flex()
             .w(px(260.0))
@@ -959,6 +1380,381 @@ impl CommitView {
             )
             .child(options);
 
+        // AI 提交信息 UI（issue #135）：同意框、草稿待确认卡、stale 提示、非阻塞通知。
+        // 放在 options 之后：不挤占既有编辑框与「提交」按钮的位置，也绝不自动提交。
+        if let Some(err) = self.ai.error() {
+            let text = err.to_string();
+            right = right.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("commit-ai-error")))
+                    .test_support()
+                    .aria_label(text.clone())
+                    .w_full()
+                    .flex_none()
+                    .p_1()
+                    .rounded_sm()
+                    .bg(rgb(0x2a241a))
+                    .border_1()
+                    .border_color(rgb(0xe5b445))
+                    .text_size(px(10.0))
+                    .text_color(rgb(0xe5b445))
+                    .whitespace_normal()
+                    .child(SharedString::from(text)),
+            );
+        }
+        if let Some(notice) = self.ai.notice() {
+            let text = notice.to_string();
+            right = right.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("commit-ai-notice")))
+                    .test_support()
+                    .aria_label(text.clone())
+                    .w_full()
+                    .flex_none()
+                    .text_size(px(10.0))
+                    .text_color(muted)
+                    .whitespace_normal()
+                    .child(SharedString::from(text)),
+            );
+        }
+        let current_message = self.message_value(cx);
+        if self.ai.can_undo_adopt(&current_message) {
+            right = right.child(h_flex().w_full().flex_none().child(ai_chip(
+                "commit-ai-undo-adopt",
+                "撤销采用",
+                true,
+                0xe5b445,
+                cx,
+                |this, _window, cx| {
+                    if let Some(view) = this.commit_view_mut() {
+                        view.undo_ai_adopt(_window, cx);
+                    }
+                },
+            )));
+        }
+        if let Some(prompt) = self.ai.consent_prompt().cloned() {
+            let summary_text = prompt.summary.clone();
+            let detail_text = format!(
+                "仓库：{} · provider_id={} · 提交模式={} · 脱敏替换={} · 上下文截断={} · 未跟踪文件={} 个（仅列文件名） · 用途=commit_message（与 conflict_resolution 冲突合并同意隔离，需单独授权）。只生成草稿待确认，绝不自动提交。",
+                prompt.repo_key,
+                prompt.provider_id,
+                prompt.mode.label(),
+                prompt.redaction_applied,
+                prompt.truncated,
+                prompt.untracked_count,
+            );
+            right = right.child(
+                v_flex()
+                    .id(ElementId::Name("commit-ai-consent-dialog".into()))
+                    .test_support()
+                    .aria_label(format!("AI 提交信息首次使用同意确认 · {summary_text}"))
+                    .w_full()
+                    .flex_none()
+                    .p_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(0x4c8bf5))
+                    .bg(rgb(0x162033))
+                    .gap_1()
+                    .child(div().text_size(px(11.0)).text_color(rgb(0xdde6f0)).child(
+                        "AI 提交信息 · 首次使用同意确认（每仓库 + provider + 用途 commit_message）",
+                    ))
+                    .child(
+                        div()
+                            .id(ElementId::Name("commit-ai-consent-lines".into()))
+                            .test_support()
+                            .aria_label(summary_text.clone())
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x9cc3ff))
+                            .child(SharedString::from(summary_text)),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name("commit-ai-consent-detail".into()))
+                            .test_support()
+                            .aria_label(detail_text.clone())
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xb8c4d4))
+                            .whitespace_normal()
+                            .child(SharedString::from(detail_text)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(ai_chip(
+                                "commit-ai-consent-accept",
+                                "同意并生成",
+                                !submitting && !ai_loading,
+                                0x2fbf71,
+                                cx,
+                                |this, _window, cx| {
+                                    if let Some(view) = this.commit_view_mut() {
+                                        view.accept_ai_consent(cx);
+                                    }
+                                },
+                            ))
+                            .child(ai_chip(
+                                "commit-ai-consent-cancel",
+                                "取消（不发送）",
+                                !submitting,
+                                0xef6e5e,
+                                cx,
+                                |this, _window, cx| {
+                                    if let Some(view) = this.commit_view_mut() {
+                                        view.cancel_ai_consent(cx);
+                                    }
+                                },
+                            )),
+                    ),
+            );
+        }
+        if let Some(ai_draft) = self.ai.draft().cloned() {
+            let pct = (ai_draft.confidence.clamp(0.0, 1.0) * 100.0).round() as i32;
+            let source_label = match ai_draft.source {
+                ai_resolver::DraftSource::AiJson => "AI JSON",
+                ai_resolver::DraftSource::AiPlainText => "AI 纯文本",
+                ai_resolver::DraftSource::RuleTemplate => "本地规则模板回退",
+            };
+            let meta_text = format!(
+                "草稿待确认（仅草稿，未提交） · type={} · 置信度 confidence={}% · 来源={} · 模式={} · 变体={}",
+                ai_draft.r#type,
+                pct,
+                source_label,
+                self.ai.draft_mode().label(),
+                self.ai.variant().label()
+            );
+            let stale = self.ai_draft_stale();
+            let stale_text =
+                "该信息基于旧暂存内容（暂存区树哈希已变化），建议重新生成（不阻塞提交）"
+                    .to_string();
+            let mut card = v_flex()
+                .id(ElementId::Name("commit-ai-draft-card".into()))
+                .test_support()
+                .aria_label(format!("AI 提交信息草稿待确认：{}", ai_draft.subject))
+                .w_full()
+                .flex_none()
+                .p_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(if stale { rgb(0xe5b445) } else { rgb(0x4c8bf5) })
+                .bg(rgb(0x182230))
+                .gap_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .id(ElementId::Name("commit-ai-draft-meta".into()))
+                                .test_support()
+                                .aria_label(meta_text.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(10.0))
+                                .text_color(rgb(0xc5d1e0))
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(SharedString::from(meta_text)),
+                        )
+                        .child(ai_chip(
+                            "commit-ai-compare-toggle",
+                            if self.show_ai_compare {
+                                "收起对比"
+                            } else {
+                                "展开对比"
+                            },
+                            true,
+                            0x9cc3ff,
+                            cx,
+                            |this, _window, cx| {
+                                if let Some(view) = this.commit_view_mut() {
+                                    view.toggle_ai_compare(cx);
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name("commit-ai-draft-subject".into()))
+                        .test_support()
+                        .aria_label(ai_draft.subject.clone())
+                        .text_size(px(12.0))
+                        .text_color(rgb(0xdde6f0))
+                        .whitespace_normal()
+                        .child(SharedString::from(ai_draft.subject.clone())),
+                );
+            if let Some(body) = ai_draft
+                .body
+                .as_ref()
+                .filter(|body| !body.trim().is_empty())
+            {
+                card = card.child(
+                    div()
+                        .id(ElementId::Name("commit-ai-draft-body".into()))
+                        .test_support()
+                        .aria_label(body.clone())
+                        .max_h(px(54.0))
+                        .overflow_hidden()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0xe6edf7))
+                        .whitespace_normal()
+                        .child(SharedString::from(body.clone())),
+                );
+            }
+            if stale {
+                card = card.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .id(ElementId::Name("commit-ai-draft-stale".into()))
+                                .test_support()
+                                .aria_label(stale_text.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xe5b445))
+                                .whitespace_normal()
+                                .child(SharedString::from(stale_text)),
+                        )
+                        .child(ai_chip(
+                            "commit-ai-stale-regenerate",
+                            "重新生成",
+                            !ai_loading && !submitting,
+                            0xe5b445,
+                            cx,
+                            |this, _window, cx| {
+                                if let Some(view) = this.commit_view_mut() {
+                                    view.regenerate_ai_draft(cx);
+                                }
+                            },
+                        )),
+                );
+            }
+            if self.show_ai_compare {
+                let compare_text = draft_compare_summary(&current_message, &ai_draft);
+                let current_preview = compare_preview_line("当前编辑框", &current_message);
+                let draft_full = ai_draft.message_text();
+                let draft_preview = compare_preview_line("草稿预览", &draft_full);
+                card = card.child(
+                    v_flex()
+                        .id(ElementId::Name("commit-ai-draft-compare".into()))
+                        .test_support()
+                        .aria_label(compare_text)
+                        .w_full()
+                        .gap_0p5()
+                        .text_size(px(10.0))
+                        .text_color(rgb(0xc5d1e0))
+                        .child(
+                            div()
+                                .id(ElementId::Name("commit-ai-draft-compare-current".into()))
+                                .test_support()
+                                .aria_label(format!("当前编辑框：{current_message}"))
+                                .w_full()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(SharedString::from(current_preview)),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name("commit-ai-draft-compare-draft".into()))
+                                .test_support()
+                                .aria_label(format!("草稿预览：{draft_full}"))
+                                .w_full()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(SharedString::from(draft_preview)),
+                        ),
+                );
+            }
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(ai_chip(
+                        "commit-ai-draft-adopt",
+                        "采用",
+                        !submitting,
+                        0x2fbf71,
+                        cx,
+                        |this, window, cx| {
+                            if let Some(view) = this.commit_view_mut() {
+                                view.adopt_ai_draft(window, cx);
+                            }
+                        },
+                    ))
+                    .child(ai_chip(
+                        "commit-ai-draft-discard",
+                        "撤销",
+                        !submitting,
+                        0xef6e5e,
+                        cx,
+                        |this, _window, cx| {
+                            if let Some(view) = this.commit_view_mut() {
+                                view.discard_ai_draft(cx);
+                            }
+                        },
+                    ))
+                    .child(ai_chip(
+                        "commit-ai-variant-concise",
+                        "更简洁",
+                        !ai_loading && !submitting,
+                        0x9cc3ff,
+                        cx,
+                        |this, _window, cx| {
+                            if let Some(view) = this.commit_view_mut() {
+                                view.regenerate_ai_variant(CommitVariant::Concise, cx);
+                            }
+                        },
+                    ))
+                    .child(ai_chip(
+                        "commit-ai-variant-detailed",
+                        "更详细",
+                        !ai_loading && !submitting,
+                        0x9cc3ff,
+                        cx,
+                        |this, _window, cx| {
+                            if let Some(view) = this.commit_view_mut() {
+                                view.regenerate_ai_variant(CommitVariant::Detailed, cx);
+                            }
+                        },
+                    ))
+                    .child(ai_chip(
+                        "commit-ai-variant-rephrase",
+                        "换措辞",
+                        !ai_loading && !submitting,
+                        0x9cc3ff,
+                        cx,
+                        |this, _window, cx| {
+                            if let Some(view) = this.commit_view_mut() {
+                                view.regenerate_ai_variant(CommitVariant::Rephrase, cx);
+                            }
+                        },
+                    ))
+                    .child(ai_chip(
+                        "commit-ai-draft-regenerate",
+                        "重新生成",
+                        !ai_loading && !submitting,
+                        0x9cc3ff,
+                        cx,
+                        |this, _window, cx| {
+                            if let Some(view) = this.commit_view_mut() {
+                                view.regenerate_ai_draft(cx);
+                            }
+                        },
+                    )),
+            );
+            right = right.child(card);
+        }
+
         if let Some(kind) = self.failure_kind {
             let color = match kind {
                 CommitFailureKind::HookRejected => 0xe5b445,
@@ -1064,6 +1860,12 @@ impl CommitView {
 
         v_flex()
             .size_full()
+            .key_context(crate::ai_commit::COMMIT_AI_KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &GenerateCommitMessage, _window, cx| {
+                if let Some(view) = this.commit_view_mut() {
+                    view.start_ai_generate(cx);
+                }
+            }))
             .text_color(foreground)
             .child(toolbar)
             .child(
@@ -1145,6 +1947,63 @@ fn action_chip(
         .child(label);
     if enabled {
         chip = chip.hover(|el| el.bg(rgb(0x1f2937))).on_click(cx.listener(
+            move |this, _event, window, cx| {
+                on_click(this, window, cx);
+            },
+        ));
+    }
+    chip.into_any_element()
+}
+
+fn compare_preview_line(prefix: &str, text: &str) -> String {
+    let trimmed = text.trim_end();
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return format!("{prefix}：（空）");
+    }
+    let max_chars = 72;
+    let short: String = first_line.chars().take(max_chars).collect();
+    if first_line.chars().count() > max_chars {
+        format!("{prefix}：{short}…（多行）")
+    } else {
+        format!("{prefix}：{short}")
+    }
+}
+
+/// AI 按钮 chip：显式 `aria_label`（与可见文字一致）+ 测试注册，禁用时无 on_click。
+fn ai_chip(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    accent: u32,
+    cx: &mut Context<CommitPanel>,
+    on_click: impl Fn(&mut CommitPanel, &mut Window, &mut Context<CommitPanel>) + 'static,
+) -> AnyElement {
+    let border = cx.theme().border;
+    let muted = cx.theme().muted_foreground;
+    let background = cx.theme().background;
+    let label: SharedString = label.into();
+    let accent_color: Hsla = rgb(accent).into();
+    let mut chip = div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .test_support()
+        .aria_label(label.clone())
+        .flex_none()
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(if enabled { accent_color } else { border })
+        .bg(if enabled {
+            rgb(0x1f2937).into()
+        } else {
+            background
+        })
+        .text_size(px(11.0))
+        .text_color(if enabled { accent_color } else { muted })
+        .child(label);
+    if enabled {
+        chip = chip.hover(|el| el.bg(rgb(0x2b3648))).on_click(cx.listener(
             move |this, _event, window, cx| {
                 on_click(this, window, cx);
             },

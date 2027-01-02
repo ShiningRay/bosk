@@ -76,6 +76,7 @@ struct Cli {
     status_bench: bool,
     conflict_demo: bool,
     ai_conflict_demo: Option<String>,
+    ai_commit_demo: Option<String>,
     columns_demo: bool,
     batch_demo: bool,
     blame_demo: bool,
@@ -103,6 +104,7 @@ fn parse_cli() -> Cli {
         status_bench: false,
         conflict_demo: false,
         ai_conflict_demo: None,
+        ai_commit_demo: None,
         columns_demo: false,
         batch_demo: false,
         blame_demo: false,
@@ -139,6 +141,24 @@ fn parse_cli() -> Cli {
                     _ => "consent".to_string(),
                 };
                 cli.ai_conflict_demo = Some(scene);
+            }
+            "--ai-commit-msg-demo" => {
+                const COMMIT_DEMO_SCENES: [&str; 7] = [
+                    "consent",
+                    "draft",
+                    "variant",
+                    "stale",
+                    "fallback",
+                    "prefs",
+                    "unconfigured",
+                ];
+                let scene = match it.peek() {
+                    Some(next) if COMMIT_DEMO_SCENES.contains(&next.as_str()) => {
+                        it.next().unwrap_or_else(|| "consent".to_string())
+                    }
+                    _ => "consent".to_string(),
+                };
+                cli.ai_commit_demo = Some(scene);
             }
             "--columns-demo" => cli.columns_demo = true,
             "--batch-demo" => cli.batch_demo = true,
@@ -459,6 +479,144 @@ impl ai_resolver::AiProvider for DemoAiProvider {
         Ok(ai_resolver::ResolutionResponse {
             resolutions,
             model: Some("demo-fake-local".to_string()),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// --ai-commit-msg-demo 夹具（issue #135：真实 git 仓库 + 明确标注 fake provider）
+// ---------------------------------------------------------------------------
+
+/// 构造带 conventional 历史、2 个暂存文件 + 1 个未暂存脏文件 + 1 个未跟踪文件的
+/// 真实 git 仓库（位于 `%TEMP%`，不触碰任何真实仓库）。
+fn build_ai_commit_msg_demo_fixture() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bosk-ai-commit-msg-demo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("create ai commit demo src");
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_EDITOR", "true")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn git in ai commit demo fixture");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in ai commit demo: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.email", "demo@bosk.local"]);
+    run_git(&["config", "user.name", "Bosk Commit Demo"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn greet() -> &'static str {\n    \"hello\"\n}\n",
+    )
+    .expect("write demo lib base");
+    std::fs::write(
+        dir.join("src/panel.rs"),
+        "pub struct Panel {\n    pub title: String,\n}\n",
+    )
+    .expect("write demo panel base");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "feat: add greeting and panel types"]);
+
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn greet() -> &'static str {\n    \"hello\"\n}\n\npub fn greet_named(name: &str) -> String {\n    format!(\"hello {name}\")\n}\n",
+    )
+    .expect("write staged lib change");
+    let draft_buffer = (1..=22)
+        .map(|i| format!("// draft buffer item {i:02}: keep subject and body separate\n"))
+        .collect::<String>()
+        + "pub struct DraftBuffer {\n    pub subject: String,\n    pub body: Option<String>,\n}\n";
+    std::fs::write(dir.join("src/commit_draft.rs"), draft_buffer).expect("write staged draft file");
+    run_git(&["add", "src/lib.rs", "src/commit_draft.rs"]);
+
+    // 未暂存脏文件（含演示标记，验证不进入普通提交上下文）。
+    std::fs::write(
+        dir.join("src/panel.rs"),
+        "pub struct Panel {\n    pub title: String,\n    pub draft: String,\n}\n// UNSTAGED_DEMO_MARKER_NOT_FOR_NORMAL_DIFF\n",
+    )
+    .expect("write unstaged change");
+    // 未跟踪文件（仅文件名可能列出，内容绝不进入 diff）。
+    std::fs::write(dir.join("scratch_notes.txt"), "untracked scratch notes\n")
+        .expect("write untracked file");
+
+    println!(
+        "AICOMMITDEMO fixture ready repo={} (2 staged files, 1 unstaged dirty, 1 untracked; fake provider only, no real LLM API calls)",
+        dir.display()
+    );
+    dir
+}
+
+/// 真机截图演示专用 commit-msg fake provider（label 明确标注本地假模型，绝不冒充真实 LLM）。
+struct DemoCommitProvider {
+    scene: String,
+}
+
+impl ai_resolver::AiProvider for DemoCommitProvider {
+    fn provider_label(&self) -> String {
+        "DemoCommitFake (本地演示·非真实模型)".to_string()
+    }
+
+    fn resolve(
+        &self,
+        _request: &ai_resolver::ResolutionRequest,
+    ) -> Result<ai_resolver::ResolutionResponse, ai_resolver::AiError> {
+        Err(ai_resolver::AiError::InvalidResponse(
+            "DemoCommitProvider 仅用于 commit-msg 演示".to_string(),
+        ))
+    }
+
+    fn complete(
+        &self,
+        request: &ai_resolver::CompletionRequest,
+    ) -> Result<ai_resolver::CompletionResponse, ai_resolver::AiError> {
+        if self.scene == "fallback" {
+            return Err(ai_resolver::AiError::Http {
+                status: 503,
+                message: "demo fake provider 模拟服务不可用（触发本地规则模板回退）".to_string(),
+            });
+        }
+        let prompt = &request.user_prompt;
+        let payload = if prompt.contains("附加风格要求") && prompt.contains("更简洁") {
+            serde_json::json!({
+                "subject": "feat: 新增草稿缓冲区",
+                "type": "feat",
+                "confidence": 0.88
+            })
+        } else if prompt.contains("附加风格要求") && prompt.contains("更详细") {
+            serde_json::json!({
+                "subject": "feat: 新增草稿缓冲区并扩展命名问候能力",
+                "body": "- 新增 DraftBuffer 结构，分离保存 subject 与可选 body\n- 新增 greet_named 按名称生成问候语\n- 保持原有 greet 行为不变，兼容现有调用",
+                "type": "feat",
+                "confidence": 0.91
+            })
+        } else if prompt.contains("附加风格要求") && prompt.contains("换措辞") {
+            serde_json::json!({
+                "subject": "feat: 引入提交草稿缓冲类型与自定义问候",
+                "body": "以 DraftBuffer 组织提交草稿文本，并补充 greet_named 接口。",
+                "type": "feat",
+                "confidence": 0.86
+            })
+        } else {
+            serde_json::json!({
+                "subject": "feat: 新增草稿缓冲区并支持命名问候",
+                "body": "新增 DraftBuffer 保存 subject/body 草稿；greet_named 支持自定义名称问候。",
+                "type": "feat",
+                "confidence": 0.92
+            })
+        };
+        Ok(ai_resolver::CompletionResponse {
+            content: serde_json::to_string(&payload).unwrap_or_default(),
+            model: Some("demo-commit-fake-local".to_string()),
         })
     }
 }
@@ -887,6 +1045,10 @@ fn main() {
         .ai_conflict_demo
         .as_ref()
         .map(|_| build_ai_conflict_demo_fixture());
+    let ai_commit_demo_fixture = cli
+        .ai_commit_demo
+        .as_ref()
+        .map(|_| build_ai_commit_msg_demo_fixture());
     if diff_bench_fixture.is_some() {
         println!(
             "DIFFBENCH fixture built in {:.1}s",
@@ -905,6 +1067,8 @@ fn main() {
                 .unwrap_or_else(|| PathBuf::from(STATUS_BENCH_DEFAULT_REPO)),
         ]
     } else if let Some(dir) = &ai_demo_fixture {
+        vec![dir.clone()]
+    } else if let Some(dir) = &ai_commit_demo_fixture {
         vec![dir.clone()]
     } else if let Some(dir) = &conflict_demo_fixture {
         vec![dir.clone()]
@@ -936,6 +1100,7 @@ fn main() {
             || cli.status_bench
             || cli.conflict_demo
             || cli.ai_conflict_demo.is_some()
+            || cli.ai_commit_demo.is_some()
             || cli.columns_demo
             || cli.batch_demo
             || cli.blame_demo =>
@@ -991,6 +1156,22 @@ fn main() {
         let _ =
             settings_store.set_user(ai_keys::AI_KEY_REF, serde_json::json!("demo-fake-key-ref"));
     }
+    if let Some(scene) = &cli.ai_commit_demo {
+        use ui_workbench::settings_keys as ai_keys;
+        if scene != "unconfigured" {
+            let _ =
+                settings_store.set_user(ai_keys::AI_PROVIDER_KIND, serde_json::json!("deepseek"));
+            let _ = settings_store.set_user(
+                ai_keys::AI_BASE_URL,
+                serde_json::json!("https://api.deepseek.com/v1"),
+            );
+            let _ = settings_store.set_user(ai_keys::AI_MODEL, serde_json::json!("deepseek-chat"));
+            let _ = settings_store.set_user(
+                ai_keys::AI_KEY_REF,
+                serde_json::json!("demo-commit-fake-key-ref"),
+            );
+        }
+    }
     // remember_tabs 已接入布局持久化：关闭后本次启动不恢复标签。
     if !settings_store.resolve().general.remember_tabs {
         saved = None;
@@ -1007,11 +1188,14 @@ fn main() {
     if cli.blame_demo {
         saved = None;
     }
-    if cli.ai_conflict_demo.is_some() {
+    if cli.ai_conflict_demo.is_some() || cli.ai_commit_demo.is_some() {
         saved = None;
     }
     let ai_demo_scene = cli.ai_conflict_demo.clone();
     let ai_demo_repo = ai_demo_fixture.clone();
+    let ai_commit_demo_scene = cli.ai_commit_demo.clone();
+    let ai_commit_demo_repo = ai_commit_demo_fixture.clone();
+    let ai_commit_consent_path = state_dir.join("ai-consent.json");
     println!(
         "ui-workbench: repos={:?} state_dir={} bench={} diff_bench={} sidebar_bench={} status_bench={} conflict_demo={} bench_count={}",
         repos,
@@ -1089,6 +1273,58 @@ fn main() {
                     stage: 0,
                 });
             }
+            if let Some(scene) = &ai_commit_demo_scene {
+                use std::sync::Arc;
+                let creds = Arc::new(ai_resolver::MemoryCredentialStore::new());
+                if scene != "unconfigured" {
+                    let _ = ai_resolver::save_api_key(
+                        creds.as_ref(),
+                        "demo-commit-fake-key-ref",
+                        "demo-fake-not-a-real-key",
+                    );
+                }
+                let provider: Option<Arc<dyn ai_resolver::AiProvider>> = if scene == "unconfigured"
+                {
+                    None
+                } else {
+                    Some(Arc::new(DemoCommitProvider {
+                        scene: scene.clone(),
+                    }))
+                };
+                ui_workbench::configure_ai_test_overrides(
+                    cx,
+                    ui_workbench::AiTestOverrides {
+                        credentials: Some(creds),
+                        provider,
+                        consent_path: Some(ai_commit_consent_path.clone()),
+                        consent_in_memory: false,
+                    },
+                );
+                if scene == "prefs"
+                    && let Some(repo) = &ai_commit_demo_repo
+                {
+                    let repo_key = repo.to_string_lossy().into_owned();
+                    let provider_id = "DemoCommitFake (本地演示·非真实模型)".to_string();
+                    let provider_id = format!("override:{provider_id}");
+                    let _ = ui_workbench::grant_conflict_ai_consent(&repo_key, &provider_id, cx);
+                    let _ =
+                        ui_workbench::grant_commit_message_ai_consent(&repo_key, &provider_id, cx);
+                    let other_repo_key = format!("{}-second-repo", repo.display());
+                    let handle = ui_workbench::ai_runtime_state(cx);
+                    {
+                        let mut guard = handle.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = guard.consent.grant_consent_for(
+                            &other_repo_key,
+                            &provider_id,
+                            ai_resolver::PURPOSE_COMMIT_MESSAGE,
+                        );
+                    }
+                }
+                cx.set_global(ui_workbench::AiCommitMsgDemoRun {
+                    scene: scene.clone(),
+                    stage: 0,
+                });
+            }
             if cli.bench {
                 cx.set_global(BenchRun {
                     max_count: cli.bench_count,
@@ -1161,6 +1397,22 @@ fn main() {
                             } else {
                                 ui_workbench::open_preferences_ai(window, cx);
                             }
+                        });
+                    }
+                })
+                .detach();
+            } else if ai_commit_demo_scene.as_deref() == Some("prefs") {
+                cx.spawn(async move |cx| {
+                    if let Ok((handle, _)) = open_task.await {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(700))
+                            .await;
+                        let _ = handle.update(cx, |_view, window, cx| {
+                            ui_workbench::open_preferences_ai_section(
+                                window,
+                                cx,
+                                "ai-rule-template-fallback-item",
+                            );
                         });
                     }
                 })

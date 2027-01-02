@@ -30,9 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ai_resolver::{
-    AI_KEYCHAIN_SERVICE, AiProvider, AiResolver, Availability, ConsentEntry, ConsentStore,
-    ContextOptions, CredentialStore, KeyringCredentialStore, PURPOSE_CONFLICT_RESOLUTION,
-    ProviderConfig, ProviderKind,
+    AI_KEYCHAIN_SERVICE, AiProvider, AiResolver, Availability, CommitMessageOptions, ConsentEntry,
+    ConsentStore, ContextOptions, CredentialStore, KeyringCredentialStore, PURPOSE_COMMIT_MESSAGE,
+    PURPOSE_CONFLICT_RESOLUTION, ProviderConfig, ProviderKind,
 };
 use crash_reporting::Redactor;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -143,6 +143,17 @@ pub fn context_options_from_ai_settings(settings: &crate::settings::AiSettings) 
     ContextOptions::default()
         .with_context_lines(settings.context_lines.min(500) as usize)
         .with_redactor(build_redactor(settings))
+}
+
+/// 由设置构建传给 commit-msg 生成的 `CommitMessageOptions`（issue #135 / §10.7）：
+/// 复用同一份 `Redactor` 脱敏配置与 `rule_template_fallback` 开关，其余有界上限
+/// （200KB、lockfile/二进制排除、5–10 条风格示例、默认禁 AI trailer）遵循 ai-resolver 默认。
+pub fn commit_message_options_from_ai_settings(
+    settings: &crate::settings::AiSettings,
+) -> CommitMessageOptions {
+    CommitMessageOptions::default()
+        .with_redactor(build_redactor(settings))
+        .with_rule_template_fallback(settings.rule_template_fallback)
 }
 
 /// 检查 keychain 中是否存在非空 API key（只返回 bool，绝不返回明文）。
@@ -547,6 +558,14 @@ pub fn set_ai_context_lines(lines: u32, cx: &mut App) {
     record_settings_result(result, "已保存上下文行数", cx);
 }
 
+/// 保存提交信息「规则模板回退」开关（issue #135；默认开启）。
+/// 该开关同时控制：provider 失败时是否回退本地规则模板草稿，以及未配置 provider
+/// 时提交面板是否提供纯本地「本地规则模板」入口（绝不调用 provider）。
+pub fn set_ai_rule_template_fallback(enabled: bool, cx: &mut App) {
+    let result = write_setting_value(keys::AI_RULE_TEMPLATE_FALLBACK, json!(enabled), cx);
+    record_settings_result(result, "已保存规则模板回退开关", cx);
+}
+
 /// 保存当前 provider 的 keychain 引用名（非机密字符串）。
 pub fn set_ai_key_ref(value: &str, cx: &mut App) {
     let result = write_setting_value(keys::AI_KEY_REF, json!(value.trim()), cx);
@@ -705,6 +724,65 @@ pub fn revoke_conflict_ai_consent(
         Ok(true) => {
             lock_shared(&state).notice =
                 Some("已撤销该仓库对当前 provider 的 AI 冲突合并同意".to_string());
+        }
+        Ok(false) => {}
+        Err(err) => {
+            let mut guard = lock_shared(&state);
+            guard.error = Some(err.clone());
+        }
+    }
+    cx.refresh_windows();
+    outcome
+}
+
+/// 授予指定仓库对指定 provider 的「提交信息生成」（`commit_message`）用途同意并落盘。
+/// 与 `conflict_resolution` 严格隔离：不会顺带授予冲突合并用途（issue #135 / §10.7）。
+pub fn grant_commit_message_ai_consent(
+    repo_key: &str,
+    provider_id: &str,
+    cx: &mut App,
+) -> Result<(), String> {
+    let state = ai_runtime_state(cx);
+    let result = {
+        let mut guard = lock_shared(&state);
+        guard.reload_consent();
+        guard
+            .consent
+            .grant_consent_for(repo_key, provider_id, PURPOSE_COMMIT_MESSAGE)
+            .map_err(|err| err.to_string())
+    };
+    {
+        let mut guard = lock_shared(&state);
+        if result.is_ok() {
+            guard.bump_generation();
+        }
+    }
+    cx.refresh_windows();
+    result
+}
+
+/// 撤销指定仓库对指定 provider 的「提交信息生成」用途同意（保留 `conflict_resolution`
+/// 等其他用途同意，符合 §10.7 用途隔离）。
+pub fn revoke_commit_message_ai_consent(
+    repo_key: &str,
+    provider_id: &str,
+    cx: &mut App,
+) -> Result<bool, String> {
+    let state = ai_runtime_state(cx);
+    let outcome = {
+        let mut guard = lock_shared(&state);
+        guard.reload_consent();
+        let outcome = guard
+            .consent
+            .revoke_for(repo_key, provider_id, PURPOSE_COMMIT_MESSAGE)
+            .map_err(|err| err.to_string());
+        guard.bump_generation();
+        outcome
+    };
+    match &outcome {
+        Ok(true) => {
+            lock_shared(&state).notice =
+                Some("已撤销该仓库对当前 provider 的 AI 提交信息同意".to_string());
         }
         Ok(false) => {}
         Err(err) => {
@@ -1176,10 +1254,83 @@ fn ai_redact_summary_item() -> SettingItem {
     .keywords(["脱敏", "redact", "summary"])
 }
 
+fn ai_rule_template_fallback_item() -> SettingItem {
+    SettingItem::render(|_, _, cx| {
+        let ai_settings = read_ai_settings(cx);
+        let enabled = ai_settings.rule_template_fallback;
+        let state_text = if enabled {
+            "规则模板回退：开（当前状态：开启）· AI 生成失败时静默回退本地变更统计模板；未配置 provider 时显示本地规则模板按钮".to_string()
+        } else {
+            "规则模板回退：关（当前状态：关闭）· AI 失败不自动回退模板；未配置 provider 时提交面板不显示任何生成按钮".to_string()
+        };
+        v_flex()
+            .gap_1()
+            .w_full()
+            .child(div().text_sm().child("规则模板回退开关（提交信息生成）"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .whitespace_normal()
+                    .child(
+                        "基于变更统计（修改 X 个文件，新增 Y 行，删除 Z 行）纯本地生成，不调用 provider、不消耗 token、无需联网同意。\
+                         无论开关如何，生成结果只进「草稿待确认」态，绝不直接替换编辑框或自动提交。",
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(ai_chip(
+                        "ai-toggle-rule-template-fallback",
+                        if enabled {
+                            "规则模板回退：开（点击关闭）"
+                        } else {
+                            "规则模板回退：关（点击开启）"
+                        },
+                        enabled,
+                        true,
+                        AiChipTone::Normal,
+                        cx,
+                        move |_window, cx| {
+                            let next = !read_ai_settings(cx).rule_template_fallback;
+                            set_ai_rule_template_fallback(next, cx);
+                        },
+                    ))
+                    .child(
+                        div()
+                            .id("ai-rule-template-fallback-state")
+                            .test_support()
+                            .aria_label(state_text.clone())
+                            .text_size(px(11.0))
+                            .text_color(if enabled {
+                                rgb(0x2fbf71).into()
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(SharedString::from(state_text)),
+                    ),
+            )
+            .into_any_element()
+    })
+    .id("ai-rule-template-fallback-item")
+    .keywords(["规则模板", "回退", "提交信息", "commit_message", "rule_template_fallback"])
+}
+
 fn ai_consent_management_item() -> SettingItem {
     SettingItem::render(|_, _, cx| {
         let state = ai_runtime_state(cx);
-        let (entries, current_repo, consent_error, provider_id, has_current_consent, notice, error) = {
+        let (
+            entries,
+            current_repo,
+            consent_error,
+            provider_id,
+            has_current_consent,
+            has_current_commit_consent,
+            notice,
+            error,
+        ) = {
             let mut guard = lock_shared(&state);
             guard.reload_consent();
             let entries = guard.consent_entries();
@@ -1200,12 +1351,21 @@ fn ai_consent_management_item() -> SettingItem {
                         .consent
                         .has_consent(repo_key, &provider_id, PURPOSE_CONFLICT_RESOLUTION)
                 });
+            let has_current_commit_consent = repo_key
+                .as_deref()
+                .filter(|_| !provider_id.is_empty())
+                .is_some_and(|repo_key| {
+                    guard
+                        .consent
+                        .has_consent(repo_key, &provider_id, PURPOSE_COMMIT_MESSAGE)
+                });
             (
                 entries,
                 current_repo,
                 guard.consent_error.clone(),
                 provider_id,
                 has_current_consent,
+                has_current_commit_consent,
                 guard.notice.clone(),
                 guard.error.clone(),
             )
@@ -1213,10 +1373,23 @@ fn ai_consent_management_item() -> SettingItem {
         let muted = cx.theme().muted_foreground;
         let current_line = match &current_repo {
             Some(repo) => format!(
-                "当前仓库：{} · 当前 provider_id={} · 冲突合并同意：{}",
+                "当前仓库：{} · 当前 provider_id={} · 冲突合并同意：{} · 提交信息同意：{}",
                 repo.display(),
-                if provider_id.is_empty() { "未配置" } else { &provider_id },
-                if has_current_consent { "已同意" } else { "未同意" }
+                if provider_id.is_empty() {
+                    "未配置"
+                } else {
+                    &provider_id
+                },
+                if has_current_consent {
+                    "已同意"
+                } else {
+                    "未同意"
+                },
+                if has_current_commit_consent {
+                    "已同意"
+                } else {
+                    "未同意"
+                }
             ),
             None => "当前仓库：未打开仓库（活动标签切换时自动跟随）".to_string(),
         };
@@ -1224,7 +1397,11 @@ fn ai_consent_management_item() -> SettingItem {
         let mut column = v_flex()
             .gap_2()
             .w_full()
-            .child(div().text_sm().child("每仓库同意管理（用途：conflict_resolution）"))
+            .child(
+                div()
+                    .text_sm()
+                    .child("每仓库同意管理（用途隔离：conflict_resolution / commit_message）"),
+            )
             .child(
                 div()
                     .id("ai-consent-current-repo")
@@ -1247,9 +1424,12 @@ fn ai_consent_management_item() -> SettingItem {
         if let Some(repo) = &current_repo {
             let repo_key = repo.to_string_lossy().into_owned();
             let pid = provider_id.clone();
+            let repo_key_commit = repo_key.clone();
+            let pid_commit = provider_id.clone();
             column = column.child(
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
                     .child(ai_chip(
                         "ai-consent-revoke-current",
                         "撤销当前仓库对本 provider 的同意",
@@ -1259,6 +1439,18 @@ fn ai_consent_management_item() -> SettingItem {
                         cx,
                         move |_window, cx| {
                             let _ = revoke_conflict_ai_consent(&repo_key, &pid, cx);
+                        },
+                    ))
+                    .child(ai_chip(
+                        "ai-consent-revoke-commit-current",
+                        "撤销当前仓库提交信息同意",
+                        false,
+                        has_current_commit_consent && !provider_id.is_empty(),
+                        AiChipTone::Danger,
+                        cx,
+                        move |_window, cx| {
+                            let _ =
+                                revoke_commit_message_ai_consent(&repo_key_commit, &pid_commit, cx);
                         },
                     )),
             );
@@ -1287,6 +1479,13 @@ fn ai_consent_management_item() -> SettingItem {
                 );
                 let entry_repo = entry.repo_key.clone();
                 let entry_provider = entry.provider.clone();
+                let entry_repo_commit = entry.repo_key.clone();
+                let entry_provider_commit = entry.provider.clone();
+                let has_commit_purpose = entry.purposes.iter().any(|p| p == PURPOSE_COMMIT_MESSAGE);
+                let has_conflict_purpose = entry
+                    .purposes
+                    .iter()
+                    .any(|p| p == PURPOSE_CONFLICT_RESOLUTION);
                 column = column.child(
                     h_flex()
                         .gap_2()
@@ -1314,13 +1513,25 @@ fn ai_consent_management_item() -> SettingItem {
                             format!("ai-consent-revoke-{ix}"),
                             "撤销冲突合并同意",
                             false,
-                            true,
+                            has_conflict_purpose,
                             AiChipTone::Danger,
                             cx,
                             move |_window, cx| {
-                                let _ = revoke_conflict_ai_consent(
-                                    &entry_repo,
-                                    &entry_provider,
+                                let _ =
+                                    revoke_conflict_ai_consent(&entry_repo, &entry_provider, cx);
+                            },
+                        ))
+                        .child(ai_chip(
+                            format!("ai-consent-revoke-commit-{ix}"),
+                            "撤销提交信息同意",
+                            false,
+                            has_commit_purpose,
+                            AiChipTone::Danger,
+                            cx,
+                            move |_window, cx| {
+                                let _ = revoke_commit_message_ai_consent(
+                                    &entry_repo_commit,
+                                    &entry_provider_commit,
                                     cx,
                                 );
                             },
@@ -1328,14 +1539,9 @@ fn ai_consent_management_item() -> SettingItem {
                 );
             }
             if total > 100 {
-                column = column.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(muted)
-                        .child(format!(
-                            "共 {total} 条同意记录，仅显示前 100 条（虚拟化纪律：单批渲染 ≤100 行）"
-                        )),
-                );
+                column = column.child(div().text_size(px(11.0)).text_color(muted).child(format!(
+                    "共 {total} 条同意记录，仅显示前 100 条（虚拟化纪律：单批渲染 ≤100 行）"
+                )));
             }
         }
 
@@ -1370,7 +1576,7 @@ fn ai_consent_management_item() -> SettingItem {
 /// Preferences 的「AI」分组页（在 `preferences::preferences_pages` 中注册）。
 pub fn ai_page() -> SettingPage {
     SettingPage::new("AI")
-        .description("AI 冲突合并 provider（BYOK）· API key 只存 OS keychain · 上下文脱敏 · 每仓库同意管理")
+        .description("AI provider（BYOK，冲突合并与提交信息生成共用）· API key 只存 OS keychain · 上下文脱敏 · 每仓库分用途同意")
         .groups([
             SettingGroup::new().title("Provider（BYOK）").items([
                 ai_provider_status_item(),
@@ -1466,6 +1672,9 @@ pub fn ai_page() -> SettingPage {
                 }),
             ]),
             SettingGroup::new()
+                .title("提交信息生成（§10.7）")
+                .item(ai_rule_template_fallback_item()),
+            SettingGroup::new()
                 .title("每仓库同意")
                 .item(ai_consent_management_item()),
         ])
@@ -1502,6 +1711,7 @@ mod tests {
             keys::AI_REDACT_CUSTOM_PREFIXES,
             keys::AI_REDACT_BUILTIN_KEYS,
             keys::AI_REDACT_CUSTOM_KEYS,
+            keys::AI_RULE_TEMPLATE_FALLBACK,
         ];
         for key in all_keys {
             assert!(
@@ -1546,9 +1756,15 @@ mod tests {
         store
             .set_user(keys::AI_REDACT_CUSTOM_KEYS, json!("internal_pin"))
             .expect("custom keys");
+        store
+            .set_user(keys::AI_RULE_TEMPLATE_FALLBACK, json!(false))
+            .expect("rule_template_fallback");
 
         let reopened = SettingsStore::open(&dir, None).expect("reopen settings");
         let ai = reopened.resolve().ai;
+        assert!(!ai.rule_template_fallback, "规则模板开关应落盘往返为 false");
+        assert!(crate::settings::AiSettings::default().rule_template_fallback);
+        assert!(!commit_message_options_from_ai_settings(&ai).rule_template_fallback);
         assert_eq!(ai.provider_kind, "deepseek");
         assert_eq!(ai.model, "deepseek-reasoner");
         assert_eq!(ai.key_ref, "bosk-ai-deepseek");

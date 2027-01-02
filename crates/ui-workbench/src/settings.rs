@@ -134,6 +134,12 @@ pub mod keys {
     pub const AI_REDACT_CUSTOM_PREFIXES: &str = "ai.redact_custom_prefixes";
     pub const AI_REDACT_BUILTIN_KEYS: &str = "ai.redact_builtin_keys";
     pub const AI_REDACT_CUSTOM_KEYS: &str = "ai.redact_custom_keys";
+    // AI 提交信息生成（issue #135 / docs/plan.md §10.7）：规则模板开关。
+    // 开启（默认）时 provider 失败静默回退本地规则模板草稿，且未配置 provider 时
+    // 提交面板提供纯本地「本地规则模板」按钮（不调 provider、无需同意）；关闭后
+    // 失败不回退规则模板、未配置 provider 时不显示任何生成入口。
+    // 键名同样避开 `SECRET_KEY_HINTS`。
+    pub const AI_RULE_TEMPLATE_FALLBACK: &str = "ai.rule_template_fallback";
 }
 
 /// 允许写入仓库级覆盖层的键（Bosk 专属仓库设置；v1.0 P1 子集）。
@@ -594,6 +600,9 @@ pub struct AiSettings {
     pub redact_builtin_keys: bool,
     /// 自定义敏感键名 pattern（逗号 / 空格 / 换行分隔；存的是键名而非值）。
     pub redact_custom_keys: String,
+    /// 提交信息生成的规则模板开关（默认 true）：provider 失败回退本地变更统计
+    /// 模板；未配置 provider 时允许使用纯本地规则模板按钮（不调用 provider）。
+    pub rule_template_fallback: bool,
 }
 
 impl Default for AiSettings {
@@ -608,6 +617,7 @@ impl Default for AiSettings {
             redact_custom_prefixes: String::new(),
             redact_builtin_keys: true,
             redact_custom_keys: String::new(),
+            rule_template_fallback: true,
         }
     }
 }

@@ -1952,6 +1952,7 @@ pub fn install_default_layout(
     BatchPanelRegistry::attach(cx, area_id, batch_entity.downgrade());
     let batch = panel_handle(batch_entity);
     let status_id = status.panel_id(cx);
+    let commit_id = commit.panel_id(cx);
     let conflict_id = conflict.panel_id(cx);
     let batch_id = batch.panel_id(cx);
 
@@ -2004,6 +2005,11 @@ pub fn install_default_layout(
     if cx.has_global::<crate::ai_conflict::AiConflictDemoRun>() {
         area.set_dock_size(DockPlacement::Bottom, px(680.0), window, cx);
         area.select_panel(conflict_id, window, cx);
+    }
+    // AI 提交信息演示/截图模式：展开底 dock 选中提交面板，同时容纳编辑框/选项与草稿卡。
+    if cx.has_global::<crate::ai_commit::AiCommitMsgDemoRun>() {
+        area.set_dock_size(DockPlacement::Bottom, px(500.0), window, cx);
+        area.select_panel(commit_id, window, cx);
     }
     // 批量演示/截图模式：展开底 dock 并选中批量操作面板。
     if cx.has_global::<BatchDemoRun>() {
