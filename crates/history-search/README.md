@@ -88,7 +88,7 @@ log
 |---|---|
 | `InvalidQuery` | 空查询 / `limit = 0` 或 `usize::MAX` / 空模式 / 含 NUL（spawn 前） |
 | `NotARepository` | git stderr 为 `not a git repository` / `cannot change to` / `not a working tree` |
-| `InvalidRegex` | git stderr 为 `Invalid regular expression` / `invalid regex` 等（`--grep`、`--author`、`-G`） |
+| `InvalidRegex` | git stderr 为正则错误（`--grep`、`--author`、`-G`）；跨平台文案：Linux/glibc `Invalid regular expression` / `fatal: command line, '[': ...`，macOS/BSD `brackets ([ ]) not balanced` / `parentheses ( ) not balanced` 等 |
 | `GitNotFound` | spawn git 返回 `NotFound` |
 | `SpawnFailed` | 其他 spawn 失败或读取线程启动失败 |
 | `ProcessFailed` | git 非零退出（非上述分类；如对象损坏） |
@@ -177,7 +177,7 @@ grep+路径过滤、`-S` pickaxe、直接取消（延迟/无残留）、Schedule
 
 ## 验证与边界
 
-- `cargo test -p history-search`：13 项 e2e + doctest 全绿。
+- `cargo test -p history-search`：13 项 e2e + 3 项单元测试 + doctest 全绿。
 - `cargo clippy -p history-search --all-targets -- -D warnings`：全绿。
 - `cargo +1.99.1 fmt -p history-search -- --check`：全绿（本机 stable 缺
   rustfmt）。

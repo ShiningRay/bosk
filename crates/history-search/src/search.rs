@@ -547,6 +547,12 @@ fn decode(bytes: &[u8]) -> String {
 }
 
 /// 将 git 非零退出时的 stderr 归类。
+///
+/// 正则错误文案随平台/正则库不同：
+/// - Linux/glibc：`fatal: invalid regex: Invalid regular expression`（-G）/
+///   `fatal: command line, '[': Invalid regular expression`（--grep）；
+/// - macOS/BSD：`fatal: command line, '[': brackets ([ ]) not balanced` /
+///   `fatal: header, '[': ...`。
 fn classify_failure(stderr: &str) -> SearchErrorKind {
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("invalid regular expression")
@@ -556,6 +562,16 @@ fn classify_failure(stderr: &str) -> SearchErrorKind {
         || lower.contains("regcomp")
         || lower.contains("unmatched [")
         || lower.contains("missing ]")
+        || lower.contains("not balanced")
+        || lower.contains("fatal: command line, '")
+        || lower.contains("fatal: header, '")
+        || lower.contains("regular expression too big")
+        || lower.contains("invalid character class")
+        || lower.contains("invalid collating")
+        || lower.contains("invalid back reference")
+        || lower.contains("invalid repetition")
+        || lower.contains("trailing backslash")
+        || lower.contains("premature {")
     {
         SearchErrorKind::InvalidRegex
     } else if lower.contains("not a git repository")
@@ -572,4 +588,56 @@ fn classify_failure(stderr: &str) -> SearchErrorKind {
 fn is_empty_history(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("does not have any commits yet") || lower.contains("bad default revision 'head'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_regex_errors_across_platforms() {
+        for stderr in [
+            "fatal: invalid regex: Invalid regular expression",
+            "fatal: command line, '[': Invalid regular expression",
+            "fatal: header, '[': Invalid regular expression",
+            "fatal: command line, '[': brackets ([ ]) not balanced",
+            "fatal: header, '[': parentheses ( ) not balanced",
+            "fatal: command line, 'a\\': trailing backslash (\\)",
+            "fatal: command line, 'x': regular expression too big",
+        ] {
+            assert_eq!(
+                classify_failure(stderr),
+                SearchErrorKind::InvalidRegex,
+                "stderr={stderr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_repository_and_process_failures() {
+        for stderr in [
+            "fatal: not a git repository (or any of the parent directories): .git",
+            "fatal: cannot change to 'missing': No such file or directory",
+            "fatal: not a working tree",
+        ] {
+            assert_eq!(
+                classify_failure(stderr),
+                SearchErrorKind::NotARepository,
+                "stderr={stderr:?}"
+            );
+        }
+        assert_eq!(
+            classify_failure("error: Could not read deadbeef\nfatal: bad object HEAD"),
+            SearchErrorKind::ProcessFailed
+        );
+    }
+
+    #[test]
+    fn detects_empty_history_messages() {
+        assert!(is_empty_history(
+            "fatal: your current branch 'main' does not have any commits yet"
+        ));
+        assert!(is_empty_history("fatal: bad default revision 'HEAD'"));
+        assert!(!is_empty_history("fatal: not a git repository"));
+    }
 }
