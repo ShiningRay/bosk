@@ -45,6 +45,12 @@ github = { path = "../github" }
 # GitCliWriteEngine::commit（`-F` 传参、绝不 `--no-verify`、钩子输出与
 # 草稿保留），不拼 shell 字符串。同仓 path 依赖，不引入新第三方。
 git-write = { path = "../git-write" }
+# 冲突解决面板（issue #94 / #29 UI 部分）：三方内容读取 / 逐 hunk 组装 /
+# 显式 apply·stage·continue·abort 全部经 `conflict`（只调公开 API，不改
+# 该 crate）；Quick Sync 关联状态读取复用 `batch_engine::sync_state`
+#（纯文件读取）。均为同仓 path 依赖，不引入新第三方。
+conflict = { path = "../conflict" }
+batch-engine = { path = "../batch-engine" }
 
 # dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
 # 不影响正常构建产物。
