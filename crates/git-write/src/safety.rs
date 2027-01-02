@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use git_engine::{WriteError, WriteErrorKind};
 
-use crate::error::{BranchError, CommitError, MergeRebaseError, StashError, TagError};
+use crate::error::{BranchError, CommitError, MergeRebaseError, ReflogError, StashError, TagError};
 use crate::git;
 
 /// 默认最大尝试次数（包含首次尝试）。
@@ -162,6 +162,21 @@ impl LockConflictError for TagError {
             Self::SigningFailed { kind, name, error } => Self::SigningFailed {
                 kind,
                 name,
+                error: Box::new(error.with_retry_exhausted(attempts)),
+            },
+            other => other,
+        }
+    }
+}
+
+impl LockConflictError for ReflogError {
+    fn is_lock_conflict(&self) -> bool {
+        self.kind() == WriteErrorKind::LockConflict
+    }
+
+    fn with_retry_exhausted(self, attempts: u32) -> Self {
+        match self {
+            Self::Failed { error } => Self::Failed {
                 error: Box::new(error.with_retry_exhausted(attempts)),
             },
             other => other,

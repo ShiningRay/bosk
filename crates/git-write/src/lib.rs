@@ -1,9 +1,9 @@
 //! # git-write — Bosk 提交 / Amend、分支、merge / rebase 与 stash / tag 写路径执行器（核心 crate）
 //!
 //! 对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、issue #24 与
-//! issue #25 / #26 / #28 的核心部分。提交面板、分支菜单、交互式 rebase 拖拽
-//! 排序以及 stash/tag 列表与详情视图 UI 拆为后续独立 issue；本 crate 不含
-//! UI、不 mock git。
+//! issue #25 / #26 / #28 / #30 的核心部分。提交面板、分支菜单、交互式 rebase
+//! 拖拽排序、stash/tag 列表与详情视图以及 reflog 视图入口 UI 拆为后续独立
+//! issue；本 crate 不含 UI、不 mock git。
 //!
 //! ## 能力
 //! - [`GitCliWriteEngine`] 实现 [`git_engine::GitWriteEngine`] 的 `Commit`、
@@ -83,6 +83,14 @@
 //!   [`WriteErrorKind::LockConflict`]；[`retry_on_lock`] 按 [`RetryPolicy`]
 //!   对锁冲突退避重试；[`remove_stale_index_lock`] 仅在显式调用时删除锁，
 //!   默认绝不自动清理别人的 `index.lock`；权限拒绝与锁冲突准确区分。
+//! - reflog（issue #30 核心部分）：[`reflog_list`]（默认 `HEAD`，支持显式
+//!   refname）解析 `git reflog show <ref> --format=...` 为 [`ReflogEntry`]
+//!   （selector / index / old_oid / new_oid / reflog 身份 / author & committer /
+//!   subject / action / message）；[`reflog_show`] 按 `<ref>@{<n>}` 返回单条；
+//!   [`reset_to_reflog_entry`] 先把 selector / oid 解析为完整 commit oid，再显式
+//!   执行 `git reset --hard|--mixed|--soft <oid>`（默认 `--hard`，默认拒绝脏
+//!   工作区，需 `allow_dirty=true` 显式放行；永不 force push）。精确 argv 由
+//!   [`reflog_list_argv`] / [`reset_to_reflog_argv`]（及引擎同名方法）给出。
 //!
 //! 自定义 author 留给后续 issue。
 
@@ -91,16 +99,22 @@ mod engine;
 mod error;
 mod git;
 mod merge_rebase;
+mod reflog;
 mod safety;
 mod stash;
 mod tag;
 
 pub use branch::{BranchOpOptions, BranchStart, CheckoutOutcome};
 pub use engine::{CommitOutcome, CommitRequest, GitCliWriteEngine};
-pub use error::{BranchError, CommitError, MergeRebaseError, StashError, TagError};
+pub use error::{BranchError, CommitError, MergeRebaseError, ReflogError, StashError, TagError};
 pub use merge_rebase::{
     AbortOutcome, ConflictInfo, MergeOptions, MergeResult, MergeStatus, MergeStrategy,
     MergeSuccess, RebaseOptions, RebaseResult, RebaseSuccess, TodoItem,
+};
+pub use reflog::{
+    DEFAULT_REFLOG_REF, REFLOG_LIST_FORMAT, ReflogEntry, ResetMode, ResetOutcome,
+    ResetToReflogOptions, parse_reflog_action, reflog_list, reflog_list_argv, reflog_show,
+    reset_to_reflog_argv, reset_to_reflog_entry,
 };
 pub use safety::{
     DEFAULT_LOCK_RETRY_ATTEMPTS, DEFAULT_LOCK_RETRY_BACKOFF, LockConflictError, RetryPolicy,
