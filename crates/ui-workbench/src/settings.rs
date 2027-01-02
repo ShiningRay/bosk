@@ -114,6 +114,10 @@ pub mod keys {
     pub const GITHUB_LOGIN: &str = "accounts.github_login";
     pub const GITHUB_AUTH_METHOD: &str = "accounts.github_auth_method";
     pub const GITHUB_CLIENT_ID: &str = "accounts.github_client_id";
+
+    // Identities（issue #92 / docs/plan.md §10.16）：显式「同步到 git config」
+    // 开关；默认 false（未写入键即关闭），关闭时绝不写任何 git config。
+    pub const IDENTITY_SYNC_ENABLED: &str = "identity.sync_enabled";
 }
 
 /// 允许写入仓库级覆盖层的键（Bosk 专属仓库设置；v1.0 P1 子集）。
@@ -744,6 +748,16 @@ impl SettingsStore {
             None => LayerMap::new(),
         };
         self.repo_path = repo_path;
+        Ok(())
+    }
+
+    /// 重新从磁盘加载当前仓库层（identity 显式绑定经 `identity` crate 合并写入
+    /// `<repo>/.git/bosk-settings.json` 后调用，避免本缓存层后续保存时丢失新键）。
+    pub fn reload_repo(&mut self) -> Result<(), SettingsError> {
+        self.repo = match self.repo_path.as_deref() {
+            Some(repo) => load_layer(&Self::repo_settings_file(repo))?,
+            None => LayerMap::new(),
+        };
         Ok(())
     }
 

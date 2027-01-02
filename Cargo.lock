@@ -8652,6 +8652,7 @@ dependencies = [
  "git-write",
  "github",
  "gpui-kit",
+ "identity",
  "serde",
  "serde_json",
  "signing",

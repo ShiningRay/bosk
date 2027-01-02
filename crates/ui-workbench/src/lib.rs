@@ -26,6 +26,11 @@
 //!   详情签名徽标（本地 `%G?`/verify-commit → Good/Bad/Unknown/Unsigned；
 //!   GitHub commit verification API → Verified / Unverified + 原因诊断；
 //!   只信 git 本地验证与 GitHub API，绝不伪造 Verified）
+//! - #92 身份管理 UI → Preferences → Identities（[`identity_ui::page::identity_page`]：
+//!   profile 增删改、默认 profile、目录/remote 规则、SSH key 检查、显式开关
+//!   「同步到 git config」includeIf plan/apply/revert）+ Repository → Identity
+//!   （生效身份与来源、显式绑定/解绑、`git config --show-origin` 对照、repo-local
+//!   同步）+ Workbench 状态栏活动标签身份（[`identity_ui::active_identity_display`]）
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
 //!
@@ -40,6 +45,7 @@ pub mod commit_panel;
 pub mod conflict_panel;
 pub mod diff_view;
 pub mod github_pr;
+pub mod identity_ui;
 pub mod my_work;
 pub mod panels;
 pub mod pr_ops;
@@ -79,6 +85,11 @@ pub use github_pr::{
     check_state_color_u32, format_updated_at, is_fork_pr, match_pr_to_branch,
     parse_git_remote_output, parse_github_remote_url, pr_base_label, pr_display_state,
     pr_head_label, read_git_remotes, read_local_branches, select_pr_repo, sort_branch_prs,
+};
+pub use identity_ui::{
+    ActiveIdentityDisplay, GitConfigEntry, IdentityTestOverrides, IdentityUi, IdentityUiState,
+    ProfileDraft, ProfileField, RepoIdentityView, ResolvedIdentityView, RuleKind,
+    active_identity_display, identity_snapshot, identity_ui_revision, source_label,
 };
 pub use my_work::{
     GitHubMyWorkApi, MY_WORK_AUTO_REFRESH_INTERVAL, MyWorkApi, MyWorkApiFactory, MyWorkHub,

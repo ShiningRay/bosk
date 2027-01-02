@@ -1,9 +1,10 @@
 //! Preferences 面板（issue #63 / docs/plan.md §10.13，需求⑪）。
 //!
 //! 基于 gpui-kit 1.2.0 自带的 `setting` 框架（侧栏分组页签 + 内置搜索 +
-//! 页级「恢复默认」），页签：General / Git / Commit Signing（#105）/ Accounts &
-//! Profiles（GitHub 账号连接 #65 + Profiles/SSH 占位）/ External Tools /
-//! Appearance / Repository / Advanced。
+//! 页级「恢复默认」），页签：General / Git / Commit Signing（#105）/
+//! Identities（#92 身份档案 / 规则 / SSH key / 同步 git config）/
+//! Accounts & Profiles（GitHub 账号连接 #65 + Profiles/SSH 占位）/ External Tools /
+//! Appearance / Repository（含 #92 仓库级 Identity 分组）/ Advanced。
 //!
 //! - 每个字段经 [`SettingField`] 的 get/set 闭包直接读写
 //!   [`SettingsGlobal`]（`cx.global`）：get 读合并后的有效值，
@@ -696,6 +697,7 @@ pub fn preferences_pages() -> Vec<SettingPage> {
         general_page(),
         git_page(),
         crate::signing_ui::signing_page(),
+        crate::identity_ui::page::identity_page(),
         accounts_page(),
         external_tools_page(),
         appearance_page(),
@@ -1737,9 +1739,15 @@ fn appearance_page() -> SettingPage {
 
 fn repository_page() -> SettingPage {
     SettingPage::new("Repository")
-        .description("本仓库设置：覆盖项写入 <repo>/.git/bosk-settings.json，不影响其它仓库")
+        .description(
+            "本仓库设置：覆盖项写入 <repo>/.git/bosk-settings.json，不影响其它仓库；\
+             Identity 分组显示生效身份 + 来源并支持显式绑定 / 解绑与 git config 对照。",
+        )
         .groups([
             SettingGroup::new().item(repo_path_item()),
+            SettingGroup::new()
+                .title("Identity（仓库身份 · #92）")
+                .items([crate::identity_ui::page::repo_identity_item()]),
             SettingGroup::new().title("本仓库覆盖").items([
                 repo_override_item(
                     keys::GIT_USER_NAME,
@@ -1844,8 +1852,8 @@ mod tests {
         let pages = preferences_pages();
         assert_eq!(
             pages.len(),
-            8,
-            "八个分组页签：General/Git/Commit Signing/Accounts/External/Appearance/Repository/Advanced"
+            9,
+            "九个分组页签：General/Git/Commit Signing/Identities/Accounts/External/Appearance/Repository/Advanced"
         );
     }
 
