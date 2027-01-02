@@ -10,17 +10,24 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use conflict::{
     ConflictHunk, HunkChoice, ResolvedFile, ThreeWayFile, analyze_three_way, apply_resolved_file,
     resolve_file,
 };
 
+use crate::commit_context::{
+    CommitMessageOptions, CommitMode, PreparedCommitRequest, build_commit_request,
+};
+use crate::commit_message::{
+    CommitMessageDraft, DraftSource, draft_from_model, parse_commit_message_output,
+    rule_template_draft,
+};
 use crate::consent::ConsentStore;
 use crate::context::{ContextOptions, build_request};
 use crate::credential::{CredentialStore, KeyringCredentialStore};
-use crate::error::AiError;
+use crate::error::{AiError, DisabledReason};
 use crate::provider::{AiProvider, ProviderConfig, create_provider};
 use crate::schema::{ModelResolutionKind, ResolutionResponse};
 
@@ -163,7 +170,22 @@ pub struct AiResolver {
     credentials: Arc<dyn CredentialStore>,
     consent: ConsentStore,
     context: ContextOptions,
+    commit_options: CommitMessageOptions,
+    commit_cache: Mutex<BTreeMap<CommitCacheKey, CommitMessageDraft>>,
     provider_override: Option<Arc<dyn AiProvider>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CommitCacheKey {
+    repo_key: String,
+    tree_hash: String,
+    mode: CommitMode,
+    provider_id: String,
+    branch_name: String,
+    original_message: Option<String>,
+    recent_subjects: Vec<String>,
+    subject_limit: usize,
+    allow_ai_trailer: bool,
 }
 
 impl Default for AiResolver {
@@ -180,6 +202,8 @@ impl AiResolver {
             credentials: Arc::new(KeyringCredentialStore::new()),
             consent: ConsentStore::in_memory(),
             context: ContextOptions::default(),
+            commit_options: CommitMessageOptions::default(),
+            commit_cache: Mutex::new(BTreeMap::new()),
             provider_override: None,
         }
     }
@@ -206,6 +230,25 @@ impl AiResolver {
     pub fn with_context_options(mut self, context: ContextOptions) -> Self {
         self.context = context;
         self
+    }
+
+    /// 注入 commit-msg 生成配置（上下文上限、脱敏器、AI trailer 开关等）。
+    pub fn with_commit_options(mut self, commit_options: CommitMessageOptions) -> Self {
+        self.commit_options = commit_options;
+        self
+    }
+
+    /// 当前 commit-msg 生成配置。
+    pub fn commit_options(&self) -> &CommitMessageOptions {
+        &self.commit_options
+    }
+
+    /// 清空按暂存区树哈希缓存的提交信息草稿。
+    pub fn clear_commit_cache(&self) {
+        self.commit_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     /// 注入自定义 provider（插件 / 测试用；绕过内置 HTTP 构造）。
@@ -343,6 +386,164 @@ impl AiResolver {
             Err(err) => Err(err),
         }
     }
+
+    /// 生成提交信息草稿（**只生成草稿，绝不自动提交**）。
+    ///
+    /// 流程：提取与本次提交精确一致的上下文 → diff 为空则返回
+    /// [`AiError::Disabled`]`(`[`DisabledReason::EmptyDiff`]`)` → 检查
+    /// `commit_message` 用途同意（冲突合并同意不覆盖）→ 按暂存区树哈希查缓存 →
+    /// 调用 provider → 严格 JSON schema / 纯文本回退 → 安全清理。provider 失败
+    /// （网络 / HTTP / schema 等）静默回退规则模板（可配置关闭）。
+    pub fn generate_commit_message(
+        &self,
+        repo: &Path,
+        repo_key: &str,
+        mode: CommitMode,
+    ) -> Result<CommitMessageDraft, AiError> {
+        let prepared = build_commit_request(repo, mode, &self.commit_options)?;
+        if prepared.context.is_empty_diff() {
+            return Err(AiError::Disabled(DisabledReason::EmptyDiff));
+        }
+        if let Some(provider) = &self.provider_override {
+            let label = provider.provider_label();
+            let provider_id = format!("override:{label}");
+            return self.generate_prepared_with_provider(
+                provider.as_ref(),
+                &provider_id,
+                repo_key,
+                prepared,
+            );
+        }
+        let Some(config) = &self.config else {
+            return Err(AiError::NotConfigured(
+                "未配置 AI provider，AI 提交信息生成不可用".to_string(),
+            ));
+        };
+        let provider = create_provider(config, self.credentials.clone());
+        self.generate_prepared_with_provider(
+            provider.as_ref(),
+            &config.provider_id(),
+            repo_key,
+            prepared,
+        )
+    }
+
+    /// 使用显式 provider 实例生成提交信息草稿（自定义插件 / 测试）。
+    pub fn generate_commit_message_with_provider(
+        &self,
+        provider: &dyn AiProvider,
+        provider_id: &str,
+        repo: &Path,
+        repo_key: &str,
+        mode: CommitMode,
+    ) -> Result<CommitMessageDraft, AiError> {
+        let prepared = build_commit_request(repo, mode, &self.commit_options)?;
+        if prepared.context.is_empty_diff() {
+            return Err(AiError::Disabled(DisabledReason::EmptyDiff));
+        }
+        self.generate_prepared_with_provider(provider, provider_id, repo_key, prepared)
+    }
+
+    fn generate_prepared_with_provider(
+        &self,
+        provider: &dyn AiProvider,
+        provider_id: &str,
+        repo_key: &str,
+        prepared: PreparedCommitRequest,
+    ) -> Result<CommitMessageDraft, AiError> {
+        if self.consent.requires_consent_for(
+            repo_key,
+            provider_id,
+            crate::consent::PURPOSE_COMMIT_MESSAGE,
+        ) {
+            return Err(AiError::ConsentRequired {
+                repo_key: repo_key.to_string(),
+                provider: provider_id.to_string(),
+            });
+        }
+        let context = &prepared.context;
+        let cache_key = CommitCacheKey {
+            repo_key: repo_key.to_string(),
+            tree_hash: context.tree_hash.clone(),
+            mode: context.mode,
+            provider_id: provider_id.to_string(),
+            branch_name: context.branch_name.clone(),
+            original_message: context.original_message.clone(),
+            recent_subjects: context.style.recent_subjects.clone(),
+            subject_limit: context.style.subject_limit,
+            allow_ai_trailer: self.commit_options.allow_ai_trailer,
+        };
+        if let Some(cached) = self
+            .commit_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+
+        let request = prepared.completion_request();
+        let draft = match provider.complete(&request) {
+            Ok(completion) => match parse_commit_message_output(&completion.content) {
+                Ok((model, source)) => {
+                    match draft_from_model(
+                        model,
+                        source,
+                        &context.tree_hash,
+                        &context.branch_name,
+                        &context.style,
+                        self.commit_options.allow_ai_trailer,
+                    ) {
+                        Ok(draft) => draft,
+                        Err(err) => self.commit_fallback(&prepared, err)?,
+                    }
+                }
+                Err(err) => self.commit_fallback(&prepared, err)?,
+            },
+            Err(err) if commit_error_is_fatal(&err) => return Err(err),
+            Err(err) => self.commit_fallback(&prepared, err)?,
+        };
+        if draft.source != DraftSource::RuleTemplate {
+            self.commit_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(cache_key, draft.clone());
+        }
+        Ok(draft)
+    }
+
+    fn commit_fallback(
+        &self,
+        prepared: &PreparedCommitRequest,
+        error: AiError,
+    ) -> Result<CommitMessageDraft, AiError> {
+        if self.commit_options.rule_template_fallback {
+            Ok(rule_template_draft(
+                &prepared.context.stats,
+                &prepared.tree_hash,
+            ))
+        } else {
+            Err(error)
+        }
+    }
+
+    /// 草稿是否已相对给定当前暂存区树哈希过期。
+    pub fn is_draft_stale(&self, draft: &CommitMessageDraft, current_index: &str) -> bool {
+        draft.is_draft_stale(current_index)
+    }
+}
+
+fn commit_error_is_fatal(err: &AiError) -> bool {
+    matches!(
+        err,
+        AiError::NotConfigured(_)
+            | AiError::Config(_)
+            | AiError::ConsentRequired { .. }
+            | AiError::CredentialStore(_)
+            | AiError::Disabled(_)
+            | AiError::Git(_)
+    )
 }
 
 /// 应用用户已接受的全部建议（**仅在用户接受全部 hunk 后**由调用方触发）。

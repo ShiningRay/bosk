@@ -8,7 +8,7 @@
 # 脱敏复用 crash-reporting::Redactor，冲突模型复用 conflict。
 [package]
 name = "ai-resolver"
-description = "Bosk AI conflict resolution core: BYOK providers, bounded redacted context, per-repo consent, strict schema validation with fallback, conflict suggestions and trivial-conflict queue"
+description = "Bosk AI core: BYOK providers, bounded redacted context, per-repo consent, conflict suggestions, trivial-conflict queue and AI commit-message drafts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

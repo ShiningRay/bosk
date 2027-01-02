@@ -13,6 +13,8 @@ pub enum ExcludeReason {
     Binary,
     /// 被配置排除的 lockfile（默认 `Cargo.lock` 等）。
     Lockfile,
+    /// 生成文件（如压缩产物、source map、生成代码）。
+    Generated,
 }
 
 impl ExcludeReason {
@@ -21,6 +23,22 @@ impl ExcludeReason {
         match self {
             Self::Binary => "binary",
             Self::Lockfile => "lockfile",
+            Self::Generated => "generated",
+        }
+    }
+}
+
+/// 提交信息生成被禁用的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisabledReason {
+    /// 按提交路径算出的 diff 为空（含纯改信息的 amend / 空提交）。
+    EmptyDiff,
+}
+
+impl fmt::Display for DisabledReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyDiff => f.write_str("这次提交没有任何变更（diff 为空）"),
         }
     }
 }
@@ -99,6 +117,10 @@ pub enum AiError {
         /// 错误描述。
         message: String,
     },
+    /// 功能被禁用（例如算出的 diff 为空）。
+    Disabled(DisabledReason),
+    /// git 只读子进程失败或无法执行。
+    Git(String),
 }
 
 impl fmt::Display for AiError {
@@ -141,6 +163,8 @@ impl fmt::Display for AiError {
             Self::Io { path, message } => {
                 write!(f, "读写 {} 失败：{message}", path.display())
             }
+            Self::Disabled(reason) => write!(f, "AI 提交信息生成已禁用：{reason}"),
+            Self::Git(message) => write!(f, "读取 git 提交上下文失败：{message}"),
         }
     }
 }
