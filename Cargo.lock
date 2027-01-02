@@ -8640,6 +8640,7 @@ dependencies = [
  "diff-core",
  "git-engine",
  "git-graph",
+ "git-write",
  "github",
  "gpui-kit",
  "serde",

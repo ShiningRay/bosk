@@ -14,6 +14,9 @@
 //! - #66 GitHub PR → 中间 center 区标签页 [`panels::PullRequestPanel`]
 //!   （[`github_pr`] + [`pr_panel`]：PR 列表过滤 / 分支↔PR 徽标 / 只读详情 /
 //!   checks / PR diff；#67 增加 checkout/worktree 与显式确认的 PR 写操作）
+//! - #96 提交 / Amend → 底 dock [`panels::CommitPanel`]（[`commit_panel`]：
+//!   暂存列表 + 多行提交信息编辑框 + 提交/Amend/allow-empty/签名覆盖 +
+//!   钩子拒绝输出与按仓库草稿保留；写路径全部经 `git-write` API）
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
 //!
@@ -24,6 +27,7 @@
 //! §4.3 实测教训）。Code Review 以此为门禁。
 
 pub mod commit_graph;
+pub mod commit_panel;
 pub mod diff_view;
 pub mod github_pr;
 pub mod my_work;
@@ -41,6 +45,10 @@ pub mod workbench;
 pub use commit_graph::{
     BenchRun, COMMIT_GRAPH_WINDOW, CommitGraphRows, CommitGraphSession, GraphModel, GraphShared,
     JumpHub, JumpRequest, RefRow, RefsHub, RefsSnapshot, SessionEntry, SessionRegistry,
+};
+pub use commit_panel::{
+    COMMIT_STAGED_ROW_HEIGHT, CommitDraft, CommitDraftStore, CommitFailureKind, CommitView,
+    stored_commit_draft, submit_gate,
 };
 pub use diff_view::{
     AppDiff, ChangedFile, CommitSelection, DIFF_CACHE_MAX_ENTRIES, DIFF_CACHE_MAX_PATCH_BYTES,
@@ -62,8 +70,9 @@ pub use my_work::{
     MyWorkOptions, MyWorkPhase, MyWorkSnapshot,
 };
 pub use panels::{
-    CommitListPanel, DiffPanel, PR_PANEL, PrPanelRegistry, PullRequestPanel, SidebarPanel,
-    StatusPanel, activate_pr_panel, install_default_layout, register_workbench_panels,
+    COMMIT_PANEL, CommitListPanel, CommitPanel, DiffPanel, PR_PANEL, PrPanelRegistry,
+    PullRequestPanel, SidebarPanel, StatusPanel, activate_pr_panel, install_default_layout,
+    register_workbench_panels,
 };
 pub use pr_ops::{
     PrCheckoutError, PrCheckoutOptions, PrCheckoutOutcome, default_pr_worktree_path,

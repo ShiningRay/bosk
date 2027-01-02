@@ -675,6 +675,16 @@ impl WorkbenchView {
         self.tabs.get(ix).and_then(|tab| tab.session.as_ref())
     }
 
+    /// 第 `ix` 个标签的 DockArea（测试 / 集成检查用；None = 越界）。
+    pub fn tab_area(&self, ix: usize) -> Option<&Entity<DockArea>> {
+        self.tabs.get(ix).map(|tab| &tab.area)
+    }
+
+    /// 活动标签的 DockArea（提交面板等按 DockArea 取会话）。
+    pub fn active_area(&self) -> Option<&Entity<DockArea>> {
+        self.tabs.get(self.active).map(|tab| &tab.area)
+    }
+
     /// 活动标签的 GitHub PR Hub（issue #66；测试与集成检查用）。
     pub fn active_pr_hub(&self) -> Option<std::sync::Arc<PrHub>> {
         self.tabs

@@ -608,6 +608,26 @@ impl CommitGraphSession {
         result
     }
 
+    /// 强制重载提交流（写操作成功后的 Commit Graph 刷新，issue #96）。
+    ///
+    /// 取消旧泵、reset 模型并从引擎重新流式读取；与
+    /// [`Self::ensure_stream_started`] 不同，即使流已启动也会重启。
+    pub fn reload_commits(&self) -> Result<(), String> {
+        let query = CommitQuery {
+            max_count: self.window_limit(),
+            ..CommitQuery::default()
+        };
+        self.stream_started.store(true, Ordering::SeqCst);
+        let result = self
+            .session
+            .start_commit_stream(query)
+            .map_err(|err| err.to_string());
+        if let Ok(mut guard) = self.stream_error.lock() {
+            *guard = result.as_ref().err().cloned();
+        }
+        result
+    }
+
     /// 订阅限频变更通知（channel 由主线程泵排空；句柄 drop 即退订）。
     pub fn subscribe_channel(&self) -> (Receiver<ChangeNotice>, viewmodels::Subscription) {
         self.session.subscribe_channel()
