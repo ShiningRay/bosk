@@ -159,21 +159,36 @@ function Invoke-SignFile {
             throw "signtool sign failed with exit code $LASTEXITCODE for $TargetFile"
         }
 
-        $verifyArgs = @('verify')
-        if ($env:WINDOWS_VERIFY_CHAIN -ne '0') {
-            $verifyArgs += '/pa'
-        }
-        $verifyArgs += $TargetFile
-        & $signtool @verifyArgs | Out-Host
-        if ($LASTEXITCODE -ne 0) {
-            throw "signtool verify failed with exit code $LASTEXITCODE for $TargetFile (for self-signed test certs set WINDOWS_VERIFY_CHAIN=0)"
-        }
         $authSig = Get-AuthenticodeSignature -LiteralPath $TargetFile
-        Write-Host "[package:windows] Signature verified: $($authSig.Status), SignerCertificate Subject=$($authSig.SignerCertificate.Subject)"
+        if ($env:WINDOWS_VERIFY_CHAIN -eq '0') {
+            # Self-signed / untrusted test certs: chain trust will fail signtool verify (with or without /pa).
+            # Verify signature block exists and embedded hash is not tampered (Status -ne HashMismatch) instead.
+            if ($null -eq $authSig.SignerCertificate -or $authSig.Status -eq 'HashMismatch') {
+                throw "Signature integrity/presence check failed (WINDOWS_VERIFY_CHAIN=0) for $TargetFile (status=$($authSig.Status))"
+            }
+            Write-Host "[package:windows] Signature presence + integrity verified WITHOUT chain trust (WINDOWS_VERIFY_CHAIN=0, self-signed/test mode): status=$($authSig.Status), Subject=$($authSig.SignerCertificate.Subject)"
+        } else {
+            & $signtool verify /pa $TargetFile | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                throw "signtool verify /pa failed with exit code $LASTEXITCODE for $TargetFile (for self-signed test certs set WINDOWS_VERIFY_CHAIN=0)"
+            }
+            Write-Host "[package:windows] Signature verified with chain trust: $($authSig.Status), SignerCertificate Subject=$($authSig.SignerCertificate.Subject)"
+        }
         return $true
     } finally {
         if ($tempPfx -and (Test-Path -LiteralPath $tempPfx)) {
-            Remove-Item -LiteralPath $tempPfx -Force -ErrorAction SilentlyContinue
+            # Retry briefly: AV/indexer or CNG key handle may release the PFX moments after signtool exits.
+            for ($attempt = 0; $attempt -lt 5; $attempt++) {
+                try {
+                    [System.IO.File]::Delete($tempPfx)
+                    break
+                } catch {
+                    Start-Sleep -Milliseconds 200
+                }
+            }
+            if (Test-Path -LiteralPath $tempPfx) {
+                Write-Warning "Failed to remove temporary PFX file $tempPfx after retries; remove it manually."
+            }
         }
     }
 }

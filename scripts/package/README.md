@@ -107,12 +107,13 @@ bosk-<version>-windows-x86_64/
 | `WINDOWS_CERT_PFX` | `.pfx` 证书文件路径，**或** base64 编码的 `.pfx` 内容（自动识别：长度 <250 且文件存在则按路径，否则按 base64 解码到临时文件） |
 | `WINDOWS_CERT_PASSWORD` | PFX 密码（兼容别名 `WINDOWS_CERT_PFX_PASSWORD`；可为空则不加 `/p`） |
 | `WINDOWS_TIMESTAMP_URL` | RFC3161 时间戳服务地址，默认 `http://timestamp.digicert.com` |
-| `WINDOWS_VERIFY_CHAIN` | 默认执行 `signtool verify /pa` 验证链信任；**仅自签测试证书**可设 `WINDOWS_VERIFY_CHAIN=0` 跳过 `/pa` 链校验（仍验证签名存在） |
+| `WINDOWS_VERIFY_CHAIN` | 默认执行 `signtool verify /pa` 验证链信任；**仅自签测试证书**可设 `WINDOWS_VERIFY_CHAIN=0`（实测 `signtool verify` 不带 `/pa` 也会查链信任，故此模式跳过 `signtool verify`，改用 `Get-AuthenticodeSignature` 确认存在签名证书且状态非 `HashMismatch`——只验签名存在与完整性，不验信任链） |
 
 行为约定：
 
 - 未设置 `WINDOWS_CERT_PFX`（或 `-Unsigned` / `BOSK_UNSIGNED=1`）：打印明确跳过说明，继续产出未签名包，`version.json` 记 `signed: false`。
-- 设置了 `WINDOWS_CERT_PFX`：使用 `signtool sign /fd SHA256 /td SHA256 /tr <ts>` 签名（命令走参数数组，**不打印密码**）；签名或 `verify` 失败会**直接报错退出**，绝不把签名失败的文件当成功产物交付。临时解码的 `.pfx` 在 `finally` 中删除。
+- 设置了 `WINDOWS_CERT_PFX`：使用 `signtool sign /fd SHA256 /td SHA256 /tr <ts>` 签名（命令走参数数组，**不打印密码**）；签名或 `verify` 失败会**直接报错退出**，绝不把签名失败的文件当成功产物交付。临时解码的 `.pfx` 在 `finally` 中带重试删除（防杀毒/索引瞬时句柄占用残留）。
+- **已本机实测（自签测试证书路径）**：用临时生成的自签 `CodeSigningCert` PFX（文件路径与 base64 两种传入方式、`WINDOWS_VERIFY_CHAIN=0`）对未签名 PE 执行 `-SignOnly` 与整包 zip 打包，确认 `signtool` 输出 `Successfully signed`、解压出的 `ui-workbench.exe` 签名者证书指纹匹配测试证书、签名后程序可正常运行、`version.json` 记 `signed=true`、默认链校验模式正确拒绝不受信根证书（退出码非零）、垃圾 PFX 失败且零临时 `.pfx` 残留；测试证书已从证书库删除。**仍未验证**受信 CA 证书的真实发布签名与 SmartScreen 放行。
 - 二进制若已有 `Get-AuthenticodeSignature` 判定为 `Valid` 的有效签名，打包阶段自动复用不重复签；若检测到签名但链不受信，会重新走 `signtool` 流程。
 
 ---
