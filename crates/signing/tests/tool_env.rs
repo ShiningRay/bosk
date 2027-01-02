@@ -278,7 +278,11 @@ fn missing_ssh_dir_malformed_pub_and_broken_agent_are_tolerated() {
         .with_agent(SshAgentOptions::new().with_ssh_add_program(&no_agent));
     let empty = list_ssh_keys_with(&missing_dir, &options).expect("missing dir");
     assert!(empty.keys.is_empty());
-    assert!(empty.warnings.is_empty());
+    assert!(
+        empty.warnings.is_empty(),
+        "unexpected warnings for missing ssh dir: {:?}",
+        empty.warnings
+    );
     assert_eq!(empty.agent.state, SshAgentState::NoAgent);
 
     let ssh_dir = temp.root.join(".ssh");
