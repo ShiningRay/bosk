@@ -28,9 +28,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use github::{
-    CheckRun, CheckState, CheckStatus, CommentSide, CreatePullRequest, CreateReviewRequest,
-    InlineCommentRequest, MergeMethod, MergePullRequest, PrFilter, PullRequest, PullRequestDetail,
-    ReviewEvent, UpdatePullRequestMetadata, comment_with_suggestion,
+    BranchCleanupItem, CheckRun, CheckState, CheckStatus, CleanupSuggestion, CommentSide,
+    CreatePullRequest, CreateReviewRequest, InlineCommentRequest, MergeMethod, MergePullRequest,
+    PrFilter, PullRequest, PullRequestDetail, RerunMode, ReviewEvent, UpdatePullRequestMetadata,
+    comment_with_suggestion, confirm_branch_delete_args, plan_check_rerun,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::{BasePanel, DockArea, Panel as DockPanel, PanelEvent};
@@ -64,6 +65,8 @@ pub const PR_FILE_ROW_HEIGHT: f32 = 24.0;
 /// 左侧 PR 列表宽度 / diff 文件列表宽度。
 const PR_LIST_WIDTH: f32 = 320.0;
 const PR_FILE_LIST_WIDTH: f32 = 240.0;
+/// 分支清理行高（虚拟 List 固定行高）。
+pub const CLEANUP_ROW_HEIGHT: f32 = 34.0;
 /// 详情元数据区最大高度（超出滚动）。
 const PR_META_MAX_HEIGHT: f32 = 238.0;
 /// checks 条目最多直接渲染数（超过 100 行遵守虚拟化门禁：截断提示）。
@@ -88,6 +91,31 @@ pub enum PrDialogKind {
     EditMetadata,
     Merge,
     Close,
+    RerunChecks,
+    DeleteBranch,
+}
+
+/// PR 面板视图模式（#68：PR 列表 / 分支清理）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrViewMode {
+    PullRequests,
+    BranchCleanup,
+}
+
+impl PrViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PullRequests => "prs",
+            Self::BranchCleanup => "cleanup",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PullRequests => "PR 列表",
+            Self::BranchCleanup => "分支清理",
+        }
+    }
 }
 
 pub struct CheckoutDialog {
@@ -154,6 +182,19 @@ pub struct CloseDialog {
     pub title: String,
 }
 
+pub struct RerunDialog {
+    pub number: u64,
+    pub mode: RerunMode,
+}
+
+pub struct DeleteBranchDialog {
+    pub branch: String,
+    pub args: Vec<String>,
+    pub merged: bool,
+    pub pr_label: String,
+    pub reason: String,
+}
+
 /// 当前打开的 PR 操作对话框。
 pub enum PrDialog {
     Checkout(CheckoutDialog),
@@ -164,6 +205,8 @@ pub enum PrDialog {
     EditMetadata(EditMetadataDialog),
     Merge(MergeDialog),
     Close(CloseDialog),
+    Rerun(RerunDialog),
+    DeleteBranch(DeleteBranchDialog),
 }
 
 impl PrDialog {
@@ -183,6 +226,8 @@ impl PrDialog {
             Self::EditMetadata(_) => PrDialogKind::EditMetadata,
             Self::Merge(_) => PrDialogKind::Merge,
             Self::Close(_) => PrDialogKind::Close,
+            Self::Rerun(_) => PrDialogKind::RerunChecks,
+            Self::DeleteBranch(_) => PrDialogKind::DeleteBranch,
         }
     }
 }
@@ -252,6 +297,8 @@ enum PreparedAction {
     UpdateMetadata(u64, UpdatePullRequestMetadata),
     Merge(u64, MergePullRequest, bool),
     Close(u64),
+    Rerun(RerunMode),
+    DeleteLocalBranch(String),
 }
 
 #[derive(Clone)]
@@ -265,6 +312,12 @@ enum PanelOp {
     OpenEdit,
     OpenMerge,
     OpenClose,
+    OpenRerunFailed,
+    OpenRerunAll,
+    RerunMode(RerunMode),
+    OpenDeleteBranch,
+    RefreshCleanup,
+    SetViewMode(PrViewMode),
     Confirm,
     Cancel,
     ToggleWorktree,
@@ -352,6 +405,8 @@ fn dialog_heading(kind: PrDialogKind) -> &'static str {
         PrDialogKind::EditMetadata => "编辑 PR 元数据",
         PrDialogKind::Merge => "合并 Pull Request",
         PrDialogKind::Close => "关闭 Pull Request",
+        PrDialogKind::RerunChecks => "Rerun checks",
+        PrDialogKind::DeleteBranch => "删除本地分支",
     }
 }
 
@@ -366,6 +421,8 @@ fn confirm_label(kind: PrDialogKind) -> &'static str {
         PrDialogKind::EditMetadata => "确认更新元数据",
         PrDialogKind::Merge => "确认合并 PR",
         PrDialogKind::Close => "确认关闭 PR",
+        PrDialogKind::RerunChecks => "确认 Rerun checks",
+        PrDialogKind::DeleteBranch => "确认删除本地分支",
     }
 }
 
@@ -644,6 +701,169 @@ impl RowProvider for PrFileRows {
 }
 
 // ---------------------------------------------------------------------------
+// 分支清理视图行数据源（虚拟 List；#68）
+// ---------------------------------------------------------------------------
+
+pub struct BranchCleanupRows {
+    hub: Arc<PrHub>,
+    panel: WeakEntity<PullRequestPanel>,
+}
+
+impl RowProvider for BranchCleanupRows {
+    fn rows(&self, _cx: &App) -> usize {
+        self.hub
+            .snapshot()
+            .cleanup
+            .as_ref()
+            .map(|items| items.len())
+            .unwrap_or(0)
+    }
+
+    fn selected_row(&self) -> Option<usize> {
+        let snapshot = self.hub.snapshot();
+        let selected = snapshot.cleanup_selected.as_deref()?;
+        snapshot
+            .cleanup
+            .as_ref()?
+            .iter()
+            .position(|item| item.branch == selected)
+    }
+
+    fn on_selected(&mut self, _row: Option<usize>) {}
+
+    fn on_selected_ctx(
+        &mut self,
+        row: Option<usize>,
+        _window: &mut Window,
+        cx: &mut Context<ListState<VirtualListDelegate<Self>>>,
+    ) {
+        if let Some(row) = row {
+            let branch = self
+                .hub
+                .snapshot()
+                .cleanup
+                .as_ref()
+                .and_then(|items| items.get(row))
+                .map(|item| item.branch.clone());
+            if let Some(branch) = branch {
+                self.hub.select_cleanup_branch(Some(&branch));
+            }
+        } else {
+            self.hub.select_cleanup_branch(None);
+        }
+        self.panel
+            .update(cx, |panel, cx| {
+                panel.poll(cx);
+                cx.notify();
+            })
+            .ok();
+    }
+
+    fn render_row(&mut self, row: usize, cx: &App) -> AnyElement {
+        let snapshot = self.hub.snapshot();
+        let Some(item) = snapshot.cleanup.as_ref().and_then(|items| items.get(row)) else {
+            return div().h(px(CLEANUP_ROW_HEIGHT)).w_full().into_any_element();
+        };
+        let selected = snapshot.cleanup_selected.as_deref() == Some(item.branch.as_str());
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let suggestion_color: gpui_kit::Hsla = match item.suggestion {
+            CleanupSuggestion::DeleteMergedPr | CleanupSuggestion::DeleteLocalMerged => {
+                rgb(0x2fbf71).into()
+            }
+            CleanupSuggestion::Current | CleanupSuggestion::Protected => rgb(0x8b949e).into(),
+            CleanupSuggestion::Keep => rgb(0xe5b445).into(),
+        };
+        let merged_tag = if item.merged {
+            "已合并"
+        } else {
+            "未合并"
+        };
+        let merged_color: gpui_kit::Hsla = if item.merged {
+            rgb(0x2fbf71).into()
+        } else {
+            rgb(0x8b949e).into()
+        };
+        let current_marker = if item.is_current { " ●" } else { "" };
+        let name = SharedString::from(format!("{}{}", item.branch, current_marker));
+        let pr_label = SharedString::from(item.pr_label());
+        let suggestion = SharedString::from(item.suggestion.label());
+        let reason = SharedString::from(item.reason.clone());
+        let row_id = SharedString::from(format!("pr-cleanup-row-{row}"));
+        let hub = Arc::clone(&self.hub);
+        let panel = self.panel.clone();
+        let branch_for_click = item.branch.clone();
+        h_flex()
+            .id(ElementId::Name(row_id))
+            .test_support()
+            .h(px(CLEANUP_ROW_HEIGHT))
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .text_size(px(11.0))
+            .hover(|el| el.bg(rgb(0x1f2937)))
+            .when(selected, |el| el.bg(rgb(0x24304a)))
+            .on_click(move |_event, _window, cx: &mut App| {
+                hub.select_cleanup_branch(Some(&branch_for_click));
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.poll(cx);
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .w(px(170.0))
+                    .flex_none()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(foreground)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .w(px(52.0))
+                    .flex_none()
+                    .text_size(px(10.0))
+                    .text_color(merged_color)
+                    .child(merged_tag),
+            )
+            .child(
+                div()
+                    .w(px(90.0))
+                    .flex_none()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(muted)
+                    .child(pr_label),
+            )
+            .child(
+                div()
+                    .w(px(170.0))
+                    .flex_none()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(suggestion_color)
+                    .child(suggestion),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(muted)
+                    .child(reason),
+            )
+            .into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PullRequestPanel
 // ---------------------------------------------------------------------------
 
@@ -660,11 +880,13 @@ pub struct PullRequestPanel {
     selected: Option<u64>,
     selected_file: Option<usize>,
     file_selected: Arc<Mutex<Option<usize>>>,
+    view_mode: PrViewMode,
     /// 已装载到 AppDiff 的 diff Arc 指针（避免重复 set_parsed）。
     applied_diff_ptr: Option<usize>,
     app_diff: Option<AppDiff>,
     pr_list: Option<Entity<ListState<VirtualListDelegate<PrListRows>>>>,
     file_list: Option<Entity<ListState<VirtualListDelegate<PrFileRows>>>>,
+    cleanup_list: Option<Entity<ListState<VirtualListDelegate<BranchCleanupRows>>>>,
     status: SharedString,
     notice: Option<SharedString>,
     dialog: Option<PrDialog>,
@@ -686,10 +908,12 @@ impl PullRequestPanel {
             selected: None,
             selected_file: None,
             file_selected: Arc::new(Mutex::new(None)),
+            view_mode: PrViewMode::PullRequests,
             applied_diff_ptr: None,
             app_diff: None,
             pr_list: None,
             file_list: None,
+            cleanup_list: None,
             status: SharedString::from("未连接仓库会话"),
             notice: None,
             dialog: None,
@@ -725,6 +949,14 @@ impl PullRequestPanel {
             window,
             cx,
         ));
+        let cleanup_list = Some(virtual_list_state(
+            BranchCleanupRows {
+                hub: Arc::clone(&hub),
+                panel: weak.clone(),
+            },
+            window,
+            cx,
+        ));
         let app_diff = Some(AppDiff::new(window, cx));
         let diff_observe = app_diff.as_ref().map(|app_diff| {
             let entity = app_diff.entity().clone();
@@ -744,10 +976,12 @@ impl PullRequestPanel {
             selected: None,
             selected_file: None,
             file_selected,
+            view_mode: PrViewMode::PullRequests,
             applied_diff_ptr: None,
             app_diff,
             pr_list,
             file_list,
+            cleanup_list,
             status: SharedString::from("正在加载 GitHub PR…"),
             notice: None,
             dialog: None,
@@ -1087,6 +1321,105 @@ impl PullRequestPanel {
         cx.notify();
     }
 
+    /// 打开 checks rerun 确认对话框（#68；必须先显式确认才发请求）。
+    pub fn open_rerun_dialog(&mut self, mode: RerunMode, cx: &mut Context<Self>) {
+        let Some(number) = self.selected_pr_number() else {
+            self.notice = Some(SharedString::from("请先选择一个 PR"));
+            cx.notify();
+            return;
+        };
+        let Some(checks) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.checks.clone())
+        else {
+            self.notice = Some(SharedString::from("尚未加载 checks 数据，无法 rerun"));
+            cx.notify();
+            return;
+        };
+        let plan = plan_check_rerun(&checks, mode);
+        if plan.is_empty() {
+            self.notice = Some(SharedString::from(format!(
+                "{}：没有可 rerun 的 checks",
+                mode.label()
+            )));
+            cx.notify();
+            return;
+        }
+        self.dialog = Some(PrDialog::Rerun(RerunDialog { number, mode }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn set_rerun_mode(&mut self, mode: RerunMode, cx: &mut Context<Self>) {
+        if let Some(PrDialog::Rerun(dialog)) = self.dialog.as_mut() {
+            dialog.mode = mode;
+            cx.notify();
+        }
+    }
+
+    /// 打开删除本地分支确认对话框（#68；只能对已加载的分支清理项操作）。
+    pub fn open_delete_branch_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.selected_cleanup_item().cloned())
+        else {
+            self.notice = Some(SharedString::from("请先在分支清理列表中选择一个分支"));
+            cx.notify();
+            return;
+        };
+        let args = match confirm_branch_delete_args(&item, &[]) {
+            Ok(args) => args,
+            Err(message) => {
+                self.notice = Some(SharedString::from(message));
+                cx.notify();
+                return;
+            }
+        };
+        self.dialog = Some(PrDialog::DeleteBranch(DeleteBranchDialog {
+            branch: item.branch.clone(),
+            args,
+            merged: item.merged,
+            pr_label: item.pr_label(),
+            reason: item.reason.clone(),
+        }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    /// 切换视图模式（PR 列表 / 分支清理）；首次进入分支清理时懒加载。
+    pub fn set_view_mode(&mut self, mode: PrViewMode, cx: &mut Context<Self>) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        if mode == PrViewMode::BranchCleanup
+            && let Some(hub) = &self.hub
+        {
+            hub.ensure_branch_cleanup_loaded();
+            self.poll(cx);
+        }
+        cx.notify();
+    }
+
+    /// 分支清理视图当前选中的分支项。
+    pub fn selected_cleanup_item(&self) -> Option<BranchCleanupItem> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.selected_cleanup_item().cloned())
+    }
+
+    /// 分支清理列表（测试断言用）。
+    pub fn cleanup_items(&self) -> Option<&Arc<Vec<BranchCleanupItem>>> {
+        self.snapshot.as_ref()?.cleanup.as_ref()
+    }
+
+    /// 当前视图模式（测试断言用）。
+    pub fn view_mode(&self) -> PrViewMode {
+        self.view_mode
+    }
+
     pub fn toggle_checkout_worktree(&mut self, cx: &mut Context<Self>) {
         if let Some(PrDialog::Checkout(dialog)) = self.dialog.as_mut() {
             dialog.worktree = !dialog.worktree;
@@ -1379,6 +1712,24 @@ impl PullRequestPanel {
                 ))
             }
             Some(PrDialog::Close(dialog)) => Ok(PreparedAction::Close(dialog.number)),
+            Some(PrDialog::Rerun(dialog)) => match self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.checks.clone())
+            {
+                None => Err("尚未加载 checks 数据，无法 rerun".to_string()),
+                Some(checks) => {
+                    let plan = plan_check_rerun(&checks, dialog.mode);
+                    if plan.is_empty() {
+                        Err(format!("{}：没有可 rerun 的 checks", dialog.mode.label()))
+                    } else {
+                        Ok(PreparedAction::Rerun(dialog.mode))
+                    }
+                }
+            },
+            Some(PrDialog::DeleteBranch(dialog)) => {
+                Ok(PreparedAction::DeleteLocalBranch(dialog.branch.clone()))
+            }
         };
         let prepared = match prepared {
             Ok(prepared) => prepared,
@@ -1405,6 +1756,8 @@ impl PullRequestPanel {
                 hub.merge_pr(number, request, delete_branch)
             }
             PreparedAction::Close(number) => hub.close_pr(number),
+            PreparedAction::Rerun(mode) => hub.rerun_checks(mode),
+            PreparedAction::DeleteLocalBranch(branch) => hub.delete_local_branch(&branch),
         };
         self.notice = Some(SharedString::from(if started {
             "已确认，正在后台执行…"
@@ -1427,6 +1780,18 @@ impl PullRequestPanel {
             PanelOp::OpenEdit => self.open_edit_metadata_dialog(window, cx),
             PanelOp::OpenMerge => self.open_merge_dialog(window, cx),
             PanelOp::OpenClose => self.open_close_dialog(cx),
+            PanelOp::OpenRerunFailed => self.open_rerun_dialog(RerunMode::FailedOnly, cx),
+            PanelOp::OpenRerunAll => self.open_rerun_dialog(RerunMode::All, cx),
+            PanelOp::RerunMode(mode) => self.set_rerun_mode(mode, cx),
+            PanelOp::OpenDeleteBranch => self.open_delete_branch_dialog(cx),
+            PanelOp::RefreshCleanup => {
+                if let Some(hub) = &self.hub {
+                    hub.load_branch_cleanup();
+                    self.poll(cx);
+                }
+                cx.notify();
+            }
+            PanelOp::SetViewMode(mode) => self.set_view_mode(mode, cx),
             PanelOp::Confirm => self.confirm_dialog(cx),
             PanelOp::Cancel => self.cancel_dialog(cx),
             PanelOp::ToggleWorktree => self.toggle_checkout_worktree(cx),
@@ -1566,6 +1931,9 @@ impl PullRequestPanel {
         }
         self.snapshot = Some(snapshot);
         self.refresh_status();
+        if let Some(list) = &self.cleanup_list {
+            list.update(cx, |_, cx| cx.notify());
+        }
         cx.notify();
         true
     }
@@ -1750,10 +2118,10 @@ impl PullRequestPanel {
                     .child(title),
             );
         if ready {
-            for item in PrFilter::ALL {
-                let active = item == filter;
-                let id = SharedString::from(format!("pr-filter-{}", item.as_str()));
-                let label = SharedString::from(filter_label(item));
+            for mode in [PrViewMode::PullRequests, PrViewMode::BranchCleanup] {
+                let active = self.view_mode == mode;
+                let id = SharedString::from(format!("pr-view-{}", mode.as_str()));
+                let label = SharedString::from(mode.label());
                 bar = bar.child(
                     div()
                         .id(ElementId::Name(id))
@@ -1770,28 +2138,56 @@ impl PullRequestPanel {
                         })
                         .text_color(if active { rgb(0xdde6f0).into() } else { muted })
                         .hover(|el| el.bg(rgb(0x1f2937)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.set_filter(item, cx);
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.handle_panel_op(PanelOp::SetViewMode(mode), window, cx);
                         }))
                         .child(label),
                 );
             }
-            bar = bar.child(
-                div()
-                    .id(ElementId::Name(SharedString::from("pr-new-pr")))
-                    .test_support()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(border)
-                    .text_color(muted)
-                    .hover(|el| el.bg(rgb(0x1f2937)).text_color(foreground))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.handle_panel_op(PanelOp::OpenCreatePr, window, cx);
-                    }))
-                    .child("新建 PR"),
-            );
+            if self.view_mode == PrViewMode::PullRequests {
+                for item in PrFilter::ALL {
+                    let active = item == filter;
+                    let id = SharedString::from(format!("pr-filter-{}", item.as_str()));
+                    let label = SharedString::from(filter_label(item));
+                    bar = bar.child(
+                        div()
+                            .id(ElementId::Name(id))
+                            .test_support()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if active { rgb(0x4c8bf5).into() } else { border })
+                            .bg(if active {
+                                rgb(0x24304a).into()
+                            } else {
+                                background
+                            })
+                            .text_color(if active { rgb(0xdde6f0).into() } else { muted })
+                            .hover(|el| el.bg(rgb(0x1f2937)))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.set_filter(item, cx);
+                            }))
+                            .child(label),
+                    );
+                }
+                bar = bar.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from("pr-new-pr")))
+                        .test_support()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(border)
+                        .text_color(muted)
+                        .hover(|el| el.bg(rgb(0x1f2937)).text_color(foreground))
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.handle_panel_op(PanelOp::OpenCreatePr, window, cx);
+                        }))
+                        .child("新建 PR"),
+                );
+            }
         }
         if let Some(url) = browser_url {
             bar = bar.child(
@@ -1929,6 +2325,163 @@ impl PullRequestPanel {
             )
     }
 
+    /// 分支清理视图（#68）：分支列表（虚拟 List）+ 建议清理 + 显式确认删除。
+    fn render_cleanup_body(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let Some(snapshot) = self.snapshot.clone() else {
+            return v_flex()
+                .size_full()
+                .p_2()
+                .text_size(px(11.0))
+                .text_color(muted)
+                .child("正在加载分支清理数据…");
+        };
+        let busy = snapshot.write_busy;
+        let items = snapshot.cleanup.clone();
+        let selected = snapshot.selected_cleanup_item().cloned();
+        let summary = match &items {
+            Some(items) => {
+                let suggested = items
+                    .iter()
+                    .filter(|item| item.suggestion.suggests_cleanup())
+                    .count();
+                format!(
+                    "分支清理 · {} 个本地分支 · {} 个建议清理",
+                    items.len(),
+                    suggested
+                )
+            }
+            None => "分支清理 · 正在加载…".to_string(),
+        };
+        let delete_enabled = !busy
+            && selected.as_ref().is_some_and(|item| {
+                !item.is_current
+                    && !item.is_protected
+                    && !matches!(
+                        item.suggestion,
+                        CleanupSuggestion::Current | CleanupSuggestion::Protected
+                    )
+            });
+        let delete_label = selected
+            .as_ref()
+            .map(|item| format!("删除所选分支「{}」…", item.branch))
+            .unwrap_or_else(|| "删除所选分支…".to_string());
+        let mut column = v_flex().size_full().min_h_0();
+        column = column.child(
+            h_flex()
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .border_b_1()
+                .border_color(border)
+                .text_size(px(11.0))
+                .text_color(muted)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(foreground)
+                        .child(SharedString::from(summary)),
+                )
+                .child(action_chip(
+                    "pr-cleanup-refresh",
+                    "刷新",
+                    !snapshot.cleanup_loading,
+                    PanelOp::RefreshCleanup,
+                    cx,
+                ))
+                .child(action_chip(
+                    "pr-cleanup-delete",
+                    delete_label,
+                    delete_enabled,
+                    PanelOp::OpenDeleteBranch,
+                    cx,
+                )),
+        );
+        column = column.child(
+            div()
+                .w_full()
+                .px_2()
+                .py_0p5()
+                .text_size(px(10.0))
+                .text_color(muted)
+                .whitespace_normal()
+                .child("已合并 PR 匹配覆盖 squash/rebase merge；删除仅针对本地分支，必须显式确认，绝不自动删除。"),
+        );
+        if let Some(report) = snapshot
+            .action_result
+            .as_ref()
+            .filter(|report| report.action == crate::github_pr::PrActionKind::DeleteLocalBranch)
+        {
+            let color: gpui_kit::Hsla = if report.success {
+                rgb(0x2fbf71).into()
+            } else {
+                rgb(0xcf222e).into()
+            };
+            column = column.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("pr-cleanup-result")))
+                    .test_support()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(11.0))
+                    .text_color(color)
+                    .whitespace_normal()
+                    .child(SharedString::from(format!(
+                        "{}：{}",
+                        report.action.label(),
+                        report.message
+                    ))),
+            );
+        }
+        if let Some(error) = &snapshot.cleanup_error {
+            column = column.child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xcf222e))
+                    .whitespace_normal()
+                    .child(SharedString::from(format!("分支清理加载失败：{error}"))),
+            );
+        }
+        if snapshot.cleanup_loading && items.is_none() {
+            column = column.child(
+                div()
+                    .p_2()
+                    .text_size(px(11.0))
+                    .text_color(muted)
+                    .child("正在后台加载本地分支与 PR 匹配…"),
+            );
+        } else if items.as_ref().is_some_and(|items| items.is_empty()) {
+            column = column.child(
+                div()
+                    .p_2()
+                    .text_size(px(11.0))
+                    .text_color(muted)
+                    .child("当前仓库没有本地分支"),
+            );
+        } else if items.is_some() {
+            column = column.child(
+                div().flex_1().min_h_0().min_w_0().child(List::new(
+                    self.cleanup_list
+                        .as_ref()
+                        .expect("branch cleanup list exists"),
+                )),
+            );
+        }
+        column
+    }
+
     fn render_pr_list(&mut self, cx: &App) -> gpui_kit::Div {
         let muted = cx.theme().muted_foreground;
         let Some(snapshot) = self.snapshot.clone() else {
@@ -2023,7 +2576,7 @@ impl PullRequestPanel {
                     .child(SharedString::from(format!("PR #{selected} 详情未加载"))),
             );
         }
-        content = content.child(self.render_checks_section(&snapshot, muted));
+        content = content.child(self.render_checks_section(&snapshot, muted, cx));
         v_flex()
             .w_full()
             .flex_none()
@@ -2578,6 +3131,97 @@ impl PullRequestPanel {
                         ))),
                 );
             }
+            PrDialog::Rerun(d) => {
+                subject = Some(d.number);
+                let checks = snapshot.as_ref().and_then(|snap| snap.checks.clone());
+                let summary = checks
+                    .as_ref()
+                    .map(|checks| plan_check_rerun(checks, d.mode).summary())
+                    .unwrap_or_else(|| "尚未加载 checks 数据".to_string());
+                fields = fields.child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(option_chip(
+                            "pr-dialog-rerun-failed",
+                            RerunMode::FailedOnly.label(),
+                            d.mode == RerunMode::FailedOnly,
+                            PanelOp::RerunMode(RerunMode::FailedOnly),
+                            cx,
+                        ))
+                        .child(option_chip(
+                            "pr-dialog-rerun-all",
+                            RerunMode::All.label(),
+                            d.mode == RerunMode::All,
+                            PanelOp::RerunMode(RerunMode::All),
+                            cx,
+                        )),
+                );
+                fields = fields.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from("pr-rerun-plan")))
+                        .test_support()
+                        .w_full()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .whitespace_normal()
+                        .child(SharedString::from(summary)),
+                );
+                fields = fields.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(muted)
+                        .whitespace_normal()
+                        .child("确认后才会向 GitHub 发送 POST rerun 请求；成功后自动刷新 checks 状态。"),
+                );
+            }
+            PrDialog::DeleteBranch(d) => {
+                let command = format!("git {}", d.args.join(" "));
+                fields = fields.child(
+                    div()
+                        .w_full()
+                        .text_size(px(12.0))
+                        .text_color(foreground)
+                        .whitespace_normal()
+                        .child(SharedString::from(format!(
+                            "确认删除本地分支「{}」？关联 PR：{}；合并状态：{}。",
+                            d.branch,
+                            d.pr_label,
+                            if d.merged { "已合并" } else { "未合并" }
+                        ))),
+                );
+                fields = fields.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .whitespace_normal()
+                        .child(SharedString::from(d.reason.clone())),
+                );
+                fields = fields.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(
+                            "pr-delete-branch-command",
+                        )))
+                        .test_support()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(0x161b22))
+                        .text_size(px(11.0))
+                        .text_color(foreground)
+                        .child(SharedString::from(command)),
+                );
+                fields = fields.child(
+                    div()
+                        .w_full()
+                        .text_size(px(10.0))
+                        .text_color(rgb(0xe5b445))
+                        .whitespace_normal()
+                        .child("仅删除本地分支（不删除远程分支）；不会自动执行，删除后不可撤销。squash/rebase merge 的分支使用 -D。"),
+                );
+            }
         }
         let heading = match subject {
             Some(number) => format!("{} · PR #{}", dialog_heading(kind), number),
@@ -2793,7 +3437,12 @@ impl PullRequestPanel {
             )
     }
 
-    fn render_checks_section(&self, snapshot: &PrSnapshot, muted: gpui_kit::Hsla) -> gpui_kit::Div {
+    fn render_checks_section(
+        &mut self,
+        snapshot: &PrSnapshot,
+        muted: gpui_kit::Hsla,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
         let mut section = v_flex().w_full().gap_1().mt_1();
         if snapshot.checks_loading {
             return section.child(
@@ -2841,6 +3490,36 @@ impl PullRequestPanel {
                         .text_size(px(11.0))
                         .text_color(state_color)
                         .child(SharedString::from(summary)),
+                ),
+        );
+        // checks rerun（#68：失败 / 全部；需在对话框中显式确认）。
+        let busy = snapshot.write_busy;
+        let failed_plan = plan_check_rerun(checks, RerunMode::FailedOnly);
+        let all_plan = plan_check_rerun(checks, RerunMode::All);
+        section = section.child(
+            h_flex()
+                .w_full()
+                .gap_1()
+                .items_center()
+                .child(action_chip(
+                    "pr-rerun-failed",
+                    format!("Rerun 失败 checks（{}）", failed_plan.len()),
+                    !busy && !failed_plan.is_empty(),
+                    PanelOp::OpenRerunFailed,
+                    cx,
+                ))
+                .child(action_chip(
+                    "pr-rerun-all",
+                    format!("Rerun 全部 checks（{}）", all_plan.len()),
+                    !busy && !all_plan.is_empty(),
+                    PanelOp::OpenRerunAll,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(muted)
+                        .child("rerun 请求需确认后发送"),
                 ),
         );
         if checks.check_runs.is_empty() {
@@ -3218,7 +3897,11 @@ impl Render for PullRequestPanel {
             panel = panel.child(self.render_dialog(cx));
         }
         if ready {
-            panel = panel.child(self.render_body(cx));
+            panel = if self.view_mode == PrViewMode::BranchCleanup {
+                panel.child(self.render_cleanup_body(cx))
+            } else {
+                panel.child(self.render_body(cx))
+            };
         } else {
             panel = panel.child(self.render_not_ready(cx));
         }

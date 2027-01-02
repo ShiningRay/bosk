@@ -26,6 +26,7 @@
 pub mod commit_graph;
 pub mod diff_view;
 pub mod github_pr;
+pub mod my_work;
 pub mod panels;
 pub mod pr_ops;
 pub mod pr_panel;
@@ -48,12 +49,17 @@ pub use diff_view::{
     PatchPayload, SelectionHub, analyze_core_patch, parse_numstat_z, run_git_bounded,
 };
 pub use github_pr::{
-    DetectedRepo, GitHubPrApi, GitHubRemote, GitRemoteEntry, PR_AUTO_REFRESH_INTERVAL,
-    PR_DIFF_MAX_PATCH_BYTES, PrApi, PrApiFactory, PrConfig, PrDiffData, PrDisplayState, PrFilter,
-    PrHub, PrOptions, PrPatchBuild, PrPhase, PrSnapshot, build_pr_patch, check_state_color_u32,
-    format_updated_at, is_fork_pr, match_pr_to_branch, parse_git_remote_output,
-    parse_github_remote_url, pr_base_label, pr_display_state, pr_head_label, read_git_remotes,
-    select_pr_repo, sort_branch_prs,
+    DetectedRepo, GitHubPrApi, GitHubRemote, GitRemoteEntry, NOTIFICATION_MAX_EVENTS,
+    NOTIFICATION_POLL_INTERVAL, PR_AUTO_REFRESH_INTERVAL, PR_DIFF_MAX_PATCH_BYTES, PrApi,
+    PrApiFactory, PrConfig, PrDiffData, PrDisplayState, PrFilter, PrHub, PrHubFactory,
+    PrHubFactoryOverride, PrOptions, PrPatchBuild, PrPhase, PrSnapshot, build_pr_patch,
+    check_state_color_u32, format_updated_at, is_fork_pr, match_pr_to_branch,
+    parse_git_remote_output, parse_github_remote_url, pr_base_label, pr_display_state,
+    pr_head_label, read_git_remotes, read_local_branches, select_pr_repo, sort_branch_prs,
+};
+pub use my_work::{
+    GitHubMyWorkApi, MY_WORK_AUTO_REFRESH_INTERVAL, MyWorkApi, MyWorkApiFactory, MyWorkHub,
+    MyWorkOptions, MyWorkPhase, MyWorkSnapshot,
 };
 pub use panels::{
     CommitListPanel, DiffPanel, PR_PANEL, PrPanelRegistry, PullRequestPanel, SidebarPanel,
@@ -64,7 +70,10 @@ pub use pr_ops::{
     perform_pr_checkout, plan_pr_fetch_args, plan_pr_worktree_add_args_with_ref, pr_fetch_refspec,
     pr_local_branch, pr_tracking_ref,
 };
-pub use pr_panel::{PR_FILE_ROW_HEIGHT, PR_ROW_HEIGHT, PrFileRows, PrListRows, filter_label};
+pub use pr_panel::{
+    BranchCleanupRows, CLEANUP_ROW_HEIGHT, PR_FILE_ROW_HEIGHT, PR_ROW_HEIGHT, PrDialogKind,
+    PrFileRows, PrListRows, PrViewMode, filter_label,
+};
 pub use preferences::{SettingsGlobal, open_preferences, preferences_pages};
 pub use settings::{SETTINGS_FILE_NAME, Settings, SettingsStore, keys as settings_keys};
 pub use sidebar::{
@@ -80,7 +89,8 @@ pub use status_view::{
 pub use virtual_list::{PlaceholderRows, RowProvider, VirtualListDelegate, virtual_list_state};
 pub use workbench::{
     ActivateRepoTab1, ActivateRepoTab2, ActivateRepoTab3, ActivateRepoTab4, ActivateRepoTab5,
-    ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, OpenPreferences,
-    WINDOW_TITLE, WorkbenchOpener, WorkbenchView, default_repos, open_repo_in_workbench,
+    ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, MyWorkRows,
+    NotificationCenterEntry, NotificationCenterRows, OpenPreferences, WINDOW_TITLE,
+    WorkbenchOpener, WorkbenchView, default_repos, open_repo_in_workbench,
     preferences_key_bindings, tab_action_bindings,
 };
