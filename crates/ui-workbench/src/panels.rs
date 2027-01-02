@@ -11,8 +11,9 @@
 //! 虚拟 Tree + 过滤 + 右键菜单骨架 + 跳转 Commit Graph）、#19 Diff
 //! ([`DiffPanel`])、#20 Status（[`StatusPanel`] → [`StatusView`]，分组
 //! 虚拟列表 + watcher 防抖刷新）、#66 GitHub PR（[`PullRequestPanel`]，
-//! 只读 PR 列表 / 详情 / checks / diff）。Dock 位置由布局 JSON 决定，
-//! 不在面板内写死。
+//! 只读 PR 列表 / 详情 / checks / diff）、#96 提交 / Amend（[`CommitPanel`]
+//! → [`crate::commit_panel::CommitView`]，暂存列表 + 信息编辑框 +
+//! 提交/Amend + 钩子输出）。Dock 位置由布局 JSON 决定，不在面板内写死。
 
 use gpui_kit::WeakEntity;
 use gpui_kit::component::dock::{
@@ -21,12 +22,15 @@ use gpui_kit::component::dock::{
 };
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, div, px,
+    App, AppContext as _, Context, ElementId, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    px,
 };
 use serde_json::json;
 
 use crate::commit_graph::{CommitGraphSession, CommitGraphView, SessionEntry, SessionRegistry};
+use crate::commit_panel::CommitView;
 use crate::diff_view::DiffPanelView;
 use crate::sidebar::SidebarView;
 use crate::status_view::{StatusBenchRun, StatusView};
@@ -38,6 +42,7 @@ pub const SIDEBAR_PANEL: &str = "SidebarPanel";
 pub const COMMIT_LIST_PANEL: &str = "CommitListPanel";
 pub const DIFF_PANEL: &str = "DiffPanel";
 pub const STATUS_PANEL: &str = "StatusPanel";
+pub const COMMIT_PANEL: &str = "CommitPanel";
 
 /// 默认 Dock 布局的区域尺寸（逻辑像素）。
 pub const LEFT_DOCK_SIZE: Pixels = px(260.0);
@@ -621,11 +626,142 @@ impl Render for StatusPanel {
 }
 
 // ---------------------------------------------------------------------------
+// Commit / Amend（底 dock tab；#96：暂存列表 + 信息编辑框 + 提交/Amend）
+// ---------------------------------------------------------------------------
+
+/// 底部提交 / Amend 面板（issue #96）。面板名冻结为 `CommitPanel`（持久化
+/// 契约）；内容实现见 [`CommitView`]（暂存列表 + 多行信息编辑 + 提交 /
+/// Amend / allow-empty / 签名覆盖 + 钩子输出 / 草稿保留）。
+pub struct CommitPanel {
+    focus: FocusHandle,
+    view: Option<CommitView>,
+    /// 无会话时的占位说明（未连接仓库 → 禁用提交并提示）。
+    placeholder: SharedString,
+}
+
+impl CommitPanel {
+    /// 无仓库上下文的构建（测试用）：仅提示，不提供可提交控件。
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            view: None,
+            placeholder: SharedString::from("提交：未连接仓库会话（不可提交）——请先打开仓库标签"),
+        }
+    }
+
+    /// 以显式会话构建（测试注入 / 特殊装配路径用）。
+    pub fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: std::sync::Arc<CommitGraphSession>,
+    ) -> Self {
+        Self::with_entry(
+            window,
+            cx,
+            SessionEntry {
+                session: Some(session),
+                error: None,
+                diff: None,
+            },
+        )
+    }
+
+    /// 面板构建的正式入口：按 DockArea EntityId 从注册表取该标签的会话
+    /// （与 [`StatusPanel::for_area`] 同一装配纪律；切换标签即切换目标仓库）。
+    pub fn for_area(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        area_id: Option<EntityId>,
+    ) -> Self {
+        let entry = area_id
+            .and_then(|id| SessionRegistry::lookup(cx, id))
+            .unwrap_or_default();
+        Self::with_entry(window, cx, entry)
+    }
+
+    fn with_entry(window: &mut Window, cx: &mut Context<Self>, entry: SessionEntry) -> Self {
+        let focus = cx.focus_handle();
+        match entry.session {
+            Some(session) => Self {
+                focus,
+                view: Some(CommitView::new(session, window, cx)),
+                placeholder: SharedString::from(""),
+            },
+            None => Self {
+                focus,
+                view: None,
+                placeholder: SharedString::from(
+                    entry
+                        .error
+                        .unwrap_or_else(|| "提交：未连接仓库会话（不可提交）".to_string()),
+                ),
+            },
+        }
+    }
+
+    /// 提交视图（会话已连接时）。
+    pub fn commit_view(&self) -> Option<&CommitView> {
+        self.view.as_ref()
+    }
+
+    /// 提交视图（可变；编辑/提交/轮询入口，测试与泵共用）。
+    pub fn commit_view_mut(&mut self) -> Option<&mut CommitView> {
+        self.view.as_mut()
+    }
+}
+
+impl BasePanel for CommitPanel {
+    fn panel_name(&self) -> &'static str {
+        COMMIT_PANEL
+    }
+}
+
+impl DockPanel for CommitPanel {
+    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if self.view.is_some() {
+            SharedString::from("提交 · Commit / Amend")
+        } else {
+            SharedString::from("提交 · 未连接仓库")
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for CommitPanel {}
+impl Focusable for CommitPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for CommitPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        match self.view.as_mut() {
+            Some(view) => view.render(cx),
+            None => v_flex()
+                .size_full()
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from("commit-placeholder")))
+                        .test_support()
+                        .aria_label(self.placeholder.clone())
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(self.placeholder.clone()),
+                ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 默认布局
 // ---------------------------------------------------------------------------
 
 /// 装配默认布局：center=CommitList / GitHub PR 双签、left dock=Sidebar、
-/// bottom dock=Diff/Status 双签。运行时与 GPUI 测试共用，保证
+/// bottom dock=Diff/Status/Commit 三签。运行时与 GPUI 测试共用，保证
 /// 「默认布局 ⇔ 持久化默认结构」单一事实来源。
 pub fn install_default_layout(
     area: &mut DockArea,
@@ -650,6 +786,7 @@ pub fn install_default_layout(
     let pr = panel_handle(pr_entity);
     let diff = panel_handle(cx.new(|cx| DiffPanel::for_area(window, cx, Some(area_id))));
     let status = panel_handle(cx.new(|cx| StatusPanel::for_area(window, cx, Some(area_id))));
+    let commit = panel_handle(cx.new(|cx| CommitPanel::for_area(window, cx, Some(area_id))));
     let status_id = status.panel_id(cx);
 
     area.set_center(
@@ -669,7 +806,8 @@ pub fn install_default_layout(
         DockPlacement::Bottom,
         DockLayout::tabs()
             .panel_view(diff, cx)
-            .panel_view(status, cx),
+            .panel_view(status, cx)
+            .panel_view(commit, cx),
         window,
         cx,
     );
@@ -720,15 +858,19 @@ pub fn register_workbench_panels(cx: &mut App) {
         let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
         panel_handle(cx.new(|cx| StatusPanel::for_area(window, cx, area_id)))
     });
+    register_panel(cx, COMMIT_PANEL, |_ctx, window, cx| {
+        let area_id = _ctx.dock_area().upgrade().map(|area| area.entity_id());
+        panel_handle(cx.new(|cx| CommitPanel::for_area(window, cx, area_id)))
+    });
 }
 
 /// 默认布局对应的最小持久化结构（供测试断言；与 install_default_layout
-/// 的装配一一对应：center TabPanel[Commit, PR]、left 1、bottom 2 签）。
+/// 的装配一一对应：center TabPanel[Commit, PR]、left 1、bottom 3 签）。
 pub fn expected_default_shape() -> serde_json::Value {
     json!({
         "center": { "panel_name": "StackPanel" },
-        "panels": [COMMIT_LIST_PANEL, PR_PANEL, SIDEBAR_PANEL, DIFF_PANEL, STATUS_PANEL],
+        "panels": [COMMIT_LIST_PANEL, PR_PANEL, SIDEBAR_PANEL, DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL],
         "center_tabs": [COMMIT_LIST_PANEL, PR_PANEL],
-        "bottom_tabs": [DIFF_PANEL, STATUS_PANEL],
+        "bottom_tabs": [DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL],
     })
 }
