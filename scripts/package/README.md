@@ -6,7 +6,7 @@
 - **版本来源**：默认读取根 `Cargo.toml` `[workspace.package] version`（当前 `0.1.0`）；也可用环境变量 `BOSK_VERSION` 或命令行 `--version` / `-Version` 覆盖。CI 在 tag `v*` 推送时自动取 tag 去掉前缀 `v` 后的部分作为 `BOSK_VERSION`。
 - **输出目录**：默认 `<仓库根>/dist/`（`.gitignore` 仅忽略 `/target`，因此 `dist/` **不会自动被 git 忽略**——请只在本地产物核对使用，**不要提交 `dist/` 或任何安装包/签名产物**；如想长期忽略可在本机 `.git/info/exclude` 添加 `/dist/`）。Windows staging 放在已忽略的 `target/package-work/` 下；`linux.sh` / `macos.sh` 的临时 staging 放在原生 POSIX 文件系统临时目录（`mktemp -d` + `EXIT trap` 清理），避免 WSL `/mnt/c`（drvfs）上 `chmod` 无效导致 `dpkg-deb` 报 `control directory permissions 777` 或 tar 内可执行位丢失。版本解析也会去除 CRLF 的 `\r`，在 Windows `core.autocrlf=true` 检出下解析 `Cargo.toml` 同样得到干净的 `0.1.0`。
 - **运行依赖**：Bosk 读写 Git 依赖**系统 `git` CLI 在 `PATH` 上**（写路径 100% 调 `git`）。所有产物都不内置 `git`。
-- **自动更新**：不在本次范围内，应用内自动更新器/增量更新签名尚未实现（见文末未实现清单）。
+- **自动更新**：应用内自动更新器（检查 / 下载 / SHA-256 与签名 / 替换安装 / 重启回滚 / stable·beta 通道）由 `crates/updater`（issue #41）实现，消费本目录产出的 `version.json`、`SHA256SUMS`、`.zip` / `.tar.gz` 产物；签名字段约定与签名脚本见本文第 6 节。UI 面板接入不在 `crates/updater` 内。
 
 ## 目录与文件
 
@@ -392,7 +392,74 @@ Get-AuthenticodeSignature 'C:\path\to\extracted\ui-workbench.exe'
 
 ---
 
-## 6. 当前验证边界与未实现清单（如实声明）
+## 6. 更新清单 `signature` 字段、签名脚本与应用内更新器约定（issue #41）
+
+`crates/updater`（crate 包名 `updater`，CLI/助手二进制 `bosk-updater`）支持三类清单来源（自动识别）：
+
+1. **本目录生成的 `version.json`**（或任意静态 HTTP 托管的同名清单）：
+   - 顶层 `version`、`notes`（可选，或用 `body`）、`platform`（`windows` / `macos` / `linux`）、`arch`（`x86_64` / `arm64`，兼容 `amd64` / `aarch64`）；
+   - `artifacts` 数组项：`name`、`kind`（优先选择便携包：Windows `zip-portable` / `.zip`，Linux `.tar.gz` 优于 AppImage；`.msi` / `.dmg` / `.deb` / `-setup.exe` / `.minisig` / `.sha256` 不会作为自替换载荷被选中）、`bytes`（或 `size`）、`sha256`、`url`（可选：缺省时按 `version.json` 所在目录解析 `name`；相对路径按 manifest URL 解析）、`signature`（可选）、`signature_url`（可选）；
+   - 也支持 `artifacts` 为 map（`{"windows-x86_64": {"url": ..., "sha256": ...}}`）或 `platforms` map 的多平台单文件清单。
+2. **GitHub Releases API**（默认端点 `https://api.github.com/repos/ShiningRay/bosk/releases` 列表）：
+   - `tag_name`（支持 `v` 前缀）解析为 semver；`draft=true` 永远跳过；`stable` 通道跳过 `prerelease=true`、带 `-beta` 等 semver 预发布后缀以及 `channel: "beta"` 的版本，`beta` 通道接受 prerelease；
+   - 产物 SHA-256 解析顺序：asset `sha256` / `digest`（`sha256:...`）→ release 中 `version.json` 资产 → `<asset>.sha256` sidecar 资产 → `SHA256SUMS` 资产（#40 `publish-draft-release` 默认上传 `SHA256SUMS`）→ `<artifact_url>.sha256` sidecar。**sha256 缺失一律拒绝（`MissingSha256`），绝不跳过完整性校验**。
+
+### `signature` / `signature_url` 字段格式
+
+支持两类签名格式（公钥统一为 Ed25519 公钥）：
+
+| 格式 | 签名内容 | 公钥格式 | 说明 |
+| --- | --- | --- | --- |
+| 原始 detached Ed25519（推荐默认） | 对**产物原始字节**做纯 Ed25519 签名（64 字节） | 32 字节原始公钥的 base64 或 hex | `signature` 写 base64 单行字符串（或 hex）；或写 `<artifact>.sig` sidecar 并用 `signature_url` 指向它 |
+| minisign Ed25519 `.minisig`（`minisign -G -E` 密钥） | `ED`（默认 BLAKE2b-512 预哈希后 Ed25519）与 `Ed`（`-l` legacy 直接对字节签名），并校验 key id 与全局签名（`sig \|\| trusted_comment`） | minisign 42 字节公钥（`Ed`+key id+公钥）的 base64 单行，或 `.pub` 两行全文 | `signature` 可直接内联 `.minisig` 多行文本；未给 `signature` 且配置了公钥时会依次探测 `<artifact_url>.minisig`、`<artifact_url>.sig` sidecar（404 忽略） |
+
+- 不支持 minisign 0.13+ 默认的 **SLH-DSA** 密钥（`.minisig2`，`SL` 算法头），遇到会明确报 `SignatureUnsupported`，绝不跳过验签。
+- 显式给出的签名**不匹配 / 被篡改**时，即使 `require_signature=false` 也会拒绝并清理（`SignatureInvalid`）。
+- 未配置公钥时：无签名记录为 `unsigned`（「未签名」，仅校验 SHA-256）不阻塞；有签名记录为 `unverified_no_key`（无法验证）。
+- 开启 `update.require_signature=true`（或 `UpdaterConfig.require_signature=true`）：**必须配置公钥**（否则配置直接报错），且产物必须带有效签名（内联、`signature_url` 或隐式 sidecar），否则拒绝并清理下载文件。
+- `update.public_key` 存放的是**公钥**（非机密），不触发 secret 守卫；发布私钥绝不能写入任何设置 JSON、`version.json` 或仓库。
+
+### 签名辅助脚本 `scripts/package/sign-updates.py`
+
+纯 Python 标准库 + 系统 `openssl` CLI（OpenSSL 3.x `pkeyutl -rawin` 纯 Ed25519 签名），签名后立即用公钥自验通过才写出：
+
+```bash
+# 1) 离线生成 Ed25519 密钥对（私钥放仓库外安全位置，绝不提交；.gitignore 不忽略 *.pem）
+openssl genpkey -algorithm Ed25519 -out /secure/path/bosk-update-ed25519.pem
+
+# 2) 对打包产物签名，写 <artifact>.sig sidecar，并把 base64 signature 写进 dist/version.json
+python scripts/package/sign-updates.py \
+  --key /secure/path/bosk-update-ed25519.pem \
+  --artifacts dist/bosk-0.2.0-windows-x86_64.zip \
+  --version-json dist/version.json \
+  --write-sidecars --update-manifest
+# 输出末尾打印 UPDATE_PUBLIC_KEY_BASE64=<公钥 base64>，即为客户端 update.public_key 的值
+```
+
+> 若使用 minisign CLI 而非上述脚本，可用 `minisign -G -E` 生成 Ed25519 密钥，`minisign -S -m <artifact>` 得到 `<artifact>.minisig` 与 `.pub` 公钥，同样可被本更新器原生验证。
+
+### `update.*` 设置键（存于 `<state-dir>/settings.json` 扁平键 map）
+
+`crates/updater` 的 `UpdaterSettings` / `UpdaterConfig` 直接读写与 `ui-workbench` `SettingsStore` 相同格式的扁平 `settings.json`（`BTreeMap<String, Value>`），只增改下列 `update.*` 键，不改动其他既有键，并沿用同一 secret 键守卫：
+
+| 键 | 类型与默认值 | 说明 |
+| --- | --- | --- |
+| `update.channel` | string，`"stable"` | `"stable"` 或 `"beta"` |
+| `update.endpoint` | string，`https://api.github.com/repos/ShiningRay/bosk/releases` | manifest URL 或 GitHub Releases API URL（也接受 `owner/repo` 或 `https://github.com/owner/repo` 简写）；非回环地址强制 HTTPS（本机 `127.0.0.1` / `localhost` 回环 HTTP 允许用于本地测试） |
+| `update.auto_check` | bool，`true` | 是否允许应用调用定时检查器；定时检查**只提示有新版本，绝不自动下载/安装/重启** |
+| `update.require_signature` | bool，`false` | 是否强制要求有效签名 |
+| `update.check_interval_hours` | int，`24` | 定时检查间隔小时数 |
+| `update.public_key` | string 或 null，null | 更新验证公钥（base64/hex 原始 Ed25519 或 minisign 公钥） |
+
+### 安装与回滚安全边界
+
+- `check` / `download` / 定时检查都**不会**改动正式安装目录。只有显式调用 `Updater::install_and_restart`（或 CLI `bosk-updater install-and-restart`）才会准备安装并派生独立更新助手 `bosk-updater --apply-update --plan <plan.json>`。
+- 助手等待指定旧进程 PID 退出（默认当前调用进程 PID，超时则不碰任何文件直接报错）→ 在目标同卷准备完整副本 → 将旧目标目录/`Bosk.app`/exe `rename` 到同级 `.bosk-backup-*` 备份 → 新副本 `rename` 就位 → 可选 `--verify-arg` 健康检查 → 拉起新进程（`--restart-arg` 传参）。替换失败、健康检查失败或拉起失败都会自动从备份恢复旧版本并重新拉起旧版本，结果写入 `updater-state.json` 与独立 `apply-result.json`。
+- Windows 调用方若以子进程方式调用 `bosk-updater install-and-restart`，请用文件/空句柄重定向其 stdout/stderr 并用进程退出等待（`.status()`），不要用 `.output()` 等孙进程不持有的管道 EOF，避免与等待调用方退出的助手互相等待。
+
+---
+
+## 7. 当前验证边界与未实现清单（如实声明）
 
 脚本支持 ≠ 已在目标平台用真实证书/工具跑通。每次 PR / 报告中的已验证与未验证项以当次实测为准；基线未验证项如下：
 
@@ -401,4 +468,4 @@ Get-AuthenticodeSignature 'C:\path\to\extracted\ui-workbench.exe'
 - **未验证（无 Flatpak 工具/运行时）**：`flatpak-builder` 构建、`org.freedesktop.Platform//24.08` 运行时拉取、Flatpak 沙箱内启动与沙箱内 git 桥接。已交付并校验 JSON 语法和离线 source sha256 的 manifest。
 - **Linux 安装与桌面运行**：本机 WSL 无显示合成器/GPUI 运行库完整环境时只做 `dpkg-deb` 包结构、控制字段、解包文件与 `.desktop`/manifest 校验；安装（`apt install`/`dpkg -i`）与 GUI 启动需在目标 Linux 桌面环境实测（CI 只验证构建与打包，不跑 GUI 安装）。
 - **macOS GUI 启动**：若只在 CI 跑 `macos.sh`，CI 验证了 `.app` 组装、`Info.plist` 校验、`codesign`/`hdiutil`（如执行）与压缩打包，不等于已在真实 macOS 桌面点击启动测试过 UI（Linux/macOS 的 UI 真机验证现状见根 `README.md`）。
-- **自动更新**：`docs/plan.md` §7 Phase 3 同项列出的应用内自动更新（含差分/签名校验/灰度发布）**尚未实现**，不在 `scripts/package` 范围内，建议另开 issue 跟进（可在本打包产物 + `SHA256SUMS`/`version.json` 基础上设计更新清单）。
+- **自动更新**：应用内更新器核心（`crates/updater`）已实现（见第 6 节）；差分增量更新、灰度分阶段发布策略（plan §7 Phase 4）、UI 更新提示面板接入不在本期核心 crate 范围内。macOS/Linux 真机 GUI 安装目录替换与真实受信代码签名证书链未在本机验证（Windows 真进程替换/重启/回滚已在 `crates/updater` 端到端测试实跑）。

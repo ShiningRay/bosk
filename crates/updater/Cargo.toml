@@ -1,0 +1,37 @@
+# Bosk Phase 3 应用内自动更新核心（issue #41 / docs/plan.md §7 Phase 3）。
+#
+# 依赖纪律（docs/plan.md §6.3）：所有第三方依赖 `=` 精确锁定，且全部复用
+# workspace Cargo.lock 已有版本，不引入任何新包到锁文件（Cargo.lock 仅新增
+# updater 包自身条目）。reqwest 关闭默认 features（避免 native-tls / OpenSSL），
+# 使用 rustls + 系统根证书 + blocking。
+[package]
+name = "updater"
+description = "Bosk in-app updater: channels, manifest/GitHub Releases check, streaming SHA-256 + Ed25519/minisign verified download, atomic install with rollback and explicit restart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "updater"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bosk-updater"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "=0.22.1"
+flate2 = "=1.2.0"
+reqwest = { version = "=0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+ring = "=0.17.14"
+semver = "=1.0.28"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.158"
+task-scheduler = { path = "../task-scheduler" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.192"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
