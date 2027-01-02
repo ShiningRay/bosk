@@ -22,6 +22,10 @@
 //! - [`store`]：token 只进 OS keychain（keyring 4.2.0，与 git-engine 同后端）；
 //!   settings 只存 host/login 元数据。
 //! - [`secret`]：token 包装（`Debug`/`Display` 脱敏；错误消息兜底替换）。
+//! - 签名公钥与提交验证（#105）：`GET/POST/DELETE /user/gpg_keys`、
+//!   `GET/POST/DELETE /user/ssh_signing_keys`、`GET` commit 详情解析
+//!   `commit.verification`（[`CommitVerification`]：verified / reason /
+//!   verified_at / signature / payload）。
 //!
 //! # 安全红线
 //! - token 只在 `Authorization: Bearer` 请求头与 keychain 中出现；不进 URL、
@@ -72,8 +76,9 @@ pub use links::{
 };
 pub use models::{
     AuthenticatedUser, BranchRef, CheckRun, CheckRunsResponse, CheckState, CheckStatus,
-    CombinedStatusResponse, CommitStatus, Label, Milestone, PrFilter, PrState, PullRequest,
-    PullRequestDetail, PullRequestFile, PullRequestFiles, RepositoryRef, User,
+    CombinedStatusResponse, CommitStatus, CommitVerification, GpgKey, Label, Milestone, PrFilter,
+    PrState, PullRequest, PullRequestDetail, PullRequestFile, PullRequestFiles, RepositoryRef,
+    SshSigningKey, User, ssh_key_blob,
 };
 pub use my_work::{
     MY_WORK_PAGE_SIZE, MY_WORK_QUERY, MyWorkCategory, MyWorkFilter, MyWorkItem, filter_my_work,

@@ -1,4 +1,5 @@
-//! 基础模型（供 #66 PR 面板 / checks / checkout 使用）+ mock 响应解析测试。
+//! 基础模型（供 #66 PR 面板 / checks / checkout / #105 签名验证使用）+
+//! mock 响应解析测试。
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -16,6 +17,124 @@ pub struct User {
 
 /// `GET /user` 的返回类型别名。
 pub type AuthenticatedUser = User;
+
+/// `GET /user/gpg_keys` 返回的 GPG 公钥（`POST` 创建成功也返回同一模型）。
+///
+/// 这里只保存公钥元数据 / ASCII-armored 公钥文本，不含任何私钥或 token。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GpgKey {
+    pub id: u64,
+    /// 长 key id（16 位十六进制）。
+    pub key_id: String,
+    /// 主密钥完整指纹。
+    pub fingerprint: String,
+    pub name: Option<String>,
+    /// 所有 UID 邮箱（REST 返回 `{email, verified}` 对象，这里归一化为字符串）。
+    #[serde(default, deserialize_with = "deserialize_gpg_emails")]
+    pub emails: Vec<String>,
+    /// ASCII-armored 公钥（若服务端返回 `raw_key`）。
+    pub raw_key: Option<String>,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub revoked: bool,
+    pub can_sign: bool,
+}
+
+impl GpgKey {
+    /// 该 GPG key 是否匹配给定指纹或长 key id（忽略大小写与常见分隔）。
+    pub fn matches_fingerprint_or_id(&self, value: &str) -> bool {
+        let needle = normalize_key_identifier(value);
+        if needle.is_empty() {
+            return false;
+        }
+        let fingerprint = normalize_key_identifier(&self.fingerprint);
+        let key_id = normalize_key_identifier(&self.key_id);
+        (!fingerprint.is_empty() && fingerprint == needle)
+            || (!key_id.is_empty() && key_id == needle)
+            || (!fingerprint.is_empty() && needle.len() >= 16 && fingerprint.ends_with(&needle))
+    }
+}
+
+fn normalize_key_identifier(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn deserialize_gpg_emails<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum EmailEntry {
+        Text(String),
+        Object {
+            #[serde(default)]
+            email: String,
+        },
+    }
+
+    let entries = Vec::<EmailEntry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            EmailEntry::Text(email) => email,
+            EmailEntry::Object { email } => email,
+        })
+        .map(|email| email.trim().to_string())
+        .filter(|email| !email.is_empty())
+        .collect())
+}
+
+/// `GET /user/ssh_signing_keys` 返回的 SSH 签名公钥。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SshSigningKey {
+    pub id: u64,
+    /// 完整公钥行（`ssh-ed25519 AAAA... comment`）。
+    pub key: String,
+    pub title: Option<String>,
+    /// 可选指纹（部分响应 / GHE 版本会返回；缺失时调用方按 key blob 比对）。
+    pub fingerprint: Option<String>,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+impl SshSigningKey {
+    /// 去掉注释后的 `<key-type> <base64>` 部分（用于与本地公钥比对）。
+    pub fn key_blob(&self) -> String {
+        ssh_key_blob(&self.key)
+    }
+}
+
+/// 提取 SSH 公钥的 `<key-type> <base64>` 部分（忽略尾随注释）。
+pub fn ssh_key_blob(raw: &str) -> String {
+    let mut parts = raw.split_whitespace();
+    match (parts.next(), parts.next()) {
+        (Some(key_type), Some(key_data)) => format!("{key_type} {key_data}"),
+        _ => raw.trim().to_string(),
+    }
+}
+
+/// `GET /repos/{owner}/{repo}/commits/{ref}` 的 `commit.verification` 字段。
+///
+/// **只信 GitHub API 返回**：`verified` 为 `true` 才表示 GitHub 已验证；本
+/// 模型不会在本地伪造 Verified。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CommitVerification {
+    pub verified: bool,
+    /// 未验证原因，例如 `unverified_email` / `no_user` / `unknown_key` /
+    /// `bad_email` / `bad_signature` / `expired_key` / `revoked_key`。
+    pub reason: Option<String>,
+    pub verified_at: Option<String>,
+    pub signature: Option<String>,
+    pub payload: Option<String>,
+}
 
 /// PR 列表查询状态（`GET /repos/{owner}/{repo}/pulls?state=`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

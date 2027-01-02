@@ -794,6 +794,8 @@ pub struct CommitGraphRows {
     pr: Option<Arc<PrHub>>,
     /// 所属 DockArea（点击 PR 徽标切换到 PR 面板）。
     area: Option<WeakEntity<gpui_kit::component::dock::DockArea>>,
+    /// 本地签名验证状态映射（issue #105；oid hex → `%G?` 状态）。
+    signatures: Arc<Mutex<crate::signing_ui::RowSignatureMap>>,
 }
 
 impl CommitGraphRows {
@@ -802,12 +804,14 @@ impl CommitGraphRows {
         hub: SelectionHub,
         pr: Option<Arc<PrHub>>,
         area: Option<WeakEntity<gpui_kit::component::dock::DockArea>>,
+        signatures: Arc<Mutex<crate::signing_ui::RowSignatureMap>>,
     ) -> Self {
         Self {
             shared,
             hub,
             pr,
             area,
+            signatures,
         }
     }
 }
@@ -886,6 +890,16 @@ impl RowProvider for CommitGraphRows {
             .collect();
         let pr_hub = self.pr.clone();
         let area = self.area.clone();
+        let signature = {
+            let signatures = self
+                .signatures
+                .lock()
+                .expect("commit graph signatures mutex");
+            let oid = commit.oid.to_string();
+            signatures
+                .status_for_oid(&oid)
+                .map(|status| (status, signatures.signer_for_oid(&oid).map(str::to_string)))
+        };
         let lane = lane.clone();
         drop(shared);
         let issue_refs = issue_base
@@ -913,6 +927,29 @@ impl RowProvider for CommitGraphRows {
                     .child(lane_canvas(&lane)),
             )
             .child(div().w(px(64.0)).flex_none().text_color(muted).child(hash));
+        if let Some((status, signer)) = signature {
+            let label = crate::signing_ui::local_signature_badge_label(status);
+            let color = crate::signing_ui::local_signature_badge_color(status);
+            let aria = match &signer {
+                Some(signer) if !signer.is_empty() => format!("签名 {label} · {signer}"),
+                _ => format!("签名 {label}"),
+            };
+            line = line.child(
+                div()
+                    .id(gpui_kit::ElementId::Name(SharedString::from(format!(
+                        "commit-row-signature-{absolute}"
+                    ))))
+                    .test_support()
+                    .flex_none()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(rgb(color).opacity(0.18))
+                    .text_color(rgb(color))
+                    .text_size(px(10.0))
+                    .aria_label(aria)
+                    .child(SharedString::from(label)),
+            );
+        }
         for (name, color, badges) in refs {
             line = line.child(
                 div()
@@ -1172,6 +1209,11 @@ pub struct CommitGraphView {
     pr_seen: u64,
     /// 所属 DockArea（点击 PR 徽标切换标签）。
     area: Option<WeakEntity<gpui_kit::component::dock::DockArea>>,
+    /// 本地签名验证状态（issue #105；后台批量 `git log %G?`）。
+    signatures: Arc<Mutex<crate::signing_ui::RowSignatureMap>>,
+    signature_seen: (usize, Option<Oid>),
+    signature_loading: bool,
+    signature_generation: u64,
     bench: Option<BenchState>,
 }
 
@@ -1187,8 +1229,16 @@ impl CommitGraphView {
         let shared: Arc<Mutex<GraphShared>> = Arc::new(Mutex::new(GraphShared::default()));
         let pr = session.pr_hub();
         let pr_seen = pr.as_ref().map(|hub| hub.snapshot().revision).unwrap_or(0);
+        let signatures: Arc<Mutex<crate::signing_ui::RowSignatureMap>> =
+            Arc::new(Mutex::new(crate::signing_ui::RowSignatureMap::default()));
         let list = virtual_list_state(
-            CommitGraphRows::new(Arc::clone(&shared), hub.clone(), pr.clone(), area.clone()),
+            CommitGraphRows::new(
+                Arc::clone(&shared),
+                hub.clone(),
+                pr.clone(),
+                area.clone(),
+                Arc::clone(&signatures),
+            ),
             window,
             cx,
         );
@@ -1226,6 +1276,10 @@ impl CommitGraphView {
             pr,
             pr_seen,
             area,
+            signatures,
+            signature_seen: (0, None),
+            signature_loading: false,
+            signature_generation: 0,
             bench: None,
         };
 
@@ -1289,6 +1343,85 @@ impl CommitGraphView {
             self.list.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
+        // 签名状态批量刷新（issue #105）：与提交列表分开的独立后台任务；
+        // 只在窗口行数/首行变化时触发，旧结果按 generation 丢弃。
+        self.refresh_signature_badges(cx);
+    }
+
+    /// 后台读取已加载窗口的本地 `%G?` 签名状态并刷新列表徽标。
+    ///
+    /// 不阻塞主线程；单个 `git log --format=%H%x1f%G?…` 子进程（argv 数组）
+    /// 覆盖已加载窗口。返回 true 表示启动了新的后台任务。
+    pub fn refresh_signature_badges(&mut self, cx: &mut Context<CommitListPanel>) -> bool {
+        let key = {
+            let shared = self.shared.lock().expect("commit graph shared mutex");
+            let rows = shared.snapshot.rows();
+            (rows.len(), rows.first().map(|row| row.oid))
+        };
+        if key.0 == 0 || key == self.signature_seen || self.signature_loading {
+            return false;
+        }
+        self.signature_seen = key;
+        self.signature_loading = true;
+        self.signature_generation = self.signature_generation.wrapping_add(1);
+        let generation = self.signature_generation;
+        let repo = self.session.repo_path().to_path_buf();
+        let max_count = key.0;
+        let signatures = Arc::clone(&self.signatures);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::signing_ui::load_row_signatures(&repo, max_count) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(view) = view.graph_view_mut() else {
+                    return;
+                };
+                if view.signature_generation != generation {
+                    return;
+                }
+                view.signature_loading = false;
+                match result {
+                    Ok(map) => {
+                        let mut guard = signatures
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *guard = map;
+                    }
+                    Err(err) => {
+                        let mut guard = signatures
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.error = Some(err);
+                    }
+                }
+                // 加载期间快照可能继续流式增长：完成后若窗口键已变化，补发一次。
+                view.refresh_signature_badges(cx);
+                view.list.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// 某个 commit 的本地签名状态（测试 / UI 断言用）。
+    pub fn signature_status_for_oid(&self, oid: &str) -> Option<signing::SigningStatus> {
+        self.signatures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .status_for_oid(oid)
+    }
+
+    pub fn signature_loading(&self) -> bool {
+        self.signature_loading
+    }
+
+    pub fn signature_map(&self) -> crate::signing_ui::RowSignatureMap {
+        self.signatures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// 轮询 GitHub PR Hub 快照（分支徽标 / 状态栏）；revision 变化时刷新
