@@ -1,4 +1,4 @@
-//! GitHub PR 只读面板（issue #66 / docs/plan.md §10.14 P1 核心）。
+//! GitHub PR 面板（issue #66 只读基础 + issue #67 PR 操作）。
 //!
 //! [`crate::panels::PullRequestPanel`] 的真实内容实现（Dock 中心区第二签，
 //! 与 Commit Graph 并列；面板名 [`PR_PANEL`] 冻结）：
@@ -12,33 +12,48 @@
 //!   大 patch / 文件分页上限降级提示）；
 //! - 自动刷新（限频 60s；rate limit 退避）+ 手动刷新。
 //!
-//! 数据层见 [`crate::github_pr`]：所有网络 IO 在后台线程，面板泵轮询
-//! [`PrHub::snapshot`] 的 revision，有变化才 `cx.notify()`；本面板不包含任何
-//! 评论 / 合并 / 创建 PR 等写操作。
+//! # 写操作（#67）
+//! 详情操作条提供 Checkout PR / 在 worktree 打开 / 评论 / 审核 / 行内评论
+//! （含 GitHub suggestion）/ 编辑元数据 / 合并 / 关闭 PR；顶部提供「新建 PR」。
+//! **所有写操作都必须先打开对话框、由用户显式点击「确认」后才调用 API**；
+//! 合并对话框展示策略与实际影响（merge commit / squash / rebase、删除分支），
+//! 服务端返回的分支保护 / 必需 checks / 冲突 / 权限 / rate limit 分类展示，
+//! 不绕过、不 force；写操作成功后 Hub 自动刷新 PR 状态与列表。
+//!
+//! 数据层见 [`crate::github_pr`]：所有网络 / git IO 在后台线程，面板泵轮询
+//! [`PrHub::snapshot`] 的 revision，有变化才 `cx.notify()`。
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use github::{CheckRun, CheckState, CheckStatus, PrFilter, PullRequest, PullRequestDetail};
+use github::{
+    CheckRun, CheckState, CheckStatus, CommentSide, CreatePullRequest, CreateReviewRequest,
+    InlineCommentRequest, MergeMethod, MergePullRequest, PrFilter, PullRequest, PullRequestDetail,
+    ReviewEvent, UpdatePullRequestMetadata, comment_with_suggestion,
+};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::{BasePanel, DockArea, Panel as DockPanel, PanelEvent};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
     Window, div, px, rgb,
 };
 
 use crate::diff_view::AppDiff;
 use crate::github_pr::{
-    PrDiffData, PrHub, PrPhase, PrSnapshot, check_state_color_u32, format_updated_at, is_fork_pr,
-    pr_base_label, pr_display_state, pr_head_label,
+    PrDiffData, PrDisplayState, PrHub, PrPhase, PrSnapshot, check_state_color_u32,
+    format_updated_at, is_fork_pr, pr_base_label, pr_display_state, pr_head_label,
 };
+use crate::pr_ops::{PrCheckoutOptions, default_pr_worktree_path};
 use crate::preferences::{SettingsGlobal, open_preferences};
 use crate::virtual_list::{RowProvider, VirtualListDelegate, virtual_list_state};
+use crate::workbench::open_repo_in_workbench;
 
 /// Dock 面板名（持久化契约，冻结）。
 pub const PR_PANEL: &str = "PullRequestPanel";
@@ -56,6 +71,317 @@ const PR_MAX_CHECK_ROWS: usize = 100;
 /// 面板泵轮询间隔：有请求在飞 30ms，空闲 250ms。
 const PR_POLL_BUSY: Duration = Duration::from_millis(30);
 const PR_POLL_IDLE: Duration = Duration::from_millis(250);
+
+// ---------------------------------------------------------------------------
+// PR 操作对话框状态（#67：所有写操作先弹表单 + 显式确认）
+// ---------------------------------------------------------------------------
+
+/// 对话框类别（测试断言用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrDialogKind {
+    Checkout,
+    Worktree,
+    CreatePr,
+    Comment,
+    Review,
+    InlineComment,
+    EditMetadata,
+    Merge,
+    Close,
+}
+
+pub struct CheckoutDialog {
+    pub number: u64,
+    pub worktree: bool,
+    pub worktree_path: Entity<InputState>,
+}
+
+pub struct CreatePrDialog {
+    pub title: Entity<InputState>,
+    pub body: Entity<TextareaState>,
+    pub head: Entity<InputState>,
+    pub base: Entity<InputState>,
+    pub draft: bool,
+}
+
+pub struct CommentDialog {
+    pub number: u64,
+    pub body: Entity<TextareaState>,
+}
+
+pub struct ReviewDialog {
+    pub number: u64,
+    pub event: ReviewEvent,
+    pub body: Entity<TextareaState>,
+}
+
+pub struct InlineCommentDialog {
+    pub number: u64,
+    pub path: Entity<InputState>,
+    pub line: Entity<InputState>,
+    pub side: CommentSide,
+    pub body: Entity<TextareaState>,
+    pub include_suggestion: bool,
+    pub suggestion: Entity<TextareaState>,
+}
+
+pub struct EditMetadataDialog {
+    pub number: u64,
+    pub title: Entity<InputState>,
+    pub body: Entity<TextareaState>,
+    pub reviewers: Entity<InputState>,
+    pub assignees: Entity<InputState>,
+    pub milestone: Entity<InputState>,
+    pub labels: Entity<InputState>,
+    pub orig_title: String,
+    pub orig_body: String,
+    pub orig_reviewers: String,
+    pub orig_assignees: String,
+    pub orig_milestone: String,
+    pub orig_labels: String,
+}
+
+pub struct MergeDialog {
+    pub number: u64,
+    pub method: MergeMethod,
+    pub delete_branch: bool,
+    pub commit_title: Entity<InputState>,
+    pub commit_message: Entity<TextareaState>,
+}
+
+pub struct CloseDialog {
+    pub number: u64,
+    pub title: String,
+}
+
+/// 当前打开的 PR 操作对话框。
+pub enum PrDialog {
+    Checkout(CheckoutDialog),
+    CreatePr(CreatePrDialog),
+    Comment(CommentDialog),
+    Review(ReviewDialog),
+    InlineComment(InlineCommentDialog),
+    EditMetadata(EditMetadataDialog),
+    Merge(MergeDialog),
+    Close(CloseDialog),
+}
+
+impl PrDialog {
+    pub fn kind(&self) -> PrDialogKind {
+        match self {
+            Self::Checkout(dialog) => {
+                if dialog.worktree {
+                    PrDialogKind::Worktree
+                } else {
+                    PrDialogKind::Checkout
+                }
+            }
+            Self::CreatePr(_) => PrDialogKind::CreatePr,
+            Self::Comment(_) => PrDialogKind::Comment,
+            Self::Review(_) => PrDialogKind::Review,
+            Self::InlineComment(_) => PrDialogKind::InlineComment,
+            Self::EditMetadata(_) => PrDialogKind::EditMetadata,
+            Self::Merge(_) => PrDialogKind::Merge,
+            Self::Close(_) => PrDialogKind::Close,
+        }
+    }
+}
+
+fn single_line_editor(
+    window: &mut Window,
+    cx: &mut Context<PullRequestPanel>,
+    initial: impl Into<String>,
+) -> Entity<InputState> {
+    let initial = initial.into();
+    cx.new(|cx| InputState::new(window, cx).default_value(initial))
+}
+
+fn multi_line_editor(
+    window: &mut Window,
+    cx: &mut Context<PullRequestPanel>,
+    initial: impl Into<String>,
+) -> Entity<TextareaState> {
+    let initial = initial.into();
+    cx.new(|cx| TextareaState::new(window, cx).default_value(initial))
+}
+
+fn input_text(entity: &Entity<InputState>, cx: &App) -> String {
+    entity.read(cx).value().to_string()
+}
+
+fn textarea_text(entity: &Entity<TextareaState>, cx: &App) -> String {
+    entity.read(cx).value().to_string()
+}
+
+fn update_input(
+    entity: &Entity<InputState>,
+    value: String,
+    window: &mut Window,
+    cx: &mut Context<PullRequestPanel>,
+) {
+    entity.update(cx, |input, cx| {
+        input.set_value(SharedString::from(value), window, cx);
+    });
+}
+
+fn update_textarea(
+    entity: &Entity<TextareaState>,
+    value: String,
+    window: &mut Window,
+    cx: &mut Context<PullRequestPanel>,
+) {
+    entity.update(cx, |input, cx| {
+        input.set_value(SharedString::from(value), window, cx);
+    });
+}
+
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+enum PreparedAction {
+    Checkout(u64, PrCheckoutOptions),
+    CreatePr(CreatePullRequest),
+    Comment(u64, String),
+    Review(u64, CreateReviewRequest),
+    InlineComment(u64, InlineCommentRequest),
+    UpdateMetadata(u64, UpdatePullRequestMetadata),
+    Merge(u64, MergePullRequest, bool),
+    Close(u64),
+}
+
+#[derive(Clone)]
+enum PanelOp {
+    OpenCreatePr,
+    OpenCheckout,
+    OpenWorktree,
+    OpenComment,
+    OpenReview,
+    OpenInline,
+    OpenEdit,
+    OpenMerge,
+    OpenClose,
+    Confirm,
+    Cancel,
+    ToggleWorktree,
+    ToggleDraft,
+    ToggleDeleteBranch,
+    ToggleSuggestion,
+    ReviewEvent(ReviewEvent),
+    MergeMethod(MergeMethod),
+    CommentSide(CommentSide),
+    OpenWorktreeTab(std::path::PathBuf),
+}
+
+fn action_chip(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    op: PanelOp,
+    cx: &mut Context<PullRequestPanel>,
+) -> AnyElement {
+    let border = cx.theme().border;
+    let muted = cx.theme().muted_foreground;
+    let foreground = cx.theme().foreground;
+    let mut chip = div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .test_support()
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(border)
+        .text_color(if enabled { foreground } else { muted })
+        .text_size(px(11.0))
+        .child(label.into());
+    if enabled {
+        chip = chip.hover(|el| el.bg(rgb(0x1f2937))).on_click(cx.listener(
+            move |this, _event, window, cx| {
+                this.handle_panel_op(op.clone(), window, cx);
+            },
+        ));
+    }
+    chip.into_any_element()
+}
+
+fn option_chip(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    active: bool,
+    op: PanelOp,
+    cx: &mut Context<PullRequestPanel>,
+) -> AnyElement {
+    let border = cx.theme().border;
+    let muted = cx.theme().muted_foreground;
+    let background = cx.theme().background;
+    div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .test_support()
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(if active { rgb(0x4c8bf5).into() } else { border })
+        .bg(if active {
+            rgb(0x24304a).into()
+        } else {
+            background
+        })
+        .text_color(if active { rgb(0xdde6f0).into() } else { muted })
+        .text_size(px(11.0))
+        .hover(|el| el.bg(rgb(0x1f2937)))
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            this.handle_panel_op(op.clone(), window, cx);
+        }))
+        .child(label.into())
+        .into_any_element()
+}
+
+fn dialog_heading(kind: PrDialogKind) -> &'static str {
+    match kind {
+        PrDialogKind::Checkout => "Checkout PR 到本地",
+        PrDialogKind::Worktree => "在 worktree 中打开 PR",
+        PrDialogKind::CreatePr => "创建 Pull Request",
+        PrDialogKind::Comment => "发表 PR 评论",
+        PrDialogKind::Review => "提交 PR 审核",
+        PrDialogKind::InlineComment => "提交行内评论 / suggestion",
+        PrDialogKind::EditMetadata => "编辑 PR 元数据",
+        PrDialogKind::Merge => "合并 Pull Request",
+        PrDialogKind::Close => "关闭 Pull Request",
+    }
+}
+
+fn confirm_label(kind: PrDialogKind) -> &'static str {
+    match kind {
+        PrDialogKind::Checkout => "确认 Checkout PR",
+        PrDialogKind::Worktree => "确认在 worktree 打开",
+        PrDialogKind::CreatePr => "确认创建 PR",
+        PrDialogKind::Comment => "确认发表评论",
+        PrDialogKind::Review => "确认提交审核",
+        PrDialogKind::InlineComment => "确认提交行内评论",
+        PrDialogKind::EditMetadata => "确认更新元数据",
+        PrDialogKind::Merge => "确认合并 PR",
+        PrDialogKind::Close => "确认关闭 PR",
+    }
+}
+
+fn merge_method_impact(method: MergeMethod) -> &'static str {
+    match method {
+        MergeMethod::Merge => {
+            "影响：在 base 分支创建一个 merge commit，保留该 PR 全部提交历史（历史为非线性）。"
+        }
+        MergeMethod::Squash => {
+            "影响：把该 PR 的所有提交压缩成 base 上的 1 个新提交，PR 分支上的提交历史不进入 base。"
+        }
+        MergeMethod::Rebase => {
+            "影响：把该 PR 的提交逐个重放到 base 之上，形成线性历史且无 merge commit；提交 SHA 会改变。"
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // PR 列表行数据源（虚拟 List）
@@ -341,6 +667,8 @@ pub struct PullRequestPanel {
     file_list: Option<Entity<ListState<VirtualListDelegate<PrFileRows>>>>,
     status: SharedString,
     notice: Option<SharedString>,
+    dialog: Option<PrDialog>,
+    dialog_error: Option<SharedString>,
     _diff_observe: Option<Subscription>,
 }
 
@@ -364,6 +692,8 @@ impl PullRequestPanel {
             file_list: None,
             status: SharedString::from("未连接仓库会话"),
             notice: None,
+            dialog: None,
+            dialog_error: None,
             _diff_observe: None,
         }
     }
@@ -420,6 +750,8 @@ impl PullRequestPanel {
             file_list,
             status: SharedString::from("正在加载 GitHub PR…"),
             notice: None,
+            dialog: None,
+            dialog_error: None,
             _diff_observe: diff_observe,
         };
         panel.poll(cx);
@@ -513,6 +845,612 @@ impl PullRequestPanel {
         self.notice = Some(SharedString::from("刷新 GitHub PR 数据…"));
         self.poll(cx);
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // PR 操作对话框（#67：写操作 / checkout 必须显式点击 + 确认）
+    // -----------------------------------------------------------------------
+
+    pub fn dialog_kind(&self) -> Option<PrDialogKind> {
+        self.dialog.as_ref().map(PrDialog::kind)
+    }
+
+    pub fn dialog_error(&self) -> Option<&str> {
+        self.dialog_error.as_deref()
+    }
+
+    pub fn last_action(&self) -> Option<Arc<crate::github_pr::PrActionReport>> {
+        self.snapshot.as_ref()?.action_result.clone()
+    }
+
+    pub fn checkout_outcome(&self) -> Option<Arc<crate::pr_ops::PrCheckoutOutcome>> {
+        self.snapshot.as_ref()?.checkout_result.clone()
+    }
+
+    fn selected_pr_number(&self) -> Option<u64> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.selected)
+            .or(self.selected)
+    }
+
+    pub fn cancel_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    /// 打开 Checkout / worktree 确认对话框。
+    pub fn open_checkout_dialog(
+        &mut self,
+        worktree: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(number) = self.selected_pr_number() else {
+            self.notice = Some(SharedString::from("请先选择一个 PR"));
+            cx.notify();
+            return;
+        };
+        let default_path = self
+            .hub
+            .as_ref()
+            .map(|hub| default_pr_worktree_path(hub.repo_path(), number))
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let worktree_path = single_line_editor(window, cx, default_path);
+        self.dialog = Some(PrDialog::Checkout(CheckoutDialog {
+            number,
+            worktree,
+            worktree_path,
+        }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    /// 打开创建 PR 对话框（默认 head = 当前本地分支，base = 已选 PR base 或 main）。
+    pub fn open_create_pr_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.current_branch.clone())
+            .unwrap_or_default();
+        let base = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.detail.as_ref())
+            .and_then(|detail| detail.pull.base.as_ref())
+            .map(|base| base.ref_name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "main".to_string());
+        let title = single_line_editor(window, cx, "");
+        let body = multi_line_editor(window, cx, "");
+        let head = single_line_editor(window, cx, head);
+        let base = single_line_editor(window, cx, base);
+        self.dialog = Some(PrDialog::CreatePr(CreatePrDialog {
+            title,
+            body,
+            head,
+            base,
+            draft: false,
+        }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn open_comment_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(number) = self.selected_pr_number() else {
+            self.notice = Some(SharedString::from("请先选择一个 PR"));
+            cx.notify();
+            return;
+        };
+        let body = multi_line_editor(window, cx, "");
+        self.dialog = Some(PrDialog::Comment(CommentDialog { number, body }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn open_review_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(number) = self.selected_pr_number() else {
+            self.notice = Some(SharedString::from("请先选择一个 PR"));
+            cx.notify();
+            return;
+        };
+        let body = multi_line_editor(window, cx, "");
+        self.dialog = Some(PrDialog::Review(ReviewDialog {
+            number,
+            event: ReviewEvent::Comment,
+            body,
+        }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn open_inline_comment_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(number) = self.selected_pr_number() else {
+            self.notice = Some(SharedString::from("请先选择一个 PR"));
+            cx.notify();
+            return;
+        };
+        let path = single_line_editor(window, cx, "");
+        let line = single_line_editor(window, cx, "1");
+        let body = multi_line_editor(window, cx, "");
+        let suggestion = multi_line_editor(window, cx, "");
+        self.dialog = Some(PrDialog::InlineComment(InlineCommentDialog {
+            number,
+            path,
+            line,
+            side: CommentSide::Right,
+            body,
+            include_suggestion: false,
+            suggestion,
+        }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn open_edit_metadata_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.detail.clone())
+        else {
+            self.notice = Some(SharedString::from("请先选择 PR 并等待详情加载完成"));
+            cx.notify();
+            return;
+        };
+        let pr = &detail.pull;
+        let orig_title = pr.title.clone();
+        let orig_body = pr.body.clone().unwrap_or_default();
+        let orig_reviewers = detail
+            .requested_reviewers
+            .iter()
+            .map(|user| user.login.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let orig_assignees = detail
+            .assignees
+            .iter()
+            .map(|user| user.login.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let orig_milestone = detail
+            .milestone
+            .as_ref()
+            .and_then(|milestone| milestone.number)
+            .map(|number| number.to_string())
+            .unwrap_or_default();
+        let orig_labels = pr
+            .labels
+            .iter()
+            .map(|label| label.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let title = single_line_editor(window, cx, orig_title.clone());
+        let body = multi_line_editor(window, cx, orig_body.clone());
+        let reviewers = single_line_editor(window, cx, orig_reviewers.clone());
+        let assignees = single_line_editor(window, cx, orig_assignees.clone());
+        let milestone = single_line_editor(window, cx, orig_milestone.clone());
+        let labels = single_line_editor(window, cx, orig_labels.clone());
+        self.dialog = Some(PrDialog::EditMetadata(EditMetadataDialog {
+            number: pr.number,
+            title,
+            body,
+            reviewers,
+            assignees,
+            milestone,
+            labels,
+            orig_title,
+            orig_body,
+            orig_reviewers,
+            orig_assignees,
+            orig_milestone,
+            orig_labels,
+        }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn open_merge_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(number) = self.selected_pr_number() else {
+            self.notice = Some(SharedString::from("请先选择一个 PR"));
+            cx.notify();
+            return;
+        };
+        let commit_title = single_line_editor(window, cx, "");
+        let commit_message = multi_line_editor(window, cx, "");
+        self.dialog = Some(PrDialog::Merge(MergeDialog {
+            number,
+            method: MergeMethod::Merge,
+            delete_branch: false,
+            commit_title,
+            commit_message,
+        }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn open_close_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(number) = self.selected_pr_number() else {
+            self.notice = Some(SharedString::from("请先选择一个 PR"));
+            cx.notify();
+            return;
+        };
+        let title = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.detail.as_ref())
+            .map(|detail| detail.pull.title.clone())
+            .unwrap_or_default();
+        self.dialog = Some(PrDialog::Close(CloseDialog { number, title }));
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn toggle_checkout_worktree(&mut self, cx: &mut Context<Self>) {
+        if let Some(PrDialog::Checkout(dialog)) = self.dialog.as_mut() {
+            dialog.worktree = !dialog.worktree;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_create_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(PrDialog::CreatePr(dialog)) = self.dialog.as_mut() {
+            dialog.draft = !dialog.draft;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_delete_branch(&mut self, cx: &mut Context<Self>) {
+        if let Some(PrDialog::Merge(dialog)) = self.dialog.as_mut() {
+            dialog.delete_branch = !dialog.delete_branch;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_include_suggestion(&mut self, cx: &mut Context<Self>) {
+        if let Some(PrDialog::InlineComment(dialog)) = self.dialog.as_mut() {
+            dialog.include_suggestion = !dialog.include_suggestion;
+            cx.notify();
+        }
+    }
+
+    pub fn set_review_event(&mut self, event: ReviewEvent, cx: &mut Context<Self>) {
+        if let Some(PrDialog::Review(dialog)) = self.dialog.as_mut() {
+            dialog.event = event;
+            cx.notify();
+        }
+    }
+
+    pub fn set_merge_method(&mut self, method: MergeMethod, cx: &mut Context<Self>) {
+        if let Some(PrDialog::Merge(dialog)) = self.dialog.as_mut() {
+            dialog.method = method;
+            cx.notify();
+        }
+    }
+
+    pub fn set_inline_side(&mut self, side: CommentSide, cx: &mut Context<Self>) {
+        if let Some(PrDialog::InlineComment(dialog)) = self.dialog.as_mut() {
+            dialog.side = side;
+            cx.notify();
+        }
+    }
+
+    /// 测试 / 键盘辅助：设置当前对话框文本字段。
+    /// 字段名：`title` / `body` / `head` / `base` / `path` / `line` /
+    /// `suggestion` / `reviewers` / `assignees` / `milestone` / `labels` /
+    /// `commit_title` / `commit_message`。
+    pub fn set_dialog_text(
+        &mut self,
+        field: &str,
+        value: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        enum Target {
+            Single(Entity<InputState>),
+            Multi(Entity<TextareaState>),
+        }
+        let value = value.into();
+        let target = match self.dialog.as_ref() {
+            Some(PrDialog::Checkout(dialog)) if field == "path" => {
+                Some(Target::Single(dialog.worktree_path.clone()))
+            }
+            Some(PrDialog::CreatePr(dialog)) => match field {
+                "title" => Some(Target::Single(dialog.title.clone())),
+                "head" => Some(Target::Single(dialog.head.clone())),
+                "base" => Some(Target::Single(dialog.base.clone())),
+                "body" => Some(Target::Multi(dialog.body.clone())),
+                _ => None,
+            },
+            Some(PrDialog::Comment(dialog)) if field == "body" => {
+                Some(Target::Multi(dialog.body.clone()))
+            }
+            Some(PrDialog::Review(dialog)) if field == "body" => {
+                Some(Target::Multi(dialog.body.clone()))
+            }
+            Some(PrDialog::InlineComment(dialog)) => match field {
+                "path" => Some(Target::Single(dialog.path.clone())),
+                "line" => Some(Target::Single(dialog.line.clone())),
+                "body" => Some(Target::Multi(dialog.body.clone())),
+                "suggestion" => Some(Target::Multi(dialog.suggestion.clone())),
+                _ => None,
+            },
+            Some(PrDialog::EditMetadata(dialog)) => match field {
+                "title" => Some(Target::Single(dialog.title.clone())),
+                "body" => Some(Target::Multi(dialog.body.clone())),
+                "reviewers" => Some(Target::Single(dialog.reviewers.clone())),
+                "assignees" => Some(Target::Single(dialog.assignees.clone())),
+                "milestone" => Some(Target::Single(dialog.milestone.clone())),
+                "labels" => Some(Target::Single(dialog.labels.clone())),
+                _ => None,
+            },
+            Some(PrDialog::Merge(dialog)) => match field {
+                "commit_title" => Some(Target::Single(dialog.commit_title.clone())),
+                "commit_message" => Some(Target::Multi(dialog.commit_message.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        match target {
+            Some(Target::Single(entity)) => {
+                update_input(&entity, value, window, cx);
+                cx.notify();
+                true
+            }
+            Some(Target::Multi(entity)) => {
+                update_textarea(&entity, value, window, cx);
+                cx.notify();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn detail_head_sha(&self) -> Option<String> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.detail.as_ref())
+            .and_then(|detail| detail.pull.head.as_ref())
+            .map(|head| head.sha.clone())
+            .filter(|sha| !sha.is_empty())
+    }
+
+    /// 显式确认当前对话框：校验输入并触发对应写操作 / checkout。
+    pub fn confirm_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = self.hub.clone() else {
+            self.dialog_error = Some(SharedString::from("未连接 PR Hub"));
+            cx.notify();
+            return;
+        };
+        let head_sha = self.detail_head_sha();
+        let prepared: Result<PreparedAction, String> = match self.dialog.as_ref() {
+            None => return,
+            Some(PrDialog::Checkout(dialog)) => {
+                if dialog.worktree {
+                    let raw = input_text(&dialog.worktree_path, cx);
+                    let trimmed = raw.trim();
+                    let path = if trimmed.is_empty() {
+                        default_pr_worktree_path(hub.repo_path(), dialog.number)
+                    } else {
+                        PathBuf::from(trimmed)
+                    };
+                    Ok(PreparedAction::Checkout(
+                        dialog.number,
+                        PrCheckoutOptions::worktree(path),
+                    ))
+                } else {
+                    Ok(PreparedAction::Checkout(
+                        dialog.number,
+                        PrCheckoutOptions::branch(),
+                    ))
+                }
+            }
+            Some(PrDialog::CreatePr(dialog)) => {
+                let title = input_text(&dialog.title, cx).trim().to_string();
+                let head = input_text(&dialog.head, cx).trim().to_string();
+                let base = input_text(&dialog.base, cx).trim().to_string();
+                let body = textarea_text(&dialog.body, cx);
+                if title.is_empty() {
+                    Err("PR 标题不能为空".to_string())
+                } else if head.is_empty() {
+                    Err("head 分支不能为空".to_string())
+                } else if base.is_empty() {
+                    Err("base 分支不能为空".to_string())
+                } else {
+                    let mut request = CreatePullRequest::new(title, head, base).draft(dialog.draft);
+                    if !body.trim().is_empty() {
+                        request = request.body(body);
+                    }
+                    Ok(PreparedAction::CreatePr(request))
+                }
+            }
+            Some(PrDialog::Comment(dialog)) => {
+                let body = textarea_text(&dialog.body, cx).trim().to_string();
+                if body.is_empty() {
+                    Err("评论内容不能为空".to_string())
+                } else {
+                    Ok(PreparedAction::Comment(dialog.number, body))
+                }
+            }
+            Some(PrDialog::Review(dialog)) => {
+                let body = textarea_text(&dialog.body, cx).trim().to_string();
+                if dialog.event == ReviewEvent::RequestChanges && body.is_empty() {
+                    Err("Request changes 需要填写说明".to_string())
+                } else {
+                    let mut request = CreateReviewRequest::new(dialog.event);
+                    if !body.is_empty() {
+                        request = request.body(body);
+                    }
+                    Ok(PreparedAction::Review(dialog.number, request))
+                }
+            }
+            Some(PrDialog::InlineComment(dialog)) => {
+                let path = input_text(&dialog.path, cx).trim().to_string();
+                let line_raw = input_text(&dialog.line, cx).trim().to_string();
+                let comment = textarea_text(&dialog.body, cx).trim().to_string();
+                let suggestion = textarea_text(&dialog.suggestion, cx);
+                let line = line_raw.parse::<u64>().ok().filter(|line| *line > 0);
+                if path.is_empty() {
+                    Err("文件路径（path）不能为空".to_string())
+                } else if line.is_none() {
+                    Err("行号必须是正整数".to_string())
+                } else if dialog.include_suggestion {
+                    if suggestion.trim().is_empty() {
+                        Err("suggestion 替换内容不能为空".to_string())
+                    } else {
+                        let body = comment_with_suggestion(&comment, &suggestion);
+                        let mut request =
+                            InlineCommentRequest::new(path, line.unwrap_or(1), dialog.side, body);
+                        if let Some(sha) = &head_sha {
+                            request = request.commit_id(sha.clone());
+                        }
+                        Ok(PreparedAction::InlineComment(dialog.number, request))
+                    }
+                } else if comment.is_empty() {
+                    Err("行内评论内容不能为空".to_string())
+                } else {
+                    let mut request =
+                        InlineCommentRequest::new(path, line.unwrap_or(1), dialog.side, comment);
+                    if let Some(sha) = &head_sha {
+                        request = request.commit_id(sha.clone());
+                    }
+                    Ok(PreparedAction::InlineComment(dialog.number, request))
+                }
+            }
+            Some(PrDialog::EditMetadata(dialog)) => {
+                let title = input_text(&dialog.title, cx).trim().to_string();
+                let body = textarea_text(&dialog.body, cx);
+                let reviewers_raw = input_text(&dialog.reviewers, cx);
+                let assignees_raw = input_text(&dialog.assignees, cx);
+                let milestone_raw = input_text(&dialog.milestone, cx).trim().to_string();
+                let labels_raw = input_text(&dialog.labels, cx);
+                let mut request = UpdatePullRequestMetadata::default();
+                let mut invalid_milestone = false;
+                if title != dialog.orig_title {
+                    request.title = Some(title);
+                }
+                if body != dialog.orig_body {
+                    request.body = Some(body);
+                }
+                if reviewers_raw.trim() != dialog.orig_reviewers {
+                    request.reviewers = Some(parse_csv_list(&reviewers_raw));
+                }
+                if assignees_raw.trim() != dialog.orig_assignees {
+                    request.assignees = Some(parse_csv_list(&assignees_raw));
+                }
+                if labels_raw.trim() != dialog.orig_labels {
+                    request.labels = Some(parse_csv_list(&labels_raw));
+                }
+                if milestone_raw != dialog.orig_milestone {
+                    if milestone_raw.is_empty() {
+                        request.clear_milestone = true;
+                    } else if let Ok(number) = milestone_raw.parse::<u64>() {
+                        request.milestone = Some(number);
+                    } else {
+                        invalid_milestone = true;
+                    }
+                }
+                if invalid_milestone {
+                    Err("milestone 必须是数字编号".to_string())
+                } else if request.is_empty() {
+                    Err("没有修改任何字段".to_string())
+                } else {
+                    Ok(PreparedAction::UpdateMetadata(dialog.number, request))
+                }
+            }
+            Some(PrDialog::Merge(dialog)) => {
+                let commit_title = input_text(&dialog.commit_title, cx).trim().to_string();
+                let commit_message = textarea_text(&dialog.commit_message, cx).trim().to_string();
+                let mut request = MergePullRequest::new(dialog.method);
+                if !commit_title.is_empty() {
+                    request.commit_title = Some(commit_title);
+                }
+                if !commit_message.is_empty() {
+                    request.commit_message = Some(commit_message);
+                }
+                if let Some(sha) = head_sha {
+                    request.sha = Some(sha);
+                }
+                Ok(PreparedAction::Merge(
+                    dialog.number,
+                    request,
+                    dialog.delete_branch,
+                ))
+            }
+            Some(PrDialog::Close(dialog)) => Ok(PreparedAction::Close(dialog.number)),
+        };
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                self.dialog_error = Some(SharedString::from(message));
+                cx.notify();
+                return;
+            }
+        };
+        self.dialog = None;
+        self.dialog_error = None;
+        let started = match prepared {
+            PreparedAction::Checkout(number, options) => hub.checkout_pr(number, options),
+            PreparedAction::CreatePr(request) => hub.create_pull_request(request),
+            PreparedAction::Comment(number, body) => hub.submit_comment(number, body),
+            PreparedAction::Review(number, request) => hub.submit_review(number, request),
+            PreparedAction::InlineComment(number, request) => {
+                hub.submit_inline_comment(number, request)
+            }
+            PreparedAction::UpdateMetadata(number, request) => {
+                hub.update_pr_metadata(number, request)
+            }
+            PreparedAction::Merge(number, request, delete_branch) => {
+                hub.merge_pr(number, request, delete_branch)
+            }
+            PreparedAction::Close(number) => hub.close_pr(number),
+        };
+        self.notice = Some(SharedString::from(if started {
+            "已确认，正在后台执行…"
+        } else {
+            "写操作正在执行或 PR API 未就绪"
+        }));
+        self.poll(cx);
+        cx.notify();
+    }
+
+    /// 点击动作按钮 / 对话框控件（渲染闭包统一入口）。
+    fn handle_panel_op(&mut self, op: PanelOp, window: &mut Window, cx: &mut Context<Self>) {
+        match op {
+            PanelOp::OpenCreatePr => self.open_create_pr_dialog(window, cx),
+            PanelOp::OpenCheckout => self.open_checkout_dialog(false, window, cx),
+            PanelOp::OpenWorktree => self.open_checkout_dialog(true, window, cx),
+            PanelOp::OpenComment => self.open_comment_dialog(window, cx),
+            PanelOp::OpenReview => self.open_review_dialog(window, cx),
+            PanelOp::OpenInline => self.open_inline_comment_dialog(window, cx),
+            PanelOp::OpenEdit => self.open_edit_metadata_dialog(window, cx),
+            PanelOp::OpenMerge => self.open_merge_dialog(window, cx),
+            PanelOp::OpenClose => self.open_close_dialog(cx),
+            PanelOp::Confirm => self.confirm_dialog(cx),
+            PanelOp::Cancel => self.cancel_dialog(cx),
+            PanelOp::ToggleWorktree => self.toggle_checkout_worktree(cx),
+            PanelOp::ToggleDraft => self.toggle_create_draft(cx),
+            PanelOp::ToggleDeleteBranch => self.toggle_delete_branch(cx),
+            PanelOp::ToggleSuggestion => self.toggle_include_suggestion(cx),
+            PanelOp::ReviewEvent(event) => self.set_review_event(event, cx),
+            PanelOp::MergeMethod(method) => self.set_merge_method(method, cx),
+            PanelOp::CommentSide(side) => self.set_inline_side(side, cx),
+            PanelOp::OpenWorktreeTab(path) => {
+                if open_repo_in_workbench(path.clone(), cx) {
+                    self.notice = Some(SharedString::from(format!(
+                        "已在 workbench 打开标签：{}",
+                        path.display()
+                    )));
+                } else {
+                    self.notice = Some(SharedString::from(format!(
+                        "worktree 已就绪（{}），但未找到可用的 workbench 窗口",
+                        path.display()
+                    )));
+                }
+                cx.notify();
+            }
+        }
     }
 
     /// 切换状态过滤（Open / Draft / Merged / Closed）。
@@ -838,6 +1776,22 @@ impl PullRequestPanel {
                         .child(label),
                 );
             }
+            bar = bar.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("pr-new-pr")))
+                    .test_support()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(border)
+                    .text_color(muted)
+                    .hover(|el| el.bg(rgb(0x1f2937)).text_color(foreground))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_panel_op(PanelOp::OpenCreatePr, window, cx);
+                    }))
+                    .child("新建 PR"),
+            );
         }
         if let Some(url) = browser_url {
             bar = bar.child(
@@ -1041,7 +1995,7 @@ impl PullRequestPanel {
                     div()
                         .text_size(px(11.0))
                         .text_color(muted)
-                        .child("在左侧列表或分支徽标中选择一个 PR 查看只读详情、checks 与 diff"),
+                        .child("在左侧列表或分支徽标中选择一个 PR 查看详情、checks 与 diff"),
                 );
         };
         let mut content = v_flex().w_full().gap_1();
@@ -1084,6 +2038,600 @@ impl PullRequestPanel {
                     .p_2()
                     .child(content),
             )
+            .child(self.render_action_bar(&snapshot, cx))
+            .child(self.render_action_result(&snapshot, cx))
+    }
+
+    fn render_action_bar(&self, snapshot: &PrSnapshot, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        if snapshot.selected.is_none() {
+            return v_flex().w_full();
+        }
+        let busy = snapshot.write_busy;
+        let detail_ready = snapshot.detail.is_some();
+        let open = snapshot
+            .detail
+            .as_ref()
+            .map(|detail| {
+                matches!(
+                    pr_display_state(&detail.pull),
+                    PrDisplayState::Open | PrDisplayState::Draft
+                )
+            })
+            .unwrap_or(false);
+        let row1 = h_flex()
+            .w_full()
+            .gap_1()
+            .items_center()
+            .child(action_chip(
+                "pr-action-checkout",
+                "Checkout PR",
+                !busy,
+                PanelOp::OpenCheckout,
+                cx,
+            ))
+            .child(action_chip(
+                "pr-action-worktree",
+                "在 worktree 打开",
+                !busy,
+                PanelOp::OpenWorktree,
+                cx,
+            ))
+            .child(action_chip(
+                "pr-action-comment",
+                "评论",
+                !busy,
+                PanelOp::OpenComment,
+                cx,
+            ))
+            .child(action_chip(
+                "pr-action-review",
+                "审核",
+                !busy && open,
+                PanelOp::OpenReview,
+                cx,
+            ))
+            .child(action_chip(
+                "pr-action-inline",
+                "行内评论",
+                !busy && open,
+                PanelOp::OpenInline,
+                cx,
+            ));
+        let row2 = h_flex()
+            .w_full()
+            .gap_1()
+            .items_center()
+            .child(action_chip(
+                "pr-action-edit",
+                "编辑元数据",
+                !busy && detail_ready,
+                PanelOp::OpenEdit,
+                cx,
+            ))
+            .child(action_chip(
+                "pr-action-merge",
+                "合并 PR",
+                !busy && open && detail_ready,
+                PanelOp::OpenMerge,
+                cx,
+            ))
+            .child(action_chip(
+                "pr-action-close",
+                "关闭 PR",
+                !busy && open && detail_ready,
+                PanelOp::OpenClose,
+                cx,
+            ))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(muted)
+                    .child("所有写操作均需确认后执行"),
+            );
+        v_flex()
+            .w_full()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(border)
+            .child(row1)
+            .child(row2)
+    }
+
+    fn render_action_result(&self, snapshot: &PrSnapshot, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let mut col = v_flex()
+            .w_full()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(border);
+        let mut has_content = false;
+        if snapshot.write_busy {
+            has_content = true;
+            col = col.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("pr-write-busy")))
+                    .test_support()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xe5b445))
+                    .child("正在后台执行操作…"),
+            );
+        }
+        if let Some(report) = snapshot.action_result.as_ref() {
+            has_content = true;
+            let color: gpui_kit::Hsla = if report.success {
+                rgb(0x2fbf71).into()
+            } else {
+                rgb(0xcf222e).into()
+            };
+            let prefix = report
+                .error_kind
+                .map(|kind| format!("[{}] ", kind.label()))
+                .unwrap_or_default();
+            col = col.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("pr-action-result")))
+                    .test_support()
+                    .w_full()
+                    .text_size(px(11.0))
+                    .text_color(color)
+                    .whitespace_normal()
+                    .child(SharedString::from(format!(
+                        "{prefix}{}：{}",
+                        report.action.label(),
+                        report.message
+                    ))),
+            );
+        }
+        if let Some(outcome) = snapshot.checkout_result.as_ref()
+            && let Some(path) = &outcome.worktree_path
+        {
+            has_content = true;
+            col = col.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(10.0))
+                            .text_color(muted)
+                            .child(SharedString::from(format!(
+                                "worktree：{}（分支 {}）",
+                                path.display(),
+                                outcome.branch
+                            ))),
+                    )
+                    .child(action_chip(
+                        "pr-open-worktree-tab",
+                        "在 workbench 打开该 worktree",
+                        true,
+                        PanelOp::OpenWorktreeTab(path.clone()),
+                        cx,
+                    )),
+            );
+        }
+        if has_content { col } else { v_flex().w_full() }
+    }
+
+    fn render_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(dialog) = self.dialog.as_ref() else {
+            return v_flex().w_full().into_any_element();
+        };
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let kind = dialog.kind();
+        let busy = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.write_busy);
+        let snapshot = self.snapshot.clone();
+        let field_style = |label: &'static str, control: gpui_kit::AnyElement| {
+            v_flex()
+                .gap_0p5()
+                .child(div().text_size(px(10.0)).text_color(muted).child(label))
+                .child(control)
+        };
+        let mut fields = v_flex().w_full().gap_1();
+        let mut subject: Option<u64> = None;
+        match dialog {
+            PrDialog::Checkout(d) => {
+                subject = Some(d.number);
+                fields = fields.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .whitespace_normal()
+                        .child(format!(
+                            "将 fetch refs/pull/{0}/head 到 refs/remotes/<remote>/pr/{0}，并检出本地分支 pr-{0}；已存在同名分支/worktree 时只做快进更新，不覆盖本地提交。",
+                            d.number
+                        )),
+                );
+                fields = fields.child(h_flex().items_center().gap_2().child(option_chip(
+                    "pr-dialog-worktree",
+                    "在 worktree 中打开（不污染当前工作区）",
+                    d.worktree,
+                    PanelOp::ToggleWorktree,
+                    cx,
+                )));
+                if d.worktree {
+                    fields = fields.child(field_style(
+                        "worktree 路径",
+                        Input::new(&d.worktree_path).w(px(420.0)).into_any_element(),
+                    ));
+                }
+            }
+            PrDialog::CreatePr(d) => {
+                fields = fields.child(field_style(
+                    "标题（必填）",
+                    Input::new(&d.title).w(px(520.0)).into_any_element(),
+                ));
+                fields = fields.child(field_style(
+                    "正文（Markdown，可选）",
+                    Textarea::new(&d.body)
+                        .h(px(72.0))
+                        .bordered(true)
+                        .into_any_element(),
+                ));
+                fields = fields.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(field_style(
+                            "head 分支（fork 可用 owner:branch）",
+                            Input::new(&d.head).w(px(240.0)).into_any_element(),
+                        ))
+                        .child(field_style(
+                            "base 分支",
+                            Input::new(&d.base).w(px(160.0)).into_any_element(),
+                        ))
+                        .child(option_chip(
+                            "pr-dialog-draft",
+                            "Draft PR",
+                            d.draft,
+                            PanelOp::ToggleDraft,
+                            cx,
+                        )),
+                );
+            }
+            PrDialog::Comment(d) => {
+                subject = Some(d.number);
+                fields = fields.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child("确认后才会发送 POST /issues/{number}/comments。"),
+                );
+                fields = fields.child(field_style(
+                    "评论内容（Markdown）",
+                    Textarea::new(&d.body)
+                        .h(px(72.0))
+                        .bordered(true)
+                        .into_any_element(),
+                ));
+            }
+            PrDialog::Review(d) => {
+                subject = Some(d.number);
+                fields = fields.child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(option_chip(
+                            "pr-dialog-review-approve",
+                            "Approve",
+                            d.event == ReviewEvent::Approve,
+                            PanelOp::ReviewEvent(ReviewEvent::Approve),
+                            cx,
+                        ))
+                        .child(option_chip(
+                            "pr-dialog-review-request-changes",
+                            "Request changes",
+                            d.event == ReviewEvent::RequestChanges,
+                            PanelOp::ReviewEvent(ReviewEvent::RequestChanges),
+                            cx,
+                        ))
+                        .child(option_chip(
+                            "pr-dialog-review-comment",
+                            "Comment",
+                            d.event == ReviewEvent::Comment,
+                            PanelOp::ReviewEvent(ReviewEvent::Comment),
+                            cx,
+                        )),
+                );
+                fields = fields.child(field_style(
+                    "审核说明（Markdown；Request changes 必填）",
+                    Textarea::new(&d.body)
+                        .h(px(72.0))
+                        .bordered(true)
+                        .into_any_element(),
+                ));
+            }
+            PrDialog::InlineComment(d) => {
+                subject = Some(d.number);
+                fields = fields.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(field_style(
+                            "文件路径",
+                            Input::new(&d.path).w(px(260.0)).into_any_element(),
+                        ))
+                        .child(field_style(
+                            "行号",
+                            Input::new(&d.line).w(px(70.0)).into_any_element(),
+                        ))
+                        .child(option_chip(
+                            "pr-dialog-side-left",
+                            "LEFT",
+                            d.side == CommentSide::Left,
+                            PanelOp::CommentSide(CommentSide::Left),
+                            cx,
+                        ))
+                        .child(option_chip(
+                            "pr-dialog-side-right",
+                            "RIGHT",
+                            d.side == CommentSide::Right,
+                            PanelOp::CommentSide(CommentSide::Right),
+                            cx,
+                        )),
+                );
+                fields = fields.child(field_style(
+                    "评论内容（Markdown）",
+                    Textarea::new(&d.body)
+                        .h(px(60.0))
+                        .bordered(true)
+                        .into_any_element(),
+                ));
+                fields = fields.child(option_chip(
+                    "pr-dialog-include-suggestion",
+                    "附加 GitHub suggestion 代码建议块",
+                    d.include_suggestion,
+                    PanelOp::ToggleSuggestion,
+                    cx,
+                ));
+                if d.include_suggestion {
+                    fields = fields.child(field_style(
+                        "替换代码（自动生成 ```suggestion 围栏块）",
+                        Textarea::new(&d.suggestion)
+                            .h(px(60.0))
+                            .bordered(true)
+                            .into_any_element(),
+                    ));
+                }
+            }
+            PrDialog::EditMetadata(d) => {
+                subject = Some(d.number);
+                fields = fields.child(field_style(
+                    "标题",
+                    Input::new(&d.title).w(px(520.0)).into_any_element(),
+                ));
+                fields = fields.child(field_style(
+                    "正文（Markdown）",
+                    Textarea::new(&d.body)
+                        .h(px(60.0))
+                        .bordered(true)
+                        .into_any_element(),
+                ));
+                fields = fields.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(field_style(
+                            "Reviewers（逗号分隔）",
+                            Input::new(&d.reviewers).w(px(180.0)).into_any_element(),
+                        ))
+                        .child(field_style(
+                            "Assignees（逗号分隔）",
+                            Input::new(&d.assignees).w(px(180.0)).into_any_element(),
+                        )),
+                );
+                fields = fields.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(field_style(
+                            "Milestone 编号（留空清空）",
+                            Input::new(&d.milestone).w(px(120.0)).into_any_element(),
+                        ))
+                        .child(field_style(
+                            "Labels（逗号分隔）",
+                            Input::new(&d.labels).w(px(320.0)).into_any_element(),
+                        )),
+                );
+            }
+            PrDialog::Merge(d) => {
+                subject = Some(d.number);
+                let strategy_row = h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(option_chip(
+                        "pr-dialog-merge-merge",
+                        "Merge commit",
+                        d.method == MergeMethod::Merge,
+                        PanelOp::MergeMethod(MergeMethod::Merge),
+                        cx,
+                    ))
+                    .child(option_chip(
+                        "pr-dialog-merge-squash",
+                        "Squash",
+                        d.method == MergeMethod::Squash,
+                        PanelOp::MergeMethod(MergeMethod::Squash),
+                        cx,
+                    ))
+                    .child(option_chip(
+                        "pr-dialog-merge-rebase",
+                        "Rebase",
+                        d.method == MergeMethod::Rebase,
+                        PanelOp::MergeMethod(MergeMethod::Rebase),
+                        cx,
+                    ));
+                fields = fields.child(strategy_row);
+                fields = fields.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from("pr-merge-impact")))
+                        .test_support()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0xe5b445))
+                        .whitespace_normal()
+                        .child(merge_method_impact(d.method)),
+                );
+                let detail = snapshot.as_ref().and_then(|s| s.detail.as_ref());
+                if let Some(detail) = detail {
+                    let fork = is_fork_pr(&detail.pull);
+                    let head_branch = detail
+                        .pull
+                        .head
+                        .as_ref()
+                        .map(|head| head.ref_name.clone())
+                        .unwrap_or_default();
+                    let checks_summary = snapshot
+                        .as_ref()
+                        .and_then(|s| s.checks.as_ref())
+                        .map(|checks| {
+                            format!(
+                                "passed {} / pending {} / failing {}",
+                                checks.passed, checks.pending, checks.failing
+                            )
+                        })
+                        .unwrap_or_else(|| "未加载".to_string());
+                    fields = fields.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.0))
+                            .text_color(muted)
+                            .whitespace_normal()
+                            .child(SharedString::from(format!(
+                                "PR #{} {} · base {} ← head {} · mergeable: {} · checks: {}",
+                                detail.pull.number,
+                                detail.pull.title,
+                                pr_base_label(&detail.pull),
+                                pr_head_label(&detail.pull),
+                                mergeability_label(detail),
+                                checks_summary
+                            ))),
+                    );
+                    fields = fields.child(h_flex().gap_2().items_center().child(option_chip(
+                        "pr-dialog-delete-branch",
+                        if fork {
+                            "合并后删除分支（fork PR 分支在 fork 仓库，不会删除）"
+                        } else {
+                            "合并后删除远程 head 分支"
+                        },
+                        d.delete_branch,
+                        PanelOp::ToggleDeleteBranch,
+                        cx,
+                    )));
+                    if !fork {
+                        fields = fields.child(div().text_size(px(10.0)).text_color(muted).child(
+                            SharedString::from(format!(
+                                "删除目标：远程分支 {}（仅合并成功后执行）",
+                                head_branch
+                            )),
+                        ));
+                    }
+                }
+                fields = fields.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(muted)
+                        .whitespace_normal()
+                        .child("分支保护与必需 checks 由 GitHub 判定：不可合并时会明确显示原因，不绕过、不 force。"),
+                );
+                fields = fields.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(field_style(
+                            "commit title（可选）",
+                            Input::new(&d.commit_title).w(px(260.0)).into_any_element(),
+                        ))
+                        .child(field_style(
+                            "commit message（可选）",
+                            Textarea::new(&d.commit_message)
+                                .h(px(40.0))
+                                .bordered(true)
+                                .into_any_element(),
+                        )),
+                );
+            }
+            PrDialog::Close(d) => {
+                subject = Some(d.number);
+                fields = fields.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(foreground)
+                        .whitespace_normal()
+                        .child(SharedString::from(format!(
+                            "确认关闭 PR #{}「{}」？关闭后不会合并该 PR（可稍后重新打开）。",
+                            d.number, d.title
+                        ))),
+                );
+            }
+        }
+        let heading = match subject {
+            Some(number) => format!("{} · PR #{}", dialog_heading(kind), number),
+            None => dialog_heading(kind).to_string(),
+        };
+        let header = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(12.0))
+                    .text_color(foreground)
+                    .child(SharedString::from(heading)),
+            )
+            .child(action_chip(
+                "pr-dialog-cancel",
+                "取消",
+                true,
+                PanelOp::Cancel,
+                cx,
+            ))
+            .child(action_chip(
+                "pr-dialog-confirm",
+                confirm_label(kind),
+                !busy,
+                PanelOp::Confirm,
+                cx,
+            ));
+        let mut container = v_flex()
+            .id(ElementId::Name(SharedString::from("pr-dialog")))
+            .test_support()
+            .w_full()
+            .flex_none()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(border)
+            .bg(rgb(0x161b22))
+            .child(header)
+            .child(fields);
+        if let Some(error) = &self.dialog_error {
+            container = container.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("pr-dialog-error")))
+                    .test_support()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xcf222e))
+                    .child(error.clone()),
+            );
+        }
+        container.into_any_element()
     }
 
     fn render_metadata(
@@ -1627,7 +3175,7 @@ impl BasePanel for PullRequestPanel {
 impl DockPanel for PullRequestPanel {
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if self.hub.is_some() {
-            SharedString::from("GitHub PR · 只读")
+            SharedString::from("GitHub PR")
         } else {
             SharedString::from("GitHub PR · 未连接仓库")
         }
@@ -1666,6 +3214,9 @@ impl Render for PullRequestPanel {
             .size_full()
             .text_color(foreground)
             .child(self.render_header(cx));
+        if self.dialog.is_some() {
+            panel = panel.child(self.render_dialog(cx));
+        }
         if ready {
             panel = panel.child(self.render_body(cx));
         } else {

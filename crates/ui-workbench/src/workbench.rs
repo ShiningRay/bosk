@@ -26,6 +26,30 @@ use crate::state::{LayoutStore, TabState, WorkbenchState};
 
 pub const WINDOW_TITLE: &str = "Bosk Phase 1 Workbench";
 
+/// 全局 Workbench 句柄：PR 面板 checkout / worktree 成功后可在 workbench
+/// 打开对应仓库标签（#67）。窗口创建时注册弱引用，旧窗口释放后自动失效。
+#[derive(Default)]
+pub struct WorkbenchOpener {
+    pub view: Option<gpui_kit::WeakEntity<WorkbenchView>>,
+}
+
+impl gpui_kit::Global for WorkbenchOpener {}
+
+/// 在 workbench 中打开（或切换到）指定仓库路径的标签；无活动 workbench
+/// 时返回 false（例如测试中直接创建面板）。
+pub fn open_repo_in_workbench(path: PathBuf, cx: &mut gpui_kit::App) -> bool {
+    let weak = cx
+        .try_global::<WorkbenchOpener>()
+        .and_then(|opener| opener.view.clone());
+    let Some(weak) = weak else {
+        return false;
+    };
+    weak.update_in(cx, |view, window, cx| {
+        view.open_repo_tab(path, window, cx);
+    })
+    .is_ok()
+}
+
 // Ctrl/Cmd+1..9 → 激活第 N 个仓库标签（rustdoc 不为宏展开生成文档，
 // 故用普通注释）。
 gpui_kit::actions!(
@@ -200,6 +224,9 @@ impl WorkbenchView {
         .detach();
         // 键盘动作入口：初始焦点落在根视图。
         cx.focus_self(window);
+        // 注册 workbench 句柄（PR 面板打开 worktree 标签用）。
+        let weak_self = cx.weak_entity();
+        cx.default_global::<WorkbenchOpener>().view = Some(weak_self);
         view
     }
 
@@ -323,6 +350,30 @@ impl WorkbenchView {
             .get(ix)
             .and_then(|tab| tab.session.as_ref())
             .and_then(|session| session.pr_hub())
+    }
+
+    /// 当前打开的仓库标签路径（测试与诊断用）。
+    pub fn tab_paths(&self) -> Vec<PathBuf> {
+        self.tabs.iter().map(|tab| tab.path.clone()).collect()
+    }
+
+    /// 打开（或切换到）指定仓库路径的 workbench 标签（#67：checkout 的
+    /// worktree 打开后可直接切到该标签）。返回标签下标。
+    pub fn open_repo_tab(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.path == path) {
+            self.activate_tab(ix, cx);
+            return ix;
+        }
+        let ix = self.tabs.len();
+        let tab = self.build_tab(ix, path, None, window, cx);
+        self.tabs.push(tab);
+        self.activate_tab(ix, cx);
+        ix
     }
 
     /// 活动标签的 Commit Graph 流式读取（幂等；issue #18：标签切到该仓库

@@ -371,11 +371,38 @@ impl GitHubClient {
         self.write_json(Method::PATCH, path, body)
     }
 
+    /// REST PUT JSON（PR merge 等）。
+    pub fn put_json<B, T>(&self, path: &str, body: &B) -> Result<T, GitHubError>
+    where
+        B: Serialize + ?Sized,
+        T: DeserializeOwned,
+    {
+        self.write_json(Method::PUT, path, body)
+    }
+
+    /// REST DELETE（带 JSON 请求体，如移除 requested reviewers）。
+    pub fn delete_json<B, T>(&self, path: &str, body: &B) -> Result<T, GitHubError>
+    where
+        B: Serialize + ?Sized,
+        T: DeserializeOwned,
+    {
+        self.write_json(Method::DELETE, path, body)
+    }
+
     /// 无请求体的 POST（如 check-runs rerun；接受 2xx 空响应）。
     pub fn post_empty(&self, path: &str) -> Result<(), GitHubError> {
         let url = self.host.rest_url(path);
         self.clear_cache();
         let req = self.apply_api_headers(self.http.post(&url));
+        let _ = self.send_raw(req)?;
+        Ok(())
+    }
+
+    /// 无请求体的 DELETE（如删除分支 ref；接受 2xx 空响应）。
+    pub fn delete_empty(&self, path: &str) -> Result<(), GitHubError> {
+        let url = self.host.rest_url(path);
+        self.clear_cache();
+        let req = self.apply_api_headers(self.http.delete(&url));
         let _ = self.send_raw(req)?;
         Ok(())
     }
@@ -880,7 +907,7 @@ fn body_error_message(body: &[u8], secret: Option<&SecretToken>, status: u16) ->
     let raw = if body.is_empty() {
         format!("HTTP {status}")
     } else if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-        value
+        let base = value
             .get("message")
             .and_then(|message| message.as_str())
             .or_else(|| {
@@ -889,7 +916,40 @@ fn body_error_message(body: &[u8], secret: Option<&SecretToken>, status: u16) ->
                     .and_then(|value| value.as_str())
             })
             .map(str::to_string)
-            .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_string())
+            .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_string());
+        // 422 等校验错误常把具体原因放在 `errors[]`（例如
+        // `Can not approve your own pull request`），一并拼进可读消息。
+        let details: Vec<String> = value
+            .get("errors")
+            .and_then(|errors| errors.as_array())
+            .map(|errors| {
+                errors
+                    .iter()
+                    .filter_map(|entry| {
+                        let message = entry
+                            .get("message")
+                            .and_then(|message| message.as_str())
+                            .map(str::trim)
+                            .filter(|message| !message.is_empty());
+                        let field = entry.get("field").and_then(|field| field.as_str());
+                        let code = entry.get("code").and_then(|code| code.as_str());
+                        match (message, field, code) {
+                            (Some(message), Some(field), _) => Some(format!("{field}: {message}")),
+                            (Some(message), None, _) => Some(message.to_string()),
+                            (None, Some(field), Some(code)) => Some(format!("{field}: {code}")),
+                            (None, Some(field), None) => Some(field.to_string()),
+                            (None, None, Some(code)) => Some(code.to_string()),
+                            (None, None, None) => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if details.is_empty() {
+            base
+        } else {
+            format!("{base}: {}", details.join("; "))
+        }
     } else {
         String::from_utf8_lossy(body).trim().to_string()
     };
