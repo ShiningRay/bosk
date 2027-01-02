@@ -228,6 +228,12 @@ pub struct RunRecord {
     pub killed_after_done: bool,
     pub duration_ms: f64,
     pub peak_rss_mb: Option<f64>,
+    /// 峰值私有内存（Windows 内核 PeakPrivateUsage 与采样 PrivateUsage 的最大值；Linux 采样 RssAnon 峰值）。
+    pub peak_private_mb: Option<f64>,
+    /// bench 结束/报告后低频工作集构成快照（MiB）；None 表示未采集。
+    pub end_private_resident_mb: Option<f64>,
+    pub end_file_mapped_resident_mb: Option<f64>,
+    pub end_image_resident_mb: Option<f64>,
     pub done_marker: bool,
     pub error: Option<String>,
     pub metrics: BTreeMap<String, f64>,
@@ -549,6 +555,27 @@ pub fn report_to_markdown(report: &Report) -> String {
             if let Some(err) = &run.error {
                 let _ = writeln!(s, "  - 错误：{}", escape_md_cell(err));
             }
+            let private_rss = run
+                .peak_private_mb
+                .map(|mb| format!("{mb:.1} MB"))
+                .unwrap_or_else(|| "—".to_string());
+            if run.peak_private_mb.is_some()
+                || run.end_file_mapped_resident_mb.is_some()
+                || run.end_private_resident_mb.is_some()
+            {
+                let fmt_mb = |v: Option<f64>| {
+                    v.map(|mb| format!("{mb:.1} MB"))
+                        .unwrap_or_else(|| "—".to_string())
+                };
+                let _ = writeln!(
+                    s,
+                    "  - 内存口径：峰值私有内存 {}；结束快照构成：私有常驻 {} / 文件映射常驻(MEM_MAPPED，含 pack/idx 页缓存) {} / 镜像常驻 {}",
+                    private_rss,
+                    fmt_mb(run.end_private_resident_mb),
+                    fmt_mb(run.end_file_mapped_resident_mb),
+                    fmt_mb(run.end_image_resident_mb),
+                );
+            }
         }
     }
     s
@@ -644,7 +671,7 @@ fn text_map_to_json(map: &BTreeMap<String, String>) -> String {
 fn run_to_json(run: &RunRecord) -> String {
     let argv: Vec<String> = run.argv.iter().map(|a| json_str(a)).collect();
     format!(
-        "    {{\n      \"suite\": {},\n      \"mode\": {},\n      \"argv\": [{}],\n      \"exit_code\": {},\n      \"success\": {},\n      \"timed_out\": {},\n      \"killed_after_done\": {},\n      \"duration_ms\": {},\n      \"peak_rss_mb\": {},\n      \"done_marker\": {},\n      \"error\": {},\n      \"metrics\": {},\n      \"flags\": {}\n    }}",
+        "    {{\n      \"suite\": {},\n      \"mode\": {},\n      \"argv\": [{}],\n      \"exit_code\": {},\n      \"success\": {},\n      \"timed_out\": {},\n      \"killed_after_done\": {},\n      \"duration_ms\": {},\n      \"peak_rss_mb\": {},\n      \"peak_private_mb\": {},\n      \"end_private_resident_mb\": {},\n      \"end_file_mapped_resident_mb\": {},\n      \"end_image_resident_mb\": {},\n      \"done_marker\": {},\n      \"error\": {},\n      \"metrics\": {},\n      \"flags\": {}\n    }}",
         json_str(&run.suite),
         json_str(&run.mode),
         argv.join(", "),
@@ -656,6 +683,10 @@ fn run_to_json(run: &RunRecord) -> String {
         run.killed_after_done,
         json_num(run.duration_ms),
         json_opt_num(run.peak_rss_mb),
+        json_opt_num(run.peak_private_mb),
+        json_opt_num(run.end_private_resident_mb),
+        json_opt_num(run.end_file_mapped_resident_mb),
+        json_opt_num(run.end_image_resident_mb),
         run.done_marker,
         run.error
             .as_ref()

@@ -15,6 +15,14 @@ pub fn median(values: &[f64]) -> Option<f64> {
     }
 }
 
+/// 算术平均值：空切片返回 None。
+pub fn mean(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    Some(values.iter().sum::<f64>() / values.len() as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29,5 +37,11 @@ mod tests {
             median(&[9.0, 1.0, 7.0, 3.0, 5.0, 11.0, 13.0, 15.0, 17.0, 19.0]),
             Some(10.0)
         );
+    }
+
+    #[test]
+    fn mean_basic_and_empty() {
+        assert_eq!(mean(&[]), None);
+        assert_eq!(mean(&[2.0, 4.0]), Some(3.0));
     }
 }
