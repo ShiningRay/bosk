@@ -59,6 +59,10 @@ signing = { path = "../signing" }
 # 规则 / 仓库显式绑定 / SSH key 检查 / includeIf 同步 plan·apply·revert 全部经
 # `identity` 公开 API，不重写解析逻辑、不修改该 crate；同仓 path 依赖，零新第三方。
 identity = { path = "../identity" }
+# 仓库列表面板（issue #87 / docs/plan.md §10.2 UI 部分）：目录扫描 / 缓存 /
+# 增量重扫复用 `workspace-scan` 公开 API，不复制扫描逻辑、不修改该 crate；
+# 同仓 path 依赖，不引入新第三方。
+workspace-scan = { path = "../workspace-scan" }
 
 # dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
 # 不影响正常构建产物。
