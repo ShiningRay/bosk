@@ -1,9 +1,10 @@
-# git-write — Bosk 提交 / Amend、分支管理与 merge / rebase 写路径执行器（#24 / #25 / #26 核心部分）
+# git-write — Bosk 提交 / Amend、分支管理、merge / rebase 与 stash / tag 写路径执行器（#24 / #25 / #26 / #28 核心部分）
 
 对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、GitHub issue #24、
-issue #25 与 issue #26 的核心 crate。只做写路径执行器：提交面板、分支菜单与
-交互式 rebase 拖拽排序 UI 拆为后续独立 issue；本 crate 不改 `crates/git-engine`、
-`crates/ui-workbench`、`crates/github`、根 `Cargo.toml`、`docs/`、`LICENSE`。
+issue #25、issue #26 与 issue #28（核心部分）的 crate。只做写路径执行器：提交面板、
+分支菜单、交互式 rebase 拖拽排序与 stash/tag 列表/详情视图 UI 拆为后续独立
+issue；本 crate 不改 `crates/git-engine`、`crates/ui-workbench`、`crates/github`、
+根 `Cargo.toml`、`docs/`、`LICENSE`。
 
 依赖：仅 workspace 内 `git-engine` 与 `conflict`（均为 path），**零新增第三方依赖**。
 全部写操作走系统 `git` CLI 子进程、argv 数组传参，绝不拼 shell 字符串。
@@ -45,8 +46,8 @@ GPG/SSH 签名留给后续 #69。
 - `plan(&op)` 返回与 `run` 完全一致的 argv（`CheckoutBranch` 一条命令；`run` 成功时
   发 `Command` / `CommandDone`，预检拒绝时不发任何事件）；
 - `rename_branch`、`delete_remote_branch`、`checkout_commit` 不在 `WriteOp` 中，只能
-  经上述显式 API 调用；`Stage` / `Unstage` / `Stash` / `StashPop` / `Tag` 仍返回
-  `WriteErrorKind::Other` + `"not implemented in git-write yet"`（`plan` 返回空序列）。
+  经上述显式 API 调用；`Stage` / `Unstage` 仍返回 `WriteErrorKind::Other` +
+  `"not implemented in git-write yet"`（`plan` 返回空序列）。
 
 ## 分支操作行为
 
@@ -155,8 +156,73 @@ GPG/SSH 签名留给后续 #69。
 
 `GitWriteEngine::run` / `plan` 未新增变体：`crates/git-engine` 的 `WriteOp` 没有
 Merge/Rebase 枚举（本任务不改 `crates/git-engine`），因此 merge/rebase 只能经上述
-`GitCliWriteEngine` 显式 API 调用；`Stage` / `Unstage` / `Stash` / `StashPop` / `Tag`
-仍返回明确的 `"not implemented in git-write yet"`。
+`GitCliWriteEngine` 显式 API 调用。
+
+### stash 与 tag（issue #28 核心部分）
+
+stash：
+
+| 能力 | API | 实际 git argv |
+|---|---|---|
+| 推送 stash | `stash_push(StashPushOptions)` → `Result<StashPushResult, StashError>` | `git -C <repo> stash push [-u] [-m <message>] [-- <paths...>]` |
+| 列出 stash | `stash_list()` → `Result<Vec<StashEntry>, StashError>` | `git -C <repo> stash list --format=%H%x00%gd%x00%ct%x00%gs` |
+| 应用 stash（保留） | `stash_apply(Option<&str>)` → `Result<StashApplyResult, StashError>` | `git -C <repo> stash apply <stash_ref>` |
+| 弹出 stash（冲突保留） | `stash_pop(Option<&str>)` → `Result<StashApplyResult, StashError>` | `git -C <repo> stash pop <stash_ref>` |
+| 删除 stash | `stash_drop(Option<&str>)` → `Result<StashDropOutcome, StashError>` | `git -C <repo> stash drop <stash_ref>` |
+| 精确 argv 辅助函数 | `stash_push_argv` / `stash_apply_argv` / `stash_pop_argv` / `stash_drop_argv` | 均返回 `Vec<String>` |
+
+`StashPushOptions { include_untracked, message, paths }`（`new()` / `with_include_untracked` /
+`with_message` / `with_paths`）；`stash_ref: None` 统一解析为 `DEFAULT_STASH_REF = "stash@{0}"`
+并显式写进 argv。结果类型：
+
+- `StashPushResult::{Created(StashPushOutcome), NoChanges { stdout }}`；`StashPushOutcome { stash_ref, oid, message, timestamp, stdout }`；
+- `StashEntry { stash_ref, index, oid, message, timestamp }`（`message` 为 reflog subject，
+  命名 stash 形如 `On main: <message>`，默认形如 `WIP on main: <oid> <subject>`）；
+- `StashApplyResult::{Applied(StashApplyOutcome), Conflict(StashConflict)}`；
+  `StashApplyOutcome { stash_ref, oid, stash_preserved, stdout, stderr }`；
+  `StashConflict { stash_ref, oid, stash_preserved, files, state, stdout, stderr, exit_code }`
+  （`files` 来自 `conflict::list_conflicts`，`state` 来自 `conflict::detect_conflict_state`）；
+- `StashDropOutcome { stash_ref, oid, stdout }`；
+- `StashError::{NotFound { stash_ref, stderr }, Failed { error }}`（`kind()` / `to_write_error()` / `From<StashError> for WriteError`）。
+
+tag：
+
+| 能力 | API | 实际 git argv |
+|---|---|---|
+| 创建轻量 tag | `create_tag(CreateTagRequest { name, target: None, annotate: false, message: None })` | `git -C <repo> tag <name> [<target>]` |
+| 创建附注 tag | `create_tag(CreateTagRequest { name, target, annotate: true, message: Some(msg) })` | `git -C <repo> tag -a <name> -m <msg> [<target>]` |
+| 删除本地 tag | `delete_tag(name)` → `Result<TagDeleteOutcome, TagError>` | `git -C <repo> tag -d <name>` |
+| 推送 tag 到远端 | `push_tag(remote, name)` → `Result<WriteOutcome, TagError>` | `git -C <repo> push <remote> <name>` |
+| 显式删除远端 tag（可选扩展） | `delete_remote_tag(remote, name)` → `Result<WriteOutcome, TagError>` | `git -C <repo> push <remote> --delete refs/tags/<name>` |
+| 列出 tag | `list_tags()` → `Result<Vec<TagEntry>, TagError>` | `git -C <repo> for-each-ref --sort=refname --format=... refs/tags` |
+| 精确 argv 辅助函数 | `create_tag_argv` / `create_tag_file_argv` / `delete_tag_argv` / `push_tag_argv` / `delete_remote_tag_argv` | 均返回 `Vec<String>` |
+
+`CreateTagRequest`（`lightweight(name)` / `annotated(name, message)` / `with_target` / `with_annotate` /
+`with_message`）字段 `name`、`target: Option<Oid>`、`annotate`、`message: Option<String>`。
+结果类型：
+
+- `TagOutcome { name, refname, oid, peeled_oid, annotated, stdout }`（附注 tag 的 `oid` 为新 tag
+  对象、`peeled_oid` 为解引用目标；轻量 tag 的 `oid` 即目标提交、`peeled_oid = None`）；
+- `TagDeleteOutcome { name, stdout }`；
+- `TagEntry { name, refname, oid, object_type, annotated, peeled_oid, tagger_name, tagger_email, tagger_time }`
+  （`tagger_email` 去掉尖括号；轻量 tag 的 tagger 字段与 `peeled_oid` 为 `None`）；
+- `TagError::{AlreadyExists, InvalidName { name, reason, stderr }, NotFound, EmptyMessage { name }, Failed { error }}`
+  （`kind()` / `to_write_error()` / `From<TagError> for WriteError`）。
+
+`WriteOp` 对接（`GitWriteEngine::run` / `plan`）：
+
+- `WriteOp::Stash { include_untracked, message }` → `stash push [-u] [-m <message>]`
+  （`paths` 为空；无改动时仍成功并返回 stdout，`new_head = None`）；
+- `WriteOp::StashPop { stash_ref }` → `stash pop <stash_ref 或 stash@{0}>`；
+  冲突返回 `WriteErrorKind::Conflict`，消息明确写出 `stash preserved (still in git stash list as <ref>)`
+  与冲突路径，`stderr` 字段含 git 合并输出（`stdout`+`stderr`），此时只发 `Command` 事件、不发
+  `CommandDone`；
+- `WriteOp::Tag { name, annotate, target, message_file }` → 轻量
+  `tag <name> [<target>]`；附注 `tag -a <name> -F <message_file> [<target>]`
+  （`message_file` 必须存在且含非空白内容，否则 spawn 前 `Precondition`，绝不打开编辑器；
+  轻量 tag 携带 `message_file` 同样拒绝）；
+- `plan` 返回与 `run` 一致的 argv（纯函数，不校验名称/消息；`Tag` 的无效组合在 `run` 里
+  于 spawn 前拒绝且不发事件）。
 
 ## 提交硬性不变量
 
@@ -365,6 +431,111 @@ Merge/Rebase 枚举（本任务不改 `crates/git-engine`），因此 merge/reba
   / `commit-msg`（钩子拒绝映射 `HookRejected`）；`git rebase` 内部按 git 自身设计
   不运行 `pre-commit` / `commit-msg`，本 crate 也不额外传 `--no-verify`。
 
+## stash / tag 行为
+
+### stash
+
+- **push argv**：`git -C <repo> stash push [-u] [-m <message>] [-- <paths...>]`；
+  `message` 为 `None` 时不传 `-m`，由 git 生成默认 `WIP on <branch>: <oid> <subject>`
+  消息；`Some(msg)` 时传单个 `-m <msg>` argv 元素（消息不能为空/全空白或含 NUL，
+  否则 spawn 前 `Precondition`）。`paths` 非空时每个 path 是 `--` 之后的独立 argv
+  元素（空串/NUL 在 spawn 前拒绝）；实测只 stash 匹配路径的改动，其它路径改动保留。
+- **无改动 no-op**：`stash push` 在无本地改动（或指定 pathspec 无改动、或仅有
+  untracked 但未传 `-u`）时 git 退出 0、输出 `No local changes to save` 且不创建
+  stash；本 crate 对比操作前后的 `git stash list`（长度与 top oid），返回
+  `StashPushResult::NoChanges { stdout }`，`refs/stash` 不产生。`-u` 同时收纳
+  未跟踪文件（stash 的第三父提交，可用 `stash@{0}^3` 查看）。
+- **创建回读**：创建成功时按创建后的 `git stash list` 读回 top 项，返回
+  `StashPushOutcome { stash_ref, oid, message, timestamp, stdout }`；`message` 是
+  reflog subject（命名 stash 在 git 中显示为 `On <branch>: <msg>`；git 自身会把
+  消息里的换行折叠为空格），`timestamp` 是 stash 提交的 committer Unix 秒。
+- **list 解析**：`git -C <repo> stash list --format=%H%x00%gd%x00%ct%x00%gs`，
+  以 NUL 分隔字段解析为 `StashEntry { stash_ref, index, oid, message, timestamp }`，
+  按 git 输出顺序（`stash@{0}` 最新）。空列表返回空 `Vec`；字段数/引用格式/时间
+  非法返回 `Failed { Other }` 解析错误，不静默跳过。
+- **apply / pop**：`stash_ref` 缺省 `stash@{0}`（显式写入 argv）；空/全空白、前导
+  `-`、含 NUL 在 spawn 前拒绝（`Failed { Precondition }`）；先用
+  `git rev-parse --verify <ref>^{commit}` 解析目标，缺失返回
+  `StashError::NotFound` → `Precondition`（不执行变更命令，trait 路径无事件）。
+  - 成功：`StashApplyResult::Applied(StashApplyOutcome)`；`apply` 不删 stash
+    （`stash_preserved = true`），`pop` 成功后 drop（`stash_preserved = false`）；
+    `stash_preserved` 用操作后 `git stash list` 实际核对而非硬编码。
+  - 冲突：命令失败后调用 `conflict::list_conflicts`；非空即返回
+    `StashApplyResult::Conflict(StashConflict)`，含冲突路径与 stage 1/2/3 OID、
+    `state`（`conflict::detect_conflict_state`；stash 冲突不写 `MERGE_HEAD` 等标记，
+    通常为 `None`）、`stash_preserved`（实测 `pop` 冲突后仍为 `true`，stash 保留在
+    list 中且 oid 不变）、`exit_code`（通常 `Some(1)`）。实测 Git for Windows 2.55
+    把 `CONFLICT`、`The stash entry is kept ...` 写到 **stdout**，stderr 可能为空；
+    `WriteOp::StashPop` 的 `WriteError.stderr` 字段保存两路合并输出。
+  - 非冲突失败：`list_conflicts` 为空（如工作区本地改动会被覆盖：
+    `Your local changes ... would be overwritten`）→ `Failed { Precondition }`，
+    保留 git stderr 与原始 stash，不误报 `Conflict`；`index.lock` 等映射
+    `LockConflict`（`lock_conflict = true`）。
+  - 未解决冲突后仍可显式 `stash_drop` 删除保留的 stash。
+- **drop**：`git -C <repo> stash drop <stash_ref>`；同样预解析目标，缺失返回
+  `NotFound` → `Precondition`；成功返回 `StashDropOutcome { stash_ref, oid, stdout }`。
+- **错误模型**：`StashError::NotFound { stash_ref, stderr }` → `Precondition`；
+  `StashError::Failed { error }` 按内部 `WriteError.kind` 映射（spawn 前参数校验 /
+  git 前置条件 → `Precondition`，锁 → `LockConflict`，spawn 失败 → `Spawn`，读回
+  或其它 → `Other`）。`From<StashError> for WriteError` 的 context 为 `stash` 等。
+- **安全**：argv 数组无 shell 拼接；`stash_ref`、message、path 均直接作为独立
+  argv；永不传 `--force`；子进程固定 `GIT_TERMINAL_PROMPT=0` / `GIT_EDITOR=true`。
+  只读列表/解析使用 `GIT_OPTIONAL_LOCKS=0`。
+- **未提供**：`stash show`/详情视图、`stash clear`、`stash branch`、`--patch` /
+  `--staged` / `--all` 选项留给后续 issue；UI 列表与详情视图不在本 crate。
+
+### tag
+
+- **create argv**：轻量 `git -C <repo> tag <name> [<target>]`；附注
+  `git -C <repo> tag -a <name> -m <message> [<target>]`（显式 API）或
+  `git -C <repo> tag -a <name> -F <message_file> [<target>]`（`WriteOp::Tag`）。
+  消息作为单个 argv 元素传入（支持多行与 `$()`/反引号字面量，不经 shell）；实测
+  git 在对象中为消息补一个结尾换行。`tag` 消息空/全空白、NUL、轻量带消息、
+  `WriteOp::Tag` 缺 `message_file` 或文件不可读/为空均在 spawn 前拒绝
+  （`EmptyMessage` / `Failed { Precondition }`），绝不打开编辑器。
+- **名称校验**：空名、前导 `-`、NUL/换行在 spawn 前拒绝；其余先用
+  `git check-ref-format refs/tags/<name>` 预检（退出码 1 → `TagError::InvalidName`
+  → `Precondition`，locale 无关；其它非零且带输出视为命令失败），再由 `git tag`
+  兜底校验（stderr `not a valid tag name` 也映射 `InvalidName`）。非法名不创建 tag、
+  不发事件。`target: Option<Oid>` 指向不存在的对象时轻量/附注均被 git 拒绝
+  （`nonexistent object` / `bad object type` 等映射 `Failed { Precondition }`）。
+- **已存在**：git stderr `already exists` → `TagError::AlreadyExists { name, stderr }`
+  → `Precondition`；绝不覆盖、永不 force，已有 tag 保持不变。
+- **创建回读**：成功后 `git rev-parse --verify refs/tags/<name>` 读回 `oid`；附注
+  tag 另外 `git rev-parse --verify refs/tags/<name>^{}` 读回 peeled 目标；读回失败
+  返回 `Failed { Other }` 并说明 tag 可能已创建，不静默吞掉。
+- **delete_tag**：`git -C <repo> tag -d <name>`；名称预检同上；不存在的 tag
+  （stderr `tag '<name>' not found`）→ `TagError::NotFound` → `Precondition`；
+  stdout 保留 git 的 `Deleted tag '<name>' (was <short-oid>)`；锁冲突 →
+  `Failed { LockConflict }`。
+- **push_tag**：`git -C <repo> push <remote> <name>`（显式调用；remote 与 tag 名
+  为空/前导 `-`/含 NUL 在 spawn 前拒绝）。argv 永不含 `--force` / `-f` /
+  `--force-with-lease` / `+`；远端已有同名 tag 指向不同对象时被 git 拒绝并映射
+  `Failed { Remote }`，远端引用保持不变（测试实测）。本地 tag 不存在
+  （`src refspec ... does not match any`）→ `NotFound` → `Precondition`；未知
+  remote / 网络 / 远端拒绝 → `Failed { Remote }`；锁冲突 → `LockConflict`。
+  子进程固定 `GIT_TERMINAL_PROMPT=0`。
+- **delete_remote_tag**：显式 `git -C <repo> push <remote> --delete refs/tags/<name>`；
+  同样校验 remote 与 tag 名、永不 force；远端不存在该 tag 时 git 仅打印 warning
+  并退出 0，本 API 按幂等成功返回；本地 tag 不受影响；失败按 lock / Precondition /
+  Remote 映射。
+- **list_tags**：`git -C <repo> for-each-ref --sort=refname --format=... refs/tags`，
+  NUL 分隔字段解析为 `TagEntry { name, refname, oid, object_type, annotated,
+  peeled_oid, tagger_name, tagger_email, tagger_time }`：
+  - 轻量 tag：`object_type = "commit"`、`annotated = false`、`peeled_oid = None`、
+    tagger 字段均为 `None`、`oid` 即目标提交；
+  - 附注 tag：`object_type = "tag"`、`annotated = true`、`peeled_oid = Some(<目标>)`、
+    `tagger_name` / `tagger_email`（去掉尖括号）/ `tagger_time`（Unix 秒，来自
+    `%(taggerdate:unix)`）；
+  - 不包含 tag 消息正文；按 refname 排序；`TagEntry::target_oid()` 对附注取
+    `peeled_oid`，对轻量取 `oid`。
+- **错误模型**：`TagError::{AlreadyExists, InvalidName, NotFound, EmptyMessage}` 均
+  映射 `Precondition`；`Failed { error }` 保留内部 `WriteError.kind`（`LockConflict`
+  / `Remote` / `Precondition` / `Spawn` / `Other`）。`From<TagError> for WriteError`
+  供 trait 路径映射。
+- **未提供**：签名 tag（GPG/SSH）、tag 重命名、tag 消息编辑（`-e`）、tag 详情视图
+  与 UI 列表留给后续 issue；`WriteOp::Tag` 写入使用 `-F`，显式 API 使用 `-m`。
+
 ## 钩子 / 模板实测固化（真实 git fixture 仓库，不 mock）
 
 实测环境：Windows，`git version 2.55.0.windows.3`，`rustc 1.101.0`。以下行为均由
@@ -429,7 +600,7 @@ Merge/Rebase 枚举（本任务不改 `crates/git-engine`），因此 merge/reba
   不变、草稿保留）、静默拒绝 trace2 识别、`pre-commit` 拒绝与默认运行；
   `commit.template` 在 `-F` / `-m` 下被忽略，仅编辑器路径生效；不调用编辑器与环境
   注入、临时文件清理；所有 flag 组合 argv 永不含 `--no-verify` / `-m` / `--message`；
-  剩余 `WriteOp`（Stage/Unstage/Stash/StashPop/Tag）返回明确「not implemented」。
+  剩余 `WriteOp`（Stage/Unstage）返回明确「not implemented」。
 - `crates/git-write/tests/branch_e2e.rs`（10 项）：
   - 从 commit oid 与真实 bare 远端 `origin/remote-feature` tip 创建分支，并 checkout
     后者创建的本地分支；`WriteOp::CreateBranch` 的 `plan` / 事件 / 结果一致；
@@ -452,8 +623,9 @@ Merge/Rebase 枚举（本任务不改 `crates/git-engine`），因此 merge/reba
   - argv 精确断言：所有 `WriteOp` plan、直接 API 的 rename / detached / remote delete
     argv；全部不含 `--force` / `-f` / `--no-verify` / `+` refspec；含分号的非法名称
     保持单个 argv 元素且实际执行不产生 shell 文件。
-- `crates/git-write/src/{branch.rs,git.rs}` 共 7 项单元测试：worktree porcelain 解析、
-  `BranchStart` argv 格式化、trace2 钩子解析、commit object 消息提取等。
+- `crates/git-write/src/{branch.rs,git.rs,stash.rs,tag.rs}` 共 13 项单元测试：
+  worktree porcelain 解析、`BranchStart` argv 格式化、trace2 钩子解析、commit
+  object 消息提取、stash list / tag for-each-ref 输出解析（含空列表与畸形字段拒绝）等。
 - `crates/git-write/tests/merge_rebase_e2e.rs`（17 项）：
   - merge：快进（`FastForward`、单父、文件内容）、`--no-ff` 即使可快进也创建
     merge commit（双父、`core.editor=false` 证明不启动编辑器）、历史分叉默认 merge
@@ -494,6 +666,48 @@ Merge/Rebase 枚举（本任务不改 `crates/git-engine`），因此 merge/reba
   - todo 校验：空列表、首项 squash/fixup、reword 空/全空白/含 NUL、重复 oid、空
     base → `InvalidTodo` / `Precondition`，不改变仓库且不遗留状态目录；
   - 脏工作区拒绝 interactive rebase 且不遗留状态目录。
+- `crates/git-write/tests/stash_e2e.rs`（12 项）：
+  - `stash_push` 命名创建 + `stash_list` 字段（ref / index / oid / message / timestamp）；
+  - 默认 `WIP on main: ...` 消息、`-u` 收纳 untracked（含 `stash@{0}^3` 第三父提交验证）、
+    不传 `-u` 仅 untracked 不创建；无本地改动 / 指定 pathspec 无改动 → `NoChanges`
+    （stdout `No local changes to save`，`refs/stash` 不存在）；`paths` 只 stash 匹配路径；
+  - 多 stash 顺序、ref/index/message/time 与 `git rev-parse stash@{n}` 一致；
+  - `stash_apply` 保留 stash、`stash_pop` 成功 drop、显式 `stash@{1}` 与缺省 `stash@{0}`、
+    空列表 `NotFound`；`stash_apply` 脏工作区被覆盖失败 → `Precondition` 且 stash 保留、
+    无冲突条目；
+  - `stash_pop` 冲突：stash 仍在 list（oid 不变）、`stash_preserved=true`、冲突文件/三 stage
+    OID、`ls-files -u` 3 行、`UU a.txt` 与工作区冲突标记、`state=None`、`exit_code=Some(1)`、
+    输出含 `CONFLICT` / `stash entry is kept`；`stash_apply` 冲突同样保留 stash；冲突后
+    drop 仍成功；
+  - 缺失/非法 stash_ref（空、前导 `-`、NUL）与空消息/空 path 映射 `Precondition`；
+    `index.lock` → `LockConflict`；drop 返回 oid 且列表清空；
+  - `WriteOp::Stash` / `WriteOp::StashPop` 的 plan 精确 argv、`Command`/`CommandDone`
+    事件、无改动 no-op、缺省 ref 显式 `stash@{0}`、冲突映射
+    `WriteErrorKind::Conflict`（消息含 `stash preserved` 与路径）且只发 `Command` 事件、
+    缺失 ref 无事件；argv 永不含 force / `--no-verify` / `+` / shell 拼接。
+- `crates/git-write/tests/tag_e2e.rs`（6 项）：
+  - 轻量 tag（默认 HEAD 与指定 target commit）、附注 tag（指定 target、单行消息、多行 +
+    `$()`/反引号字面量不产生 shell 文件）；tag 对象类型 `commit`/`tag`、`peeled` 目标、
+    `cat-file tag` 消息正文与尾部换行；
+  - 已存在 tag → `TagError::AlreadyExists`（`Precondition`，原 tag 不变）；非法名
+    （空 / 前导 `-` / 空格 / `..` / `.lock` / `@{}` / 含 `;`）→ `InvalidName` 且不建 tag；
+    附注空/全空白/换行/None 消息 → `EmptyMessage`；轻量带消息、NUL 消息、不存在的 target
+    对象 → `Failed { Precondition }`；删除不存在 tag → `NotFound`（stderr 含 `not found`）；
+    删除存在 tag 输出 `Deleted tag` 且 ref 消失；
+  - `list_tags`：空列表、轻量/附注字段、`annotated`、`peeled_oid`、tagger 姓名/邮箱
+    （去尖括号）/时间与 `for-each-ref %(taggerdate:unix)` 一致、按 refname 排序；
+  - 真实 bare 远端：`push_tag` 推送附注/轻量 tag 后远端 ref 与 peeled 正确；push 不存在的
+    本地 tag → `NotFound`；未知 remote → `Remote`；远端已有同名 tag 指向不同对象时拒绝
+    覆盖（`Remote`）且远端保持不变（证明永不 force）；`delete_remote_tag` 删除远端 tag
+    不改本地 tag、远端已无该 tag 时幂等成功；
+  - `WriteOp::Tag` 轻量/附注（`-F <message_file>`）plan 精确 argv、`Command`/`CommandDone`
+    事件、消息正文、调用方消息文件不删除；轻量带 `message_file`、附注缺/空白/不存在
+    `message_file` 均 spawn 前 `Precondition` 且无事件；重复 tag 经 trait 映射
+    `Precondition`（只发 `Command`）、非法名无事件；
+  - argv 精确断言：所有 create/delete/push/delete_remote argv、`refs/tags/<name>` 单元素、
+    多行消息单元素、消息/路径含空格单元素、含分号 tag 名单元素且不产生 shell 文件；
+    全部不含 `--force` / `--force-with-lease` / `--no-verify` / `+` / shell 调用；
+    remote 前导 `-` 预检拒绝。
 
 验证命令（本机 Windows，结果见 PR 描述）：
 
@@ -543,3 +757,23 @@ cargo build --release -p git-write
   issue，未改动。
 - 交互式 rebase 拖拽排序 UI（`crates/ui-workbench`）与 merge/rebase 入口 UI 按任务范围
   拆分到后续 UI issue，未改动 `crates/ui-workbench` / `crates/github`。
+- issue #28 stash/tag 本机（Windows，rustc 1.101.0，git 2.55.0.windows.3）真机测试全绿；
+  未在 Unix 真机人工验证，Linux/macOS 由 CI workspace 测试在真实 git 临时仓库上覆盖
+  （结果以 PR checks 为准）。`stash list` / `for-each-ref` 的 NUL 分隔格式在 GNU git
+  旧版本上的行为未单独验证；未验证非英文 locale 下 stash 前置条件与 tag
+  `AlreadyExists`/`NotFound`/远端推送的英文 stderr 关键字（`InvalidName` 由
+  `check-ref-format` 退出码判定，不依赖英文；stash `NotFound` 由 `rev-parse` 退出码判定）。
+- stash 未验证：untracked 文件冲突（stash 含未跟踪文件而工作区已有同名不同内容文件）的
+  apply/pop 行为与错误映射；`-u` 与 `-- <paths>` 组合的所有边界；`stash pop` 冲突后
+  `stash_ref` 非 `stash@{0}`（如 `stash@{2}`）的保留判定（按 oid 核对，逻辑同样适用但未
+  单独测试）；`stash_show`/详情、`stash clear`、`--patch` / `--staged` / `--all` 未实现
+  （见上）。`stash push -m` 多行消息会被 git 自行折叠为空格（仅探针观察，未作断言）。
+- tag 未验证：GPG/SSH 签名 tag（`tag.gpgsign` 配置与 `-s`/`-u` 不在本 crate 范围，未实测
+  git 配置交互）；`push_tag` 使用裸 `<name>` refspec（按任务要求），当本地分支与 tag
+  同名时 git 的解析行为未测（`delete_remote_tag` 显式使用 `refs/tags/<name>`）；
+  HTTPS/SSH 真实远端推送/删除与凭据助手交互、远端服务端 tag 保护/pre-receive 钩子拒绝
+  仅通过本地 bare 远端实测，未验证网络远端；非英文 locale 下 `AlreadyExists`/
+  `NotFound`/远端失败可能退化为通用 `Failed`（保留原始 stderr，不会误覆盖/误 force）；
+  `list_tags` 不返回 tag 消息正文，嵌套附注 tag 的 `peeled_oid` 未单独验证。
+- stash/tag 的列表与详情视图 UI 按任务范围拆分到后续 UI issue，未改动
+  `crates/ui-workbench` / `crates/github`。

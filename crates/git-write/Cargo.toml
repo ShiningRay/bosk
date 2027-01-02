@@ -1,9 +1,9 @@
-# Bosk 提交 / Amend、分支管理与 merge/rebase 写路径执行器
-# （docs/plan.md §7 Phase 2 / §10.7，issue #24 / #25 / #26 核心部分）。
+# Bosk 提交 / Amend、分支管理、merge/rebase 与 stash/tag 写路径执行器
+# （docs/plan.md §7 Phase 2 / §10.7，issue #24 / #25 / #26 / #28 核心部分）。
 # 只依赖 workspace 内 git-engine 与 conflict；零新增第三方依赖。
 [package]
 name = "git-write"
-description = "Bosk git CLI write executor for commit/amend, branch/checkout, merge and rebase (including interactive todo rebase) with dirty and in-progress protection"
+description = "Bosk git CLI write executor for commit/amend, branch/checkout, merge/rebase (including interactive todo rebase), stash and tag with dirty and in-progress protection"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

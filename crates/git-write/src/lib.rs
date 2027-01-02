@@ -1,8 +1,9 @@
-//! # git-write — Bosk 提交 / Amend、分支与 merge / rebase 写路径执行器（核心 crate）
+//! # git-write — Bosk 提交 / Amend、分支、merge / rebase 与 stash / tag 写路径执行器（核心 crate）
 //!
 //! 对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、issue #24 与
-//! issue #25 / #26 的核心部分。提交面板、分支菜单与交互式 rebase 拖拽排序 UI
-//! 拆为后续独立 issue；本 crate 不含 UI、不 mock git。
+//! issue #25 / #26 / #28 的核心部分。提交面板、分支菜单、交互式 rebase 拖拽
+//! 排序以及 stash/tag 列表与详情视图 UI 拆为后续独立 issue；本 crate 不含
+//! UI、不 mock git。
 //!
 //! ## 能力
 //! - [`GitCliWriteEngine`] 实现 [`git_engine::GitWriteEngine`] 的 `Commit`、
@@ -36,6 +37,23 @@
 //!   （merge 可 `allow_dirty`，rebase 一般不推荐且 git 自身仍拒绝跟踪文件改动）；
 //! - merge / rebase 永不传 `--force` / `--no-verify`，revision 以单个 argv 元素
 //!   传递，前导 `-` 等在 spawn 前拒绝；
+//! - stash（issue #28）：[`GitCliWriteEngine::stash_push`]（`-u` / `-m` /
+//!   `-- <paths>`，无改动返回 [`StashPushResult::NoChanges`]，创建时返回新
+//!   stash 的 ref/oid/message/timestamp）、[`GitCliWriteEngine::stash_list`]、
+//!   [`GitCliWriteEngine::stash_apply`] / [`GitCliWriteEngine::stash_pop`] /
+//!   [`GitCliWriteEngine::stash_drop`]；`stash pop`/`apply` 冲突时 stash 保留
+//!   不丢，返回 [`StashApplyResult::Conflict`]（`conflict` crate 的
+//!   `list_conflicts` / `detect_conflict_state` 提供冲突文件，`stash_preserved`
+//!   经冲突后的 `git stash list` 实际核对）；
+//! - tag（issue #28）：[`GitCliWriteEngine::create_tag`]（轻量
+//!   `git tag <name> [<target>]` / 附注 `git tag -a <name> -m <message>
+//!   [<target>]`，`WriteOp::Tag` 走 `-F <message_file>`）、
+//!   [`GitCliWriteEngine::delete_tag`]、[`GitCliWriteEngine::push_tag`]
+//!   （显式 `git push <remote> <name>`，绝不 force）、
+//!   [`GitCliWriteEngine::delete_remote_tag`]（显式
+//!   `git push <remote> --delete refs/tags/<name>`）与
+//!   [`GitCliWriteEngine::list_tags`]（`git for-each-ref refs/tags`，含轻量/
+//!   附注、tagger 姓名/邮箱/时间与 peeled oid）；
 //! - 绝不自动传 `--no-verify`；子进程环境固定 `GIT_TERMINAL_PROMPT=0`、
 //!   `GIT_EDITOR=true`，argv 带 `-c core.editor=true`，不调用编辑器、不挂起。
 //!
@@ -49,7 +67,7 @@
 //! - amend 保留作者，替换提交对象（新 oid），同样触发 prepare-commit-msg / commit-msg。
 //!
 //! ## 不在本 crate 范围
-//! 其它 `WriteOp`（stage/stash/tag 等）由后续 issue 实现；本 crate 的
+//! 其余 `WriteOp`（Stage/Unstage）由后续 issue 实现；本 crate 的
 //! `GitWriteEngine::run` 对它们返回明确的「not implemented」错误，`plan` 返回空序列。
 //! `WriteOp` 没有 Merge/Rebase 变体（`crates/git-engine` 不在本任务范围），merge/rebase
 //! 仅通过 [`GitCliWriteEngine`] 显式 API 使用；交互式 rebase 的 `TodoItem` 动作限于
@@ -61,11 +79,18 @@ mod engine;
 mod error;
 mod git;
 mod merge_rebase;
+mod stash;
+mod tag;
 
 pub use branch::{BranchOpOptions, BranchStart, CheckoutOutcome};
 pub use engine::{CommitOutcome, CommitRequest, GitCliWriteEngine};
-pub use error::{BranchError, CommitError, MergeRebaseError};
+pub use error::{BranchError, CommitError, MergeRebaseError, StashError, TagError};
 pub use merge_rebase::{
     AbortOutcome, ConflictInfo, MergeOptions, MergeResult, MergeStatus, MergeStrategy,
     MergeSuccess, RebaseOptions, RebaseResult, RebaseSuccess, TodoItem,
 };
+pub use stash::{
+    DEFAULT_STASH_REF, StashApplyOutcome, StashApplyResult, StashConflict, StashDropOutcome,
+    StashEntry, StashPushOptions, StashPushOutcome, StashPushResult,
+};
+pub use tag::{CreateTagRequest, TagDeleteOutcome, TagEntry, TagOutcome};

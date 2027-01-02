@@ -474,3 +474,180 @@ impl fmt::Display for MergeRebaseError {
 }
 
 impl std::error::Error for MergeRebaseError {}
+
+/// stash 操作失败。
+///
+/// 注意：`stash push` 无本地改动是正常结果（[`crate::StashPushResult::NoChanges`]），
+/// `stash apply` / `stash pop` 冲突是正常结果（[`crate::StashApplyResult::Conflict`]），
+/// 都不属于本错误类型。这里只表示参数校验失败或 git 命令失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StashError {
+    /// 指定的 stash 引用不存在或无法解析为 stash 提交（例如仓库没有 stash 时的
+    /// 默认 `stash@{0}`、越界的 `stash@{9}`、已被 pop/drop 的项）。映射
+    /// [`WriteErrorKind::Precondition`]。
+    NotFound { stash_ref: String, stderr: String },
+    /// 参数校验失败（空/前导 `-`/含 NUL 的引用或消息等）或 git 命令失败，
+    /// 已映射到 [`WriteErrorKind`]（锁冲突、前置条件、spawn、其它）。
+    Failed { error: Box<WriteError> },
+}
+
+impl StashError {
+    /// 映射后的错误类别；[`StashError::NotFound`] 恒为
+    /// [`WriteErrorKind::Precondition`]。
+    pub fn kind(&self) -> WriteErrorKind {
+        match self {
+            Self::NotFound { .. } => WriteErrorKind::Precondition,
+            Self::Failed { error } => error.kind,
+        }
+    }
+
+    /// 以拥有所有权的形式取得映射后的 [`WriteError`]。
+    pub fn to_write_error(&self) -> WriteError {
+        self.clone().into()
+    }
+}
+
+impl From<StashError> for WriteError {
+    fn from(err: StashError) -> Self {
+        match err {
+            StashError::NotFound { stash_ref, stderr } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context: "stash",
+                message: format!(
+                    "stash reference '{stash_ref}' not found or not a valid stash commit"
+                ),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr,
+            },
+            StashError::Failed { error } => *error,
+        }
+    }
+}
+
+impl fmt::Display for StashError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound { stash_ref, .. } => {
+                write!(f, "stash reference '{stash_ref}' not found or invalid")
+            }
+            Self::Failed { error } => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for StashError {}
+
+/// tag 操作失败（创建 / 删除 / 推送 / 删除远端 tag）。
+///
+/// 前四种显式变体均为前置条件类错误，映射 [`WriteErrorKind::Precondition`]；
+/// 锁冲突、远端失败、spawn 失败等保留在 [`TagError::Failed`] 的
+/// [`WriteError`] 中。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagError {
+    /// 同名 tag 已存在（git 拒绝覆盖；永不使用 `--force`）。
+    AlreadyExists { name: String, stderr: String },
+    /// tag 名不合法（空、前导 `-`、含 NUL、`git check-ref-format` 拒绝或 git
+    /// 报 `not a valid tag name`）。
+    InvalidName {
+        name: String,
+        reason: String,
+        stderr: String,
+    },
+    /// 本地或远端 tag 不存在（删除不存在的本地 tag、推送不存在的本地 tag 等）。
+    NotFound { name: String, stderr: String },
+    /// 附注 tag 缺少非空消息（`create_tag` 的 `message` 为 `None`/空/全空白，
+    /// 或 `WriteOp::Tag` 的 `message_file` 缺失/为空文件）。本 crate 永不打开编辑器。
+    EmptyMessage { name: String },
+    /// 其它失败（锁冲突、远端/网络失败、无效 target、spawn 失败等），已映射
+    /// [`WriteErrorKind`]。
+    Failed { error: Box<WriteError> },
+}
+
+impl TagError {
+    /// 映射后的错误类别；前四种显式变体恒为
+    /// [`WriteErrorKind::Precondition`]。
+    pub fn kind(&self) -> WriteErrorKind {
+        match self {
+            Self::AlreadyExists { .. }
+            | Self::InvalidName { .. }
+            | Self::NotFound { .. }
+            | Self::EmptyMessage { .. } => WriteErrorKind::Precondition,
+            Self::Failed { error } => error.kind,
+        }
+    }
+
+    /// 以拥有所有权的形式取得映射后的 [`WriteError`]。
+    pub fn to_write_error(&self) -> WriteError {
+        self.clone().into()
+    }
+}
+
+impl From<TagError> for WriteError {
+    fn from(err: TagError) -> Self {
+        match err {
+            TagError::AlreadyExists { name, stderr } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context: "tag create",
+                message: format!("tag '{name}' already exists"),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr,
+            },
+            TagError::InvalidName {
+                name,
+                reason,
+                stderr,
+            } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context: "tag",
+                message: format!("invalid tag name '{name}': {reason}"),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr,
+            },
+            TagError::NotFound { name, stderr } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context: "tag",
+                message: format!("tag '{name}' not found"),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr,
+            },
+            TagError::EmptyMessage { name } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context: "tag create",
+                message: format!(
+                    "annotated tag '{name}' requires a non-empty message (no editor is opened)"
+                ),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            },
+            TagError::Failed { error } => *error,
+        }
+    }
+}
+
+impl fmt::Display for TagError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyExists { name, .. } => write!(f, "tag '{name}' already exists"),
+            Self::InvalidName { name, reason, .. } => {
+                write!(f, "invalid tag name '{name}': {reason}")
+            }
+            Self::NotFound { name, .. } => write!(f, "tag '{name}' not found"),
+            Self::EmptyMessage { name } => {
+                write!(f, "annotated tag '{name}' requires a non-empty message")
+            }
+            Self::Failed { error } => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for TagError {}
