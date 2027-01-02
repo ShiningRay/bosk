@@ -65,6 +65,7 @@ fn version_json_40_shape_relative_url_and_up_to_date() {
     let u = match outcome {
         CheckOutcome::UpdateAvailable(u) => u,
         CheckOutcome::UpToDate => panic!("expected UpdateAvailable"),
+        other => panic!("expected UpdateAvailable, got {other:?}"),
     };
     assert_eq!(u.current, env!("CARGO_PKG_VERSION"));
     assert_eq!(u.latest, "0.2.0");
@@ -173,6 +174,7 @@ fn github_releases_channel_filter_and_sha_sources() {
     let u_stable = match u.check().unwrap() {
         CheckOutcome::UpdateAvailable(u) => u,
         CheckOutcome::UpToDate => panic!("expected stable update"),
+        other => panic!("expected stable update, got {other:?}"),
     };
     assert_eq!(u_stable.latest, "0.2.0");
     assert_eq!(u_stable.sha256, sha_020);
@@ -205,6 +207,7 @@ fn github_releases_channel_filter_and_sha_sources() {
             assert_eq!(u.channel, Channel::Beta);
         }
         CheckOutcome::UpToDate => panic!("beta should offer prerelease"),
+        other => panic!("beta should offer prerelease, got {other:?}"),
     }
     assert_eq!(server.count_path("/beta.zip"), 0);
     assert_eq!(server.count_path("/SHA256SUMS"), 1);
@@ -258,6 +261,7 @@ fn settings_json_update_keys_drive_channel_and_endpoint() {
             assert!(u.prerelease);
         }
         CheckOutcome::UpToDate => panic!("expected beta prerelease from settings channel=beta"),
+        other => panic!("expected beta prerelease, got {other:?}"),
     }
 
     // check 只写 updater-state.json，不改写 settings.json 或其他既有键。
@@ -416,6 +420,7 @@ fn multi_platform_artifacts_map_and_platform_selection() {
                 );
             }
             CheckOutcome::UpToDate => panic!("expected update for {plat}-{arch}"),
+            other => panic!("expected update for {plat}-{arch}, got {other:?}"),
         }
     }
 
@@ -550,6 +555,7 @@ fn http_errors_timeout_size_limit_insecure_and_token_scope() {
     let u_tok = match up_tok.check().unwrap() {
         CheckOutcome::UpdateAvailable(u) => u,
         CheckOutcome::UpToDate => panic!("expected update for token test"),
+        other => panic!("expected update for token test, got {other:?}"),
     };
     let dl = up_tok.download(&u_tok).unwrap();
     assert_eq!(dl.size, 3);

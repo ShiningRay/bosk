@@ -110,6 +110,29 @@ pub enum UpdaterError {
     InstallFailed(String),
     /// 回滚操作本身失败。
     RollbackFailed(String),
+    /// 当前安装未命中灰度发布（下载/安装阶段拒绝执行，不产生任何下载或文件改动）。
+    NotInRollout {
+        /// 未命中原因。
+        reason: String,
+        /// 安装 ID 分桶 `0..=99`。
+        bucket: u8,
+        /// 灰度比例 `0..=100`。
+        percentage: u8,
+    },
+    /// 目标版本处于版本冻结期（下载/安装阶段拒绝执行）。
+    UpdateFrozen {
+        /// 冻结原因。
+        reason: String,
+    },
+    /// 当前版本或目标版本已被撤回（yanked），拒绝继续下载/安装。
+    VersionYanked {
+        /// 被撤回的版本。
+        version: String,
+        /// manifest 推荐的 `rollback_to` 版本（若有）。
+        rollback_to: Option<String>,
+        /// 回滚/处理提示。
+        message: String,
+    },
     /// 操作被 `CancelToken` 取消。
     Cancelled,
     /// JSON 序列化/反序列化失败。
@@ -185,6 +208,29 @@ impl fmt::Display for UpdaterError {
             }
             Self::InstallFailed(msg) => write!(f, "安装失败：{msg}"),
             Self::RollbackFailed(msg) => write!(f, "回滚失败：{msg}"),
+            Self::NotInRollout {
+                reason,
+                bucket,
+                percentage,
+            } => write!(
+                f,
+                "未命中灰度发布（分桶 {bucket}，灰度比例 {percentage}%），拒绝下载/安装：{reason}"
+            ),
+            Self::UpdateFrozen { reason } => write!(f, "更新已被版本冻结阻止：{reason}"),
+            Self::VersionYanked {
+                version,
+                rollback_to,
+                message,
+            } => match rollback_to {
+                Some(target) => write!(
+                    f,
+                    "版本 {version} 已被撤回（yanked），拒绝继续使用；请回滚到 {target}：{message}"
+                ),
+                None => write!(
+                    f,
+                    "版本 {version} 已被撤回（yanked），拒绝继续使用：{message}"
+                ),
+            },
             Self::Cancelled => write!(f, "操作已取消"),
             Self::Json(e) => write!(f, "JSON 解析/序列化失败：{e}"),
             Self::SettingsSecretKey(k) => {

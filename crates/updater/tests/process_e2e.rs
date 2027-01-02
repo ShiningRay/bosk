@@ -314,6 +314,27 @@ fn e2e_cross_process_auto_rollback_recovers_and_relaunches_old_version() {
     let state = UpdaterState::load(&staging_dir.join("updater-state.json")).unwrap();
     let inst = state.last_install.unwrap();
     assert_eq!(inst.status, InstallStatus::RolledBack);
+    // 状态文件 update_history 记录尝试与自动回滚原因（健康检查退出码 42）。
+    assert!(
+        state
+            .update_history
+            .iter()
+            .any(|h| h.event == updater::UpdateHistoryEvent::Attempt),
+        "history must record install attempt: {:?}",
+        state.update_history
+    );
+    let rolled_back = state
+        .update_history
+        .iter()
+        .find(|h| h.event == updater::UpdateHistoryEvent::AutoRolledBack)
+        .expect("history must record auto rollback");
+    let reason = rolled_back.reason.clone().unwrap_or_default();
+    assert!(
+        reason.contains("健康检查失败") && reason.contains("42"),
+        "rollback reason must mention health check exit 42, got: {reason}"
+    );
+    assert_eq!(rolled_back.from_version.as_deref(), Some("0.1.0"));
+    assert_eq!(rolled_back.to_version.as_deref(), Some("0.2.0"));
     let report: ApplyReport =
         serde_json::from_str(&fs::read_to_string(inst.result_file.unwrap()).unwrap()).unwrap();
     assert_eq!(report.status, InstallStatus::RolledBack);

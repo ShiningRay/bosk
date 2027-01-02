@@ -48,6 +48,8 @@
 //!         let _ = handle;
 //!     }
 //!     CheckOutcome::UpToDate => { /* 提示已是最新 */ }
+//!     // NotInRollout / Frozen / RollbackRequired：按策略不下载不安装，可展示原因或回滚提示。
+//!     other => { let _ = other.reason(); }
 //! }
 //! ```
 
@@ -65,6 +67,7 @@ pub mod hash;
 mod http;
 pub mod manifest;
 pub mod procwait;
+pub mod rollout;
 pub mod schedule;
 pub mod signature;
 pub mod state;
@@ -87,9 +90,16 @@ pub use config::{
 pub use download::{DownloadedUpdate, SignatureStatus, download_update};
 pub use error::UpdaterError;
 pub use manifest::{CheckOutcome, UpdateAvailable, parse_manifest_value_for_check};
+pub use rollout::{
+    FreezePolicy, ManifestPolicy, NotInRollout, ROLLOUT_BUCKETS, RollbackAction, RollbackDirective,
+    RolloutPolicy, RolloutSummary, UpdateBlocked, VersionRange, rollout_bucket,
+};
 pub use schedule::{PeriodicUpdateChecker, UpdateEvent, outcome_into_result, schedule_check_once};
 pub use signature::{PublicKey, VerifiedSignatureInfo, verify_bytes, verify_file};
-pub use state::{DownloadRecord, InstallRecord, InstallStatus, STATE_FILE_NAME, UpdaterState};
+pub use state::{
+    DownloadRecord, InstallRecord, InstallStatus, STATE_FILE_NAME, UpdateHistoryEntry,
+    UpdateHistoryEvent, UpdaterState, generate_install_id, resolve_install_id,
+};
 
 use task_scheduler::{CancelToken, Priority, Scheduler, TaskHandle};
 
@@ -204,6 +214,7 @@ impl Updater {
                     st.latest_version = Some(latest);
                     st.notes = notes;
                     st.last_error = None;
+                    st.last_check_message = None;
                 });
             }
             Ok(CheckOutcome::UpToDate) => {
@@ -216,6 +227,69 @@ impl Updater {
                     st.latest_version = Some(cur);
                     st.notes = None;
                     st.last_error = None;
+                    st.last_check_message = None;
+                });
+            }
+            Ok(CheckOutcome::NotInRollout(n)) => {
+                let latest = n.latest.clone();
+                let reason = n.reason.clone();
+                let _ = UpdaterState::update_file(&state_file, |st| {
+                    st.channel = channel_str;
+                    st.last_check_at_unix = Some(now);
+                    st.last_check_result = Some("not_in_rollout".to_string());
+                    st.current_version = Some(current_str);
+                    st.latest_version = Some(latest);
+                    st.notes = None;
+                    st.last_error = None;
+                    st.last_check_message = Some(reason);
+                });
+            }
+            Ok(CheckOutcome::Frozen(b)) => {
+                let latest = b.latest.clone();
+                let reason = b.reason.clone();
+                let _ = UpdaterState::update_file(&state_file, |st| {
+                    st.channel = channel_str;
+                    st.last_check_at_unix = Some(now);
+                    st.last_check_result = Some("frozen".to_string());
+                    st.current_version = Some(current_str);
+                    if latest.is_some() {
+                        st.latest_version = latest;
+                    }
+                    st.notes = None;
+                    st.last_error = None;
+                    st.last_check_message = Some(reason);
+                });
+            }
+            Ok(CheckOutcome::RollbackRequired(d)) => {
+                let message = d.message.clone();
+                let reason = d.reason.clone();
+                let rollback_to = d.rollback_to.clone();
+                let backup_path = d.backup_path.clone();
+                let current_for_history = current_str.clone();
+                let _ = UpdaterState::update_file(&state_file, |st| {
+                    st.channel = channel_str;
+                    st.last_check_at_unix = Some(now);
+                    st.last_check_result = Some("rollback_required".to_string());
+                    st.current_version = Some(current_str);
+                    st.notes = None;
+                    st.last_error = None;
+                    st.last_check_message = Some(message.clone());
+                    let duplicate = st.update_history.last().is_some_and(|last| {
+                        last.event == state::UpdateHistoryEvent::RollbackRequested
+                            && last.from_version.as_deref() == Some(current_for_history.as_str())
+                            && last.reason.as_deref() == Some(reason.as_str())
+                    });
+                    if !duplicate {
+                        st.push_history(state::UpdateHistoryEntry {
+                            timestamp_unix: now,
+                            event: state::UpdateHistoryEvent::RollbackRequested,
+                            from_version: Some(current_for_history),
+                            to_version: rollback_to,
+                            backup_path,
+                            reason: Some(reason),
+                            message,
+                        });
+                    }
                 });
             }
             Err(e) => {
@@ -228,6 +302,7 @@ impl Updater {
                         Some(if is_cancel { "cancelled" } else { "error" }.to_string());
                     st.current_version = Some(current_str);
                     st.last_error = if is_cancel { None } else { Some(msg) };
+                    st.last_check_message = None;
                 });
             }
         }
@@ -254,8 +329,13 @@ impl Updater {
     pub fn check_and_download(&self) -> Result<Option<DownloadedUpdate>, UpdaterError> {
         match self.check()? {
             CheckOutcome::UpdateAvailable(u) => Ok(Some(self.download(&u)?)),
-            CheckOutcome::UpToDate => Ok(None),
+            _ => Ok(None),
         }
+    }
+
+    /// 生效的安装 ID（灰度稳定分桶依据）：显式配置优先，否则读取状态文件或首次生成并持久化。
+    pub fn install_id(&self) -> Result<String, UpdaterError> {
+        state::resolve_install_id(&self.config.state_file(), self.config.install_id.as_deref())
     }
 
     /// 准备安装：复核下载文件 SHA-256（防下载后被替换）→ 解压到 staging → 生成并落盘
@@ -283,8 +363,43 @@ impl Updater {
             return Err(UpdaterError::SignatureMissing);
         }
 
+        // 安装准备阶段复核灰度/冻结/撤版策略；未通过时不生成安装计划、不派生助手。
+        let install_id = match manifest::validate_update_gate(
+            &self.config,
+            manifest::UpdateGateInfo {
+                rollout: downloaded.rollout.as_ref(),
+                freeze_reason: downloaded.freeze_reason.as_deref(),
+                min_supported_version: downloaded.min_supported_version.as_deref(),
+                yanked_versions: &downloaded.yanked_versions,
+                rollback_to: downloaded.rollback_to.as_deref(),
+                latest: &downloaded.version,
+            },
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                let msg = format!("安装被更新策略拒绝：{err}");
+                let state_file = self.config.state_file();
+                let from = self.current_version();
+                let to = downloaded.version.clone();
+                let reason = err.to_string();
+                let _ = UpdaterState::update_file(&state_file, |st| {
+                    st.last_error = Some(msg.clone());
+                    st.push_history(state::UpdateHistoryEntry {
+                        timestamp_unix: state::now_unix_secs(),
+                        event: state::UpdateHistoryEvent::Failed,
+                        from_version: Some(from),
+                        to_version: Some(to),
+                        backup_path: None,
+                        reason: Some(reason),
+                        message: msg,
+                    });
+                });
+                return Err(err);
+            }
+        };
+
         let staging_dir = self.config.staging_dir();
-        let plan = apply::prepare_apply_plan(
+        let mut plan = apply::prepare_apply_plan(
             &downloaded.artifact_path,
             &downloaded.version,
             options,
@@ -292,6 +407,11 @@ impl Updater {
             &self.config.state_file(),
             self.config.max_extracted_bytes,
         )?;
+        plan.rollout = downloaded.rollout.clone();
+        plan.rollout_channel = Some(self.config.channel);
+        plan.rollout_install_id = Some(install_id);
+        plan.rollout_cohort = self.config.rollout_cohort.clone();
+        plan.rollout_current_version = Some(self.current_version());
         let plans_dir = staging_dir.join("plans");
         fs::create_dir_all(&plans_dir)?;
         let plan_path = plans_dir.join(format!(
@@ -308,6 +428,7 @@ impl Updater {
         let res_file = plan.result_file.clone();
         let plan_path_for_state = plan_path.clone();
         let _ = UpdaterState::update_file(&self.config.state_file(), |st| {
+            let from_version = prev.clone().or_else(|| st.current_version.clone());
             st.last_install = Some(InstallRecord {
                 target,
                 target_version,
@@ -319,6 +440,20 @@ impl Updater {
                     plan_path_for_state.display()
                 ),
                 result_file: Some(res_file),
+                previous_version: from_version.clone(),
+                reason: None,
+            });
+            st.push_history(state::UpdateHistoryEntry {
+                timestamp_unix: state::now_unix_secs(),
+                event: state::UpdateHistoryEvent::Attempt,
+                from_version,
+                to_version: Some(plan.target_version.clone()),
+                backup_path: Some(plan.backup_path.clone()),
+                reason: None,
+                message: format!(
+                    "安装计划已生成（{}），尚未替换正式目录",
+                    plan_path_for_state.display()
+                ),
             });
             if let Some(p) = prev {
                 st.current_version = Some(p);
@@ -428,6 +563,80 @@ impl Updater {
             restart_exe,
             restart_args,
             Some(&self.config.state_file()),
+        )
+    }
+
+    /// 从状态文件记录的旧版本备份自动回滚（`yanked_versions` 触发或手动调用），
+    /// 可选拉起恢复后的旧版本，并把回滚原因写入 `update_history`。
+    ///
+    /// 备份解析顺序：`last_install.backup_path` → `update_history` 中最近仍存在的备份；
+    /// 未找到可用备份时返回 [`UpdaterError::Preflight`]（提示手动回滚）。
+    pub fn rollback_to_previous(
+        &self,
+        target: &Path,
+        restart_exe: Option<&Path>,
+        restart_args: &[String],
+        reason: Option<&str>,
+    ) -> Result<ApplyReport, UpdaterError> {
+        let state_file = self.config.state_file();
+        let state = UpdaterState::load_lossy(&state_file);
+        let Some((backup_path, backup_version)) = rollout::find_rollback_backup(&state, None)
+        else {
+            return Err(UpdaterError::Preflight(
+                "状态文件中没有可用的旧版本备份，无法自动回滚；请手动重新安装安全版本或从已知备份恢复"
+                    .to_string(),
+            ));
+        };
+        apply::rollback_to_backup_with_reason(
+            &backup_path,
+            target,
+            restart_exe,
+            restart_args,
+            Some(&state_file),
+            reason,
+            backup_version.as_deref(),
+        )
+    }
+
+    /// 按检查返回的 [`RollbackDirective`] 执行回滚（当前版本被 yanked 时）：
+    /// 优先使用指令中的备份路径，其次回退到状态文件中的最近备份；重开旧进程并记录原因。
+    pub fn apply_rollback_directive(
+        &self,
+        directive: &RollbackDirective,
+        target: &Path,
+        restart_exe: Option<&Path>,
+        restart_args: &[String],
+    ) -> Result<ApplyReport, UpdaterError> {
+        let state_file = self.config.state_file();
+        let (backup_path, backup_version) =
+            match directive.backup_path.as_ref().filter(|p| p.exists()) {
+                Some(path) => (path.clone(), directive.backup_version.clone()),
+                None => {
+                    let state = UpdaterState::load_lossy(&state_file);
+                    match rollout::find_rollback_backup(&state, directive.rollback_to.as_deref()) {
+                        Some((path, version)) => {
+                            (path, directive.backup_version.clone().or(version))
+                        }
+                        None => {
+                            return Err(UpdaterError::Preflight(directive.message.clone()));
+                        }
+                    }
+                }
+            };
+        let reason = match &directive.rollback_to {
+            Some(target_version) => {
+                format!("{}（目标回退版本 {target_version}）", directive.reason)
+            }
+            None => directive.reason.clone(),
+        };
+        apply::rollback_to_backup_with_reason(
+            &backup_path,
+            target,
+            restart_exe,
+            restart_args,
+            Some(&state_file),
+            Some(&reason),
+            backup_version.as_deref(),
         )
     }
 

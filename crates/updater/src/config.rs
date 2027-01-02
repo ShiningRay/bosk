@@ -24,7 +24,9 @@
 //! - `update.auto_check`：是否允许定时自动检查（默认 `true`；只检查提示，绝不自动安装）；
 //! - `update.require_signature`：是否要求产物必须带有效签名（默认 `false`）；
 //! - `update.check_interval_hours`：定时检查间隔小时数（默认 `24`）；
-//! - `update.public_key`：可选 Ed25519 / minisign 公钥（公钥非机密，允许存 JSON）。
+//! - `update.public_key`：可选 Ed25519 / minisign 公钥（公钥非机密，允许存 JSON）；
+//! - `update.rollout_cohort`：可选灰度分组名（字符串或 null；用于匹配 manifest `rollout.cohorts`
+//!   白名单，不破坏既有六键，同样不触发 secret 守卫）。
 
 use std::{
     collections::BTreeMap,
@@ -71,6 +73,8 @@ pub mod keys {
     pub const UPDATE_CHECK_INTERVAL_HOURS: &str = "update.check_interval_hours";
     /// 更新验证公钥（公钥非机密）。
     pub const UPDATE_PUBLIC_KEY: &str = "update.public_key";
+    /// 可选灰度分组名（匹配 manifest `rollout.cohorts` 白名单）。
+    pub const UPDATE_ROLLOUT_COHORT: &str = "update.rollout_cohort";
 }
 
 /// 扁平设置层：key 路径（如 `update.channel`）→ JSON 值。
@@ -148,6 +152,8 @@ pub struct UpdaterSettings {
     pub check_interval_hours: u64,
     /// 验证公钥（可选）。
     pub public_key: Option<String>,
+    /// 可选灰度分组名（匹配 manifest `rollout.cohorts`）。
+    pub rollout_cohort: Option<String>,
 }
 
 impl Default for UpdaterSettings {
@@ -159,6 +165,7 @@ impl Default for UpdaterSettings {
             require_signature: false,
             check_interval_hours: 24,
             public_key: BUILTIN_UPDATE_PUBLIC_KEY.map(str::to_string),
+            rollout_cohort: None,
         }
     }
 }
@@ -220,6 +227,22 @@ impl UpdaterSettings {
                 }
             }
         }
+        if let Some(v) = layer.get(keys::UPDATE_ROLLOUT_COHORT) {
+            match v {
+                serde_json::Value::Null => s.rollout_cohort = None,
+                serde_json::Value::String(text) if text.trim().is_empty() => {
+                    s.rollout_cohort = None;
+                }
+                serde_json::Value::String(text) => {
+                    s.rollout_cohort = Some(text.trim().to_string());
+                }
+                _ => {
+                    return Err(UpdaterError::InvalidConfig(
+                        "update.rollout_cohort 必须是字符串或 null".to_string(),
+                    ));
+                }
+            }
+        }
         Ok(s)
     }
 
@@ -234,6 +257,7 @@ impl UpdaterSettings {
             keys::UPDATE_REQUIRE_SIGNATURE,
             keys::UPDATE_CHECK_INTERVAL_HOURS,
             keys::UPDATE_PUBLIC_KEY,
+            keys::UPDATE_ROLLOUT_COHORT,
         ] {
             if let Some(value) = layer.get(key) {
                 let mut probe = LayerMap::new();
@@ -285,6 +309,20 @@ impl UpdaterSettings {
             );
         } else {
             map.insert(keys::UPDATE_PUBLIC_KEY.to_string(), serde_json::Value::Null);
+        }
+        match &self.rollout_cohort {
+            Some(c) => {
+                map.insert(
+                    keys::UPDATE_ROLLOUT_COHORT.to_string(),
+                    serde_json::Value::String(c.clone()),
+                );
+            }
+            None => {
+                map.insert(
+                    keys::UPDATE_ROLLOUT_COHORT.to_string(),
+                    serde_json::Value::Null,
+                );
+            }
         }
         map
     }
@@ -350,7 +388,7 @@ pub fn set_update_setting_value(
     }
     // 先验证写入后的整层可解析（写入前校验值合法性，避免把坏配置落盘）。
     let mut layer = load_settings_layer(path)?;
-    if key == keys::UPDATE_PUBLIC_KEY && value.is_null() {
+    if (key == keys::UPDATE_PUBLIC_KEY || key == keys::UPDATE_ROLLOUT_COHORT) && value.is_null() {
         layer.remove(key);
     } else {
         layer.insert(key.to_string(), value);
@@ -401,7 +439,7 @@ pub fn save_settings_to_file(settings: &UpdaterSettings, path: &Path) -> Result<
     // 清掉旧的 update.* 扁平键再写当前值（保留非 update 键不动）。
     root.retain(|k, _| !k.starts_with("update."));
     for (k, v) in settings.to_layer_map() {
-        if k == keys::UPDATE_PUBLIC_KEY && v.is_null() {
+        if (k == keys::UPDATE_PUBLIC_KEY || k == keys::UPDATE_ROLLOUT_COHORT) && v.is_null() {
             root.remove(&k);
         } else {
             root.insert(k, v);
@@ -496,6 +534,10 @@ pub struct UpdaterConfig {
     pub bearer_token: Option<String>,
     /// 是否允许非回环明文 HTTP（默认 false；本机回环 `127.0.0.1` / `localhost` / `::1` 始终允许）。
     pub allow_insecure_http: bool,
+    /// 可选显式安装 ID 覆盖（用于测试/CLI `--install-id`；`None` 时读取状态文件或首次生成并持久化）。
+    pub install_id: Option<String>,
+    /// 可选灰度分组名（来自 `update.rollout_cohort` 或配置覆盖）。
+    pub rollout_cohort: Option<String>,
 }
 
 impl Default for UpdaterConfig {
@@ -529,6 +571,8 @@ impl fmt::Debug for UpdaterConfig {
                 &self.bearer_token.as_ref().map(|_| "<redacted>"),
             )
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("install_id", &self.install_id)
+            .field("rollout_cohort", &self.rollout_cohort)
             .finish()
     }
 }
@@ -556,6 +600,8 @@ impl UpdaterConfig {
             arch: None,
             bearer_token: None,
             allow_insecure_http: false,
+            install_id: None,
+            rollout_cohort: settings.rollout_cohort,
         }
     }
 
@@ -774,6 +820,7 @@ mod tests {
             keys::UPDATE_REQUIRE_SIGNATURE,
             keys::UPDATE_CHECK_INTERVAL_HOURS,
             keys::UPDATE_PUBLIC_KEY,
+            keys::UPDATE_ROLLOUT_COHORT,
         ] {
             assert!(!is_secret_key(k), "{k} must not be secret");
         }
@@ -815,16 +862,24 @@ mod tests {
             serde_json::json!(false),
         )
         .unwrap();
+        set_update_setting_value(
+            &settings_path,
+            keys::UPDATE_ROLLOUT_COHORT,
+            serde_json::json!("canary"),
+        )
+        .unwrap();
 
         let loaded = settings_from_file(&settings_path).unwrap();
         assert_eq!(loaded.channel, Channel::Beta);
         assert_eq!(loaded.endpoint, DEFAULT_ENDPOINT);
         assert!(!loaded.auto_check);
+        assert_eq!(loaded.rollout_cohort.as_deref(), Some("canary"));
 
         let raw: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(raw["general.auto_prune"], serde_json::json!(true));
         assert_eq!(raw["appearance.theme"], serde_json::json!("dark"));
+        assert_eq!(raw["update.rollout_cohort"], serde_json::json!("canary"));
 
         // 拒绝写 secret 键与非 update.* 键，且不落盘。
         assert!(matches!(
@@ -847,6 +902,39 @@ mod tests {
             ),
             Err(UpdaterError::InvalidChannel(_))
         ));
+        assert!(matches!(
+            set_update_setting_value(
+                &settings_path,
+                keys::UPDATE_ROLLOUT_COHORT,
+                serde_json::json!(123)
+            ),
+            Err(UpdaterError::InvalidConfig(_))
+        ));
+        // 置 null 等价于清除灰度分组，且不影响既有键。
+        set_update_setting_value(
+            &settings_path,
+            keys::UPDATE_ROLLOUT_COHORT,
+            serde_json::Value::Null,
+        )
+        .unwrap();
+        let loaded_cleared = settings_from_file(&settings_path).unwrap();
+        assert!(loaded_cleared.rollout_cohort.is_none());
+        let raw_after_clear: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(
+            raw_after_clear.get("update.rollout_cohort").is_none(),
+            "null rollout_cohort should be removed from settings.json"
+        );
+        assert_eq!(
+            raw_after_clear["general.auto_prune"],
+            serde_json::json!(true)
+        );
+        set_update_setting_value(
+            &settings_path,
+            keys::UPDATE_ROLLOUT_COHORT,
+            serde_json::json!("canary"),
+        )
+        .unwrap();
 
         // save_settings_to_file 不破坏其他键。
         let mut s = loaded;

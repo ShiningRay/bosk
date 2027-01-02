@@ -20,9 +20,12 @@ use crate::{
     config::UpdaterConfig,
     error::UpdaterError,
     manifest::{CheckOutcome, UpdateAvailable},
+    rollout::{NotInRollout, RollbackDirective, UpdateBlocked},
 };
 
 /// 定时更新检查投递给 UI 的事件。
+// 与 `CheckOutcome` 一致：保留未装箱载荷让调用方直接匹配字段；事件仅在 UI 侧短暂持有。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateEvent {
@@ -32,6 +35,12 @@ pub enum UpdateEvent {
     UpdateAvailable(UpdateAvailable),
     /// 已是最新版本。
     UpToDate,
+    /// 有新版本但未命中灰度发布（不下载不安装）。
+    NotInRollout(NotInRollout),
+    /// 有新版本但处于版本冻结期（不下载不安装）。
+    Frozen(UpdateBlocked),
+    /// 当前版本已被撤回（yanked），需回滚到旧版本备份/安全版本。
+    RollbackRequired(RollbackDirective),
     /// 检查失败（网络/超时/解析等错误消息）。
     CheckFailed(String),
 }
@@ -148,6 +157,11 @@ impl PeriodicUpdateChecker {
                                     UpdateEvent::UpdateAvailable(u)
                                 }
                                 Ok(CheckOutcome::UpToDate) => UpdateEvent::UpToDate,
+                                Ok(CheckOutcome::NotInRollout(n)) => UpdateEvent::NotInRollout(n),
+                                Ok(CheckOutcome::Frozen(b)) => UpdateEvent::Frozen(b),
+                                Ok(CheckOutcome::RollbackRequired(d)) => {
+                                    UpdateEvent::RollbackRequired(d)
+                                }
                                 Err(UpdaterError::Cancelled) => {
                                     if token_for_thread.is_cancelled() {
                                         break;

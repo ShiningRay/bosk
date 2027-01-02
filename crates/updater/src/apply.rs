@@ -26,9 +26,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    config::Channel,
     error::UpdaterError,
     fsutil::{atomic_write_json, copy_dir_contents, remove_path_any, sibling_temp_path},
-    state::{InstallRecord, InstallStatus, UpdaterState, now_unix_secs},
+    rollout::RolloutSummary,
+    state::{
+        InstallRecord, InstallStatus, UpdateHistoryEntry, UpdateHistoryEvent, UpdaterState,
+        now_unix_secs,
+    },
 };
 
 /// 安装计划 schema 版本。
@@ -153,6 +158,21 @@ pub struct ApplyPlan {
     pub target_version: String,
     /// 旧版本号。
     pub previous_version: Option<String>,
+    /// 灰度发布策略快照（若该更新受灰度门禁约束；apply 阶段据此复核，未命中则拒绝安装）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutSummary>,
+    /// 灰度决策所用通道。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_channel: Option<Channel>,
+    /// 灰度决策所用安装 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_install_id: Option<String>,
+    /// 灰度决策所用分组（`update.rollout_cohort`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_cohort: Option<String>,
+    /// 灰度决策所用当前版本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_current_version: Option<String>,
 }
 
 /// 更新助手执行结果（原子写入 `result_file`）。
@@ -466,6 +486,11 @@ pub fn prepare_apply_plan(
         keep_backup: options.keep_backup,
         target_version: target_version.to_string(),
         previous_version: options.previous_version.clone(),
+        rollout: None,
+        rollout_channel: None,
+        rollout_install_id: None,
+        rollout_cohort: None,
+        rollout_current_version: None,
     })
 }
 
@@ -581,19 +606,45 @@ fn write_report(plan: &ApplyPlan, report: &ApplyReport) {
     } else {
         plan.previous_version.clone()
     };
-    update_install_state(
-        &plan.state_file,
-        InstallRecord {
+    let reason = match report.status {
+        InstallStatus::Failed | InstallStatus::RolledBack => Some(report.message.clone()),
+        _ => None,
+    };
+    let history_event = match report.status {
+        InstallStatus::Succeeded => UpdateHistoryEvent::Succeeded,
+        InstallStatus::RolledBack => UpdateHistoryEvent::AutoRolledBack,
+        InstallStatus::Failed => UpdateHistoryEvent::Failed,
+        InstallStatus::Scheduled | InstallStatus::Applying => UpdateHistoryEvent::Attempt,
+    };
+    let now = now_unix_secs();
+    let _ = UpdaterState::update_file(&plan.state_file, |st| {
+        if let Some(v) = &cv {
+            st.current_version = Some(v.clone());
+        }
+        if report.status == InstallStatus::Succeeded {
+            st.current_version = Some(plan.target_version.clone());
+        }
+        st.last_install = Some(InstallRecord {
             target: plan.target.clone(),
             target_version: plan.target_version.clone(),
-            backup_path: backup_for_state,
+            backup_path: backup_for_state.clone(),
             status: report.status,
-            updated_at_unix: now_unix_secs(),
+            updated_at_unix: now,
             message: report.message.clone(),
             result_file: Some(plan.result_file.clone()),
-        },
-        cv,
-    );
+            previous_version: plan.previous_version.clone(),
+            reason: reason.clone(),
+        });
+        st.push_history(UpdateHistoryEntry {
+            timestamp_unix: now,
+            event: history_event,
+            from_version: plan.previous_version.clone(),
+            to_version: Some(plan.target_version.clone()),
+            backup_path: backup_for_state,
+            reason,
+            message: report.message.clone(),
+        });
+    });
 }
 
 fn make_report(
@@ -746,6 +797,66 @@ pub fn execute_apply_plan(plan: &ApplyPlan) -> Result<ApplyReport, UpdaterError>
         }
     };
 
+    // 应用阶段复核灰度发布决策：未命中时拒绝安装且绝不触碰目标目录。
+    if let Some(rollout) = &plan.rollout {
+        let install_id = match &plan.rollout_install_id {
+            Some(id) if !id.trim().is_empty() => id.clone(),
+            _ => crate::state::resolve_install_id(&plan.state_file, None)?,
+        };
+        let current_text = plan
+            .rollout_current_version
+            .clone()
+            .or_else(|| plan.previous_version.clone())
+            .unwrap_or_else(|| "0.0.0".to_string());
+        let eval = match semver::Version::parse(current_text.trim_start_matches('v')) {
+            Ok(current) => rollout.policy.evaluate(
+                &install_id,
+                &current,
+                plan.rollout_channel.unwrap_or(Channel::Stable),
+                plan.rollout_cohort.as_deref(),
+            ),
+            Err(_) => RolloutSummary {
+                policy: rollout.policy.clone(),
+                bucket: rollout.bucket,
+                eligible: false,
+                cohort: plan.rollout_cohort.clone(),
+                reason: Some(format!("无法解析当前版本 `{current_text}` 以复核灰度决策")),
+            },
+        };
+        if !eval.eligible {
+            let report = make_report(
+                plan,
+                InstallStatus::Failed,
+                None,
+                None,
+                format!(
+                    "灰度发布未命中，拒绝安装：{}",
+                    eval.reason.unwrap_or_else(|| "未命中灰度发布".to_string())
+                ),
+            );
+            write_report(plan, &report);
+            return Ok(report);
+        }
+    }
+
+    let prior_state = UpdaterState::load_lossy(&plan.state_file);
+    let already_recorded_attempt = prior_state.last_install.as_ref().is_some_and(|r| {
+        r.target_version == plan.target_version && r.status == InstallStatus::Scheduled
+    });
+    if !already_recorded_attempt {
+        let _ = UpdaterState::update_file(&plan.state_file, |st| {
+            st.push_history(UpdateHistoryEntry {
+                timestamp_unix: now_unix_secs(),
+                event: UpdateHistoryEvent::Attempt,
+                from_version: plan.previous_version.clone(),
+                to_version: Some(plan.target_version.clone()),
+                backup_path: None,
+                reason: None,
+                message: "更新助手开始执行安装计划".to_string(),
+            });
+        });
+    }
+
     update_install_state(
         &plan.state_file,
         InstallRecord {
@@ -756,6 +867,8 @@ pub fn execute_apply_plan(plan: &ApplyPlan) -> Result<ApplyReport, UpdaterError>
             updated_at_unix: now_unix_secs(),
             message: "更新助手已开始执行（等待旧进程退出/准备替换）".to_string(),
             result_file: Some(plan.result_file.clone()),
+            previous_version: plan.previous_version.clone(),
+            reason: None,
         },
         plan.previous_version.clone(),
     );
@@ -1062,6 +1175,29 @@ pub fn rollback_to_backup(
     restart_args: &[String],
     state_file: Option<&Path>,
 ) -> Result<ApplyReport, UpdaterError> {
+    rollback_to_backup_with_reason(
+        backup_path,
+        target,
+        restart_exe,
+        restart_args,
+        state_file,
+        None,
+        None,
+    )
+}
+
+/// 显式手动/按指令回滚（带原因与恢复版本记录）：把 `backup_path` 恢复回 `target`，
+/// 可选拉起恢复后的旧进程，并在状态文件中记录 `last_install` 与 `update_history`
+/// （`ManualRollback` 事件、`reason` 与 `from_version`/`to_version`）。
+pub fn rollback_to_backup_with_reason(
+    backup_path: &Path,
+    target: &Path,
+    restart_exe: Option<&Path>,
+    restart_args: &[String],
+    state_file: Option<&Path>,
+    reason: Option<&str>,
+    restored_version: Option<&str>,
+) -> Result<ApplyReport, UpdaterError> {
     if !backup_path.exists() {
         return Err(UpdaterError::Preflight(format!(
             "回滚备份不存在：{}",
@@ -1101,17 +1237,29 @@ pub fn rollback_to_backup(
         restarted_pid = Some(spawn_detached(exe, restart_args, None)?);
     }
 
+    let previous_version = state_file
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|p| UpdaterState::load_lossy(p).current_version);
+    let target_version = restored_version.unwrap_or("rollback").to_string();
+    let message = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(reason_text) => format!(
+            "手动回滚完成：已从备份 {} 恢复旧版本到 {}（原因：{reason_text}）",
+            backup_path.display(),
+            target.display()
+        ),
+        None => format!(
+            "手动回滚完成：已从备份 {} 恢复旧版本到 {}",
+            backup_path.display(),
+            target.display()
+        ),
+    };
     let report = ApplyReport {
         status: InstallStatus::Succeeded,
         target: target.to_path_buf(),
         backup_path: None,
         restarted_pid,
-        target_version: "rollback".to_string(),
-        message: format!(
-            "手动回滚完成：已从备份 {} 恢复旧版本到 {}",
-            backup_path.display(),
-            target.display()
-        ),
+        target_version: target_version.clone(),
+        message: message.clone(),
         finished_at_unix: now_unix_secs(),
         result_file: result_file.clone(),
     };
@@ -1119,19 +1267,39 @@ pub fn rollback_to_backup(
     if let Some(st_path) = state_file
         && !st_path.as_os_str().is_empty()
     {
-        update_install_state(
-            st_path,
-            InstallRecord {
+        let now = now_unix_secs();
+        let reason_owned = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let _ = UpdaterState::update_file(st_path, |st| {
+            let from_version = previous_version
+                .clone()
+                .or_else(|| st.current_version.clone());
+            if let Some(v) = restored_version {
+                st.current_version = Some(v.to_string());
+            }
+            st.last_install = Some(InstallRecord {
                 target: target.to_path_buf(),
-                target_version: "rollback".to_string(),
+                target_version: target_version.clone(),
                 backup_path: None,
                 status: InstallStatus::Succeeded,
-                updated_at_unix: now_unix_secs(),
-                message: report.message.clone(),
-                result_file: Some(result_file),
-            },
-            None,
-        );
+                updated_at_unix: now,
+                message: message.clone(),
+                result_file: Some(result_file.clone()),
+                previous_version: from_version.clone(),
+                reason: reason_owned.clone(),
+            });
+            st.push_history(UpdateHistoryEntry {
+                timestamp_unix: now,
+                event: UpdateHistoryEvent::ManualRollback,
+                from_version,
+                to_version: restored_version.map(str::to_string),
+                backup_path: Some(backup_path.to_path_buf()),
+                reason: reason_owned.clone(),
+                message: message.clone(),
+            });
+        });
     }
     Ok(report)
 }

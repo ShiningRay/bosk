@@ -7,7 +7,8 @@
 //!   `InstallHandle` JSON；加 `--wait` 则等待助手完成并输出最终 `ApplyReport`。
 //! - `--apply-update --plan <file>`（或 `apply --plan <file>`）：更新助手模式——等待旧进程退出、
 //!   原子替换、健康检查/失败回滚、拉起新进程、写状态与结果文件。
-//! - `rollback --backup <dir> --target <dir>`：从保留的旧版本备份手动回滚。
+//! - `rollback --target <dir> [--backup <dir>] [--reason TEXT]`：从保留的旧版本备份手动回滚；
+//!   省略 `--backup` 时自动使用状态文件记录的最近旧版本备份（如 yanked 撤版回滚）。
 //! - `state`：打印 `updater-state.json` 内容。
 
 use std::{
@@ -32,7 +33,7 @@ USAGE:
   bosk-updater install-and-restart (--install-dir DIR | --target-exe FILE) [OPTIONS] [--wait]
   bosk-updater --apply-update --plan FILE
   bosk-updater apply --plan FILE
-  bosk-updater rollback --backup PATH --target PATH [--restart-exe FILE] [--restart-arg ARG ...]
+  bosk-updater rollback --target PATH [--backup PATH] [--reason TEXT] [--restart-exe FILE] [--restart-arg ARG ...]
   bosk-updater state [--staging-dir DIR]
 
 COMMON OPTIONS:
@@ -43,6 +44,8 @@ COMMON OPTIONS:
   --staging-dir DIR           Staging/state root directory
   --public-key KEY            Ed25519 base64/hex or minisign public key text
   --require-signature         Require a valid signature (needs --public-key)
+  --install-id ID             Override install ID used for rollout bucketing (default: persisted state ID)
+  --rollout-cohort NAME       Rollout cohort name matched against manifest rollout.cohorts
   --request-timeout-secs N    Manifest/HTTP request timeout seconds
 
 INSTALL OPTIONS:
@@ -171,6 +174,12 @@ fn build_config(args: &ParsedArgs) -> Result<UpdaterConfig, String> {
     if let Some(t) = args.flag_parse::<u64>("request-timeout-secs")? {
         cfg.request_timeout = Duration::from_secs(t.max(1));
     }
+    if let Some(id) = args.flag("install-id") {
+        cfg.install_id = Some(id.to_string());
+    }
+    if let Some(cohort) = args.flag("rollout-cohort") {
+        cfg.rollout_cohort = Some(cohort.to_string());
+    }
     Ok(cfg)
 }
 
@@ -267,13 +276,14 @@ fn run_download(args: &ParsedArgs) -> Result<ExitCode, String> {
     let cfg = build_config(args)?;
     let updater = Updater::new(cfg).map_err(|e| e.to_string())?;
     match updater.check().map_err(|e| e.to_string())? {
-        updater::CheckOutcome::UpToDate => {
-            print_json(&updater::CheckOutcome::UpToDate)?;
-            Ok(ExitCode::SUCCESS)
-        }
         updater::CheckOutcome::UpdateAvailable(u) => {
             let dl = updater.download(&u).map_err(|e| e.to_string())?;
             print_json(&dl)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        other => {
+            // UpToDate / NotInRollout / Frozen / RollbackRequired：不下载，输出结构化结论。
+            print_json(&other)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -347,6 +357,11 @@ fn run_install_and_restart(args: &ParsedArgs) -> Result<ExitCode, String> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+        other => {
+            // NotInRollout / Frozen / RollbackRequired：不下载、不安装、不派生助手。
+            print_json(&other)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -389,25 +404,42 @@ fn exit_code_for_report(report: &ApplyReport) -> ExitCode {
 }
 
 fn run_rollback(args: &ParsedArgs) -> Result<ExitCode, String> {
-    let backup = args
-        .flag("backup")
-        .ok_or_else(|| "rollback 需要 `--backup <path>`".to_string())?;
     let target = args
         .flag("target")
         .ok_or_else(|| "rollback 需要 `--target <path>`".to_string())?;
     let restart_exe = args.flag("restart-exe").map(PathBuf::from);
     let restart_args = args.flag_list("restart-arg");
     let staging = args.flag("staging-dir").map(PathBuf::from);
-    let state_file = staging.map(|d| d.join(updater::STATE_FILE_NAME));
+    let reason = args.flag("reason");
 
-    let report = updater::apply::rollback_to_backup(
-        Path::new(backup),
-        Path::new(target),
-        restart_exe.as_deref(),
-        &restart_args,
-        state_file.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
+    let report = if let Some(backup) = args.flag("backup") {
+        let state_file = staging.map(|d| d.join(updater::STATE_FILE_NAME));
+        let restored_version = args.flag("restored-version");
+        updater::apply::rollback_to_backup_with_reason(
+            Path::new(backup),
+            Path::new(target),
+            restart_exe.as_deref(),
+            &restart_args,
+            state_file.as_deref(),
+            reason,
+            restored_version,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        // 省略 --backup：使用状态文件记录的最近旧版本备份（yanked 撤版/升级后回滚）。
+        let mut cfg = UpdaterConfig::default();
+        if let Some(sd) = staging {
+            cfg.staging_dir = Some(sd);
+        }
+        let up = Updater::new(cfg).map_err(|e| e.to_string())?;
+        up.rollback_to_previous(
+            Path::new(target),
+            restart_exe.as_deref(),
+            &restart_args,
+            reason,
+        )
+        .map_err(|e| e.to_string())?
+    };
     print_json(&report)?;
     Ok(ExitCode::SUCCESS)
 }
