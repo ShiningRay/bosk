@@ -517,7 +517,7 @@ pub enum RepoRowAction {
 impl RepoRowAction {
     pub fn label(self) -> &'static str {
         match self {
-            Self::OpenSplit => "打开为分列（#50 后续接入）",
+            Self::OpenSplit => "打开为分列",
             Self::OpenFullView => "打开为全视图",
             Self::RemoveFromWorkspace => "从 Workspace 移除",
         }

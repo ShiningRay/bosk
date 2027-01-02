@@ -34,7 +34,7 @@ use serde_json::json;
 use crate::commit_graph::{CommitGraphSession, CommitGraphView, SessionEntry, SessionRegistry};
 use crate::commit_panel::CommitView;
 use crate::conflict_panel::{ConflictDemoRun, ConflictView};
-use crate::diff_view::DiffPanelView;
+use crate::diff_view::{DiffBridge, DiffPanelView};
 use crate::repo_list::RepoListAutoFocus;
 use crate::sidebar::SidebarView;
 use crate::status_view::{StatusBenchRun, StatusView};
@@ -366,6 +366,26 @@ impl CommitListPanel {
                 session: Some(session),
                 error: None,
                 diff: None,
+            },
+            None,
+        )
+    }
+
+    /// 以显式会话 + Diff 桥构建（分列视图 #50 的焦点列复用 Commit Graph +
+    /// Diff 视图：两块面板共享同一会话与选中广播桥）。
+    pub fn with_session_and_diff(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: std::sync::Arc<CommitGraphSession>,
+        diff: std::sync::Arc<DiffBridge>,
+    ) -> Self {
+        Self::with_entry(
+            window,
+            cx,
+            SessionEntry {
+                session: Some(session),
+                error: None,
+                diff: Some(diff),
             },
             None,
         )

@@ -15,12 +15,13 @@ use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement as _, KeyBinding, ParentElement as _, SharedString,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement as _, KeyBinding, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
     Window, div, px, rgb,
 };
 
+use crate::columns::{ColumnsView, load_restored_columns_mode};
 use crate::commit_graph::{CommitGraphSession, SessionEntry, SessionRegistry};
 use crate::conflict_panel::ConflictBanner;
 use crate::github_pr::{PrConfig, PrHub, PrPhase, PrSnapshot};
@@ -37,6 +38,15 @@ use crate::state::{LayoutStore, TabState, WorkbenchState};
 use crate::virtual_list::{RowProvider, VirtualListDelegate, virtual_list_state};
 
 pub const WINDOW_TITLE: &str = "Bosk Phase 1 Workbench";
+
+/// `--columns-demo` 真机演示/截图模式（issue #50）：启动即进入分列视图
+/// （6 个夹具仓库、每列一仓库），窗口保持 `hold_ms` 毫秒供外部截图。
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnsDemoRun {
+    pub hold_ms: u64,
+}
+
+impl gpui_kit::Global for ColumnsDemoRun {}
 
 /// 全局 Workbench 句柄：PR 面板 checkout / worktree 成功后可在 workbench
 /// 打开对应仓库标签（#67）。窗口创建时注册弱引用，旧窗口释放后自动失效。
@@ -78,6 +88,38 @@ pub fn open_repo_in_workbench_with_window(
     };
     weak.update(cx, |view, cx| {
         view.open_repo_tab(path, window, cx);
+    })
+    .is_ok()
+}
+
+/// 把仓库加入分列视图（右键「打开为分列」#50）；无活动 workbench 返回 false。
+pub fn open_repo_in_columns(path: PathBuf, cx: &mut gpui_kit::App) -> bool {
+    let weak = cx
+        .try_global::<WorkbenchOpener>()
+        .and_then(|opener| opener.view.clone());
+    let Some(weak) = weak else {
+        return false;
+    };
+    weak.update_in(cx, |view, window, cx| {
+        view.open_split_repo(path, window, cx);
+    })
+    .is_ok()
+}
+
+/// 与 [`open_repo_in_columns`] 相同，但在调用方已持有 `&mut Window` 时直接使用。
+pub fn open_repo_in_columns_with_window(
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> bool {
+    let weak = cx
+        .try_global::<WorkbenchOpener>()
+        .and_then(|opener| opener.view.clone());
+    let Some(weak) = weak else {
+        return false;
+    };
+    weak.update(cx, |view, cx| {
+        view.open_split_repo(path, window, cx);
     })
     .is_ok()
 }
@@ -426,6 +468,8 @@ fn repo_label(path: &Path) -> String {
 /// Workbench 根视图。
 pub struct WorkbenchView {
     store: LayoutStore,
+    columns: Entity<ColumnsView>,
+    columns_mode: bool,
     tabs: Vec<RepoTab>,
     active: usize,
     save_pending: bool,
@@ -521,8 +565,11 @@ impl WorkbenchView {
                 MyWorkOptions::default(),
             ))
         };
+        let store_dir = store.dir().to_path_buf();
         let mut view = Self {
             store,
+            columns: cx.new(|cx| ColumnsView::new(store_dir.clone(), cx)),
+            columns_mode: false,
             tabs: Vec::new(),
             active: 0,
             save_pending: false,
@@ -554,13 +601,38 @@ impl WorkbenchView {
         view.sync_settings_repo_path(cx);
         // 首次启动即落盘：即使本次会话无任何布局改动，重启也能恢复。
         view.save_now(cx);
-        // 活动标签的 Commit Graph 流式读取随激活启动（issue #18）。
-        view.ensure_active_session_started();
-        // 活动标签的 Sidebar refs 刷新（issue #17；切标签时同入口）。
-        view.refresh_active_refs();
-        // 活动标签的 Status watcher 监听 + 首扫（issue #20：仅活动标签监听，
-        // 切标签停止旧监听、启动新监听）。
-        view.start_active_status_watch();
+        // 分列视图恢复（#50）：projects.json 记录的分列模式或 --columns-demo。
+        let columns = view.columns.clone();
+        let demo_columns = cx.has_global::<ColumnsDemoRun>();
+        let restored_columns = if demo_columns {
+            let paths = view.tab_paths();
+            let active_path = view.tabs.get(view.active).map(|tab| tab.path.clone());
+            columns.update(cx, |cols, cx| {
+                cols.seed_columns(&paths, active_path.as_deref());
+                // 演示布局：焦点列更宽（提交列表 + Diff 可读），其余 5 列等宽
+                // 轻量状态行，6 列同屏。
+                let _ = cols.resize_column(0, 360.0, cx);
+                for ix in 1..cols.model().len() {
+                    let _ = cols.resize_column(ix, 196.0, cx);
+                }
+            });
+            true
+        } else {
+            load_restored_columns_mode(view.store.dir())
+        };
+        view.columns_mode = restored_columns && !columns.read(cx).is_empty();
+        if view.columns_mode {
+            // 分列模式：只激活分列视图（非焦点列仅轻量状态；不启动标签流）。
+            columns.update(cx, |cols, cx| cols.activate(window, cx));
+        } else {
+            // 活动标签的 Commit Graph 流式读取随激活启动（issue #18）。
+            view.ensure_active_session_started();
+            // 活动标签的 Sidebar refs 刷新（issue #17；切标签时同入口）。
+            view.refresh_active_refs();
+            // 活动标签的 Status watcher 监听 + 首扫（issue #20：仅活动标签监听，
+            // 切标签停止旧监听、启动新监听）。
+            view.start_active_status_watch();
+        }
         // 活动标签仓库的 resolved identity（#92）：命中目录/remote 规则时自动
         // 套用并在顶部提示条（workspace_notice）提示；状态栏显示身份名称与来源。
         view.refresh_active_identity(true, cx);
@@ -1013,6 +1085,107 @@ impl WorkbenchView {
         ix
     }
 
+    // -----------------------------------------------------------------------
+    // 分列视图（issue #50）
+    // -----------------------------------------------------------------------
+
+    pub fn columns_mode(&self) -> bool {
+        self.columns_mode
+    }
+
+    pub fn columns_view(&self) -> &Entity<ColumnsView> {
+        &self.columns
+    }
+
+    /// 切换分列视图 / 标签视图。首次进入时用当前标签仓库初始化列集合。
+    pub fn set_columns_mode(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.columns_mode == enabled {
+            return;
+        }
+        if enabled {
+            let tab_paths = self.tab_paths();
+            let active_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
+            let columns = self.columns.clone();
+            columns.update(cx, |cols, cx| {
+                cols.seed_columns(&tab_paths, active_path.as_deref());
+                cols.activate(window, cx);
+                let _ = cols.save_current_project(cx);
+            });
+            // 进入分列视图后停止标签侧 watcher，避免重复监听同一仓库。
+            if let Some(session) = self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.session.as_ref())
+            {
+                session.stop_status_watch();
+            }
+            self.columns_mode = true;
+        } else {
+            self.columns_mode = false;
+            let columns = self.columns.clone();
+            columns.update(cx, |cols, cx| {
+                cols.deactivate(cx);
+                let _ = cols.save_current_project(cx);
+            });
+            if let Some(session) = self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.session.as_ref())
+            {
+                let _ = session.start_status_watch();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_columns_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.columns_mode;
+        self.set_columns_mode(next, window, cx);
+    }
+
+    /// 仓库列表面板右键「打开为分列」：把仓库加入分列视图、聚焦该列并切到
+    /// 分列模式（若尚未保存过 Project 则立即以当前布局保存）。
+    pub fn open_split_repo(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.columns_mode {
+            self.columns_mode = true;
+            if let Some(session) = self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.session.as_ref())
+            {
+                session.stop_status_watch();
+            }
+        }
+        let columns = self.columns.clone();
+        columns.update(cx, |cols, cx| {
+            cols.add_repo(path, true, window, cx);
+            cols.activate(window, cx);
+            let _ = cols.save_current_project(cx);
+        });
+        cx.notify();
+        true
+    }
+
+    fn activate_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.columns_mode {
+            let columns = self.columns.clone();
+            let mut focused = false;
+            columns.update(cx, |cols, cx| {
+                focused = cols.focus_column(ix, window, cx);
+            });
+            if focused {
+                cx.notify();
+            }
+        } else {
+            self.activate_tab(ix, cx);
+        }
+    }
+
     /// 活动标签的 Commit Graph 流式读取（幂等；issue #18：标签切到该仓库
     /// 时启动，先首屏后后台继续）。
     fn ensure_active_session_started(&mut self) {
@@ -1178,12 +1351,46 @@ impl WorkbenchView {
                     .when(active, |el| el.bg(rgb(0x2b3648)).text_color(rgb(0xdde6f0)))
                     .when(!active, |el| el.text_color(theme.muted_foreground))
                     .hover(|el| el.bg(rgb(0x1f2937)))
-                    .on_click(cx.listener(move |this, _ev, _window, cx| this.activate_tab(ix, cx)))
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        if this.columns_mode {
+                            this.set_columns_mode(false, window, cx);
+                        }
+                        this.activate_tab(ix, cx);
+                    }))
                     .child(SharedString::from(label)),
             );
         }
         bar = bar
             .child(div().flex_1())
+            .child(
+                div()
+                    .id(ElementId::Name("workbench-columns-toggle".into()))
+                    .test_support()
+                    .aria_label(SharedString::from(if self.columns_mode {
+                        "切换到标签视图"
+                    } else {
+                        "切换到分列视图"
+                    }))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_size(px(11.0))
+                    .when(self.columns_mode, |el| {
+                        el.bg(rgb(0x2b3648)).text_color(rgb(0xdde6f0))
+                    })
+                    .when(!self.columns_mode, |el| {
+                        el.text_color(theme.muted_foreground)
+                    })
+                    .hover(|el| el.bg(rgb(0x1f2937)))
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.toggle_columns_mode(window, cx);
+                    }))
+                    .child(SharedString::from(if self.columns_mode {
+                        "标签视图"
+                    } else {
+                        "分列视图"
+                    })),
+            )
             .child(
                 div()
                     .id(ElementId::Name("workbench-notifications".into()))
@@ -1623,6 +1830,13 @@ impl gpui_kit::Render for WorkbenchView {
             .get(self.active)
             .map(|tab| tab.area.clone())
             .map(|area| div().flex_1().min_h_0().child(area));
+        let columns_body = self.columns_mode.then(|| {
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(self.columns.clone())
+        });
 
         let mut root = v_flex()
             .size_full()
@@ -1630,15 +1844,33 @@ impl gpui_kit::Render for WorkbenchView {
             .text_color(foreground)
             .track_focus(&self.focus)
             // Ctrl/Cmd+1..9：根容器是整棵树的祖先，动作冒泡必经此处。
-            .on_action(cx.listener(|this, _: &ActivateRepoTab1, _, cx| this.activate_tab(0, cx)))
-            .on_action(cx.listener(|this, _: &ActivateRepoTab2, _, cx| this.activate_tab(1, cx)))
-            .on_action(cx.listener(|this, _: &ActivateRepoTab3, _, cx| this.activate_tab(2, cx)))
-            .on_action(cx.listener(|this, _: &ActivateRepoTab4, _, cx| this.activate_tab(3, cx)))
-            .on_action(cx.listener(|this, _: &ActivateRepoTab5, _, cx| this.activate_tab(4, cx)))
-            .on_action(cx.listener(|this, _: &ActivateRepoTab6, _, cx| this.activate_tab(5, cx)))
-            .on_action(cx.listener(|this, _: &ActivateRepoTab7, _, cx| this.activate_tab(6, cx)))
-            .on_action(cx.listener(|this, _: &ActivateRepoTab8, _, cx| this.activate_tab(7, cx)))
-            .on_action(cx.listener(|this, _: &ActivateRepoTab9, _, cx| this.activate_tab(8, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab1, window, cx| {
+                this.activate_index(0, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab2, window, cx| {
+                this.activate_index(1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab3, window, cx| {
+                this.activate_index(2, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab4, window, cx| {
+                this.activate_index(3, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab5, window, cx| {
+                this.activate_index(4, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab6, window, cx| {
+                this.activate_index(5, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab7, window, cx| {
+                this.activate_index(6, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab8, window, cx| {
+                this.activate_index(7, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ActivateRepoTab9, window, cx| {
+                this.activate_index(8, window, cx)
+            }))
             // Cmd/Ctrl+, → Preferences（对话框经 window.open_dialog 打开）。
             .on_action(cx.listener(|this, _: &OpenPreferences, window, cx| {
                 this.preferences_opens += 1;
@@ -1717,7 +1949,7 @@ impl gpui_kit::Render for WorkbenchView {
         } else if self.show_my_work {
             root = root.child(self.render_my_work(cx));
         }
-        root.child(active_area.unwrap_or_else(|| div().flex_1()))
+        root.child(columns_body.unwrap_or_else(|| active_area.unwrap_or_else(|| div().flex_1())))
             .child(self.render_identity_status_bar(cx))
     }
 }

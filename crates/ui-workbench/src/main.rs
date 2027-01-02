@@ -31,6 +31,9 @@
 //! - `--conflict-demo`：issue #94 真机演示/截图模式——临时真实 git 仓库
 //!   构造 rebase 冲突（两个冲突文件），默认布局选中底 dock 的冲突面板并
 //!   展开底 dock，窗口保持打开供人工操作/外部截图（不修改任何真实仓库）。
+//! - `--columns-demo`：issue #50 真机演示/截图模式——构造 6 个真实 git
+//!   夹具仓库并直接进入分列视图（每仓库一列，首列焦点加载提交列表 + Diff，
+//!   其余列仅轻量状态行），窗口保持打开供人工操作/外部截图。
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -42,10 +45,10 @@ use gpui_kit::{
     size,
 };
 use ui_workbench::{
-    BenchRun, COMMIT_GRAPH_WINDOW, ConflictDemoRun, DiffBenchRun, LayoutStore, RepoListAutoFocus,
-    SettingsGlobal, SettingsStore, SidebarBenchRun, StatusBenchRun, WINDOW_TITLE, WorkbenchView,
-    WorkspaceHub, default_state_dir, install_workspace_hub, preferences_key_bindings,
-    register_workbench_panels, tab_action_bindings,
+    BenchRun, COMMIT_GRAPH_WINDOW, ColumnsDemoRun, ConflictDemoRun, DiffBenchRun, LayoutStore,
+    RepoListAutoFocus, SettingsGlobal, SettingsStore, SidebarBenchRun, StatusBenchRun,
+    WINDOW_TITLE, WorkbenchView, WorkspaceHub, default_state_dir, install_workspace_hub,
+    preferences_key_bindings, register_workbench_panels, tab_action_bindings,
 };
 
 /// bench 默认基准仓库（issue #18：repo-1m 合成基准仓，1,000,000 commits）。
@@ -63,6 +66,7 @@ struct Cli {
     sidebar_bench: bool,
     status_bench: bool,
     conflict_demo: bool,
+    columns_demo: bool,
     workspace_roots: Vec<PathBuf>,
 }
 
@@ -77,6 +81,7 @@ fn parse_cli() -> Cli {
         sidebar_bench: false,
         status_bench: false,
         conflict_demo: false,
+        columns_demo: false,
         workspace_roots: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -102,6 +107,7 @@ fn parse_cli() -> Cli {
             "--sidebar-bench" => cli.sidebar_bench = true,
             "--status-bench" => cli.status_bench = true,
             "--conflict-demo" => cli.conflict_demo = true,
+            "--columns-demo" => cli.columns_demo = true,
             "--workspace-root" => {
                 if let Some(dir) = it.next() {
                     cli.workspace_roots.push(PathBuf::from(dir));
@@ -371,6 +377,85 @@ fn base_lines(tag: &str, count: usize) -> Vec<String> {
     (0..count).map(|i| format!("{tag} line {i}")).collect()
 }
 
+// ---------------------------------------------------------------------------
+// --columns-demo 夹具仓库组（issue #50：6 个真实 git 仓库，分列视图）
+// ---------------------------------------------------------------------------
+
+/// 构造 6 个真实 git 仓库：不同分支 / ahead-behind / dirty 状态，供分列视图
+/// 演示与截图。返回 6 个仓库路径（首列聚焦，其余仅轻量状态行）。
+fn build_columns_demo_fixture() -> Vec<PathBuf> {
+    let root = std::env::temp_dir().join(format!("bosk-columns-demo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create columns demo dir");
+    let mut repos = Vec::new();
+    for index in 0..6usize {
+        let repo = root.join(format!("repo-{:02}", index + 1));
+        std::fs::create_dir_all(&repo).expect("create demo repo dir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("spawn git in columns demo fixture");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "demo@bosk.local"]);
+        git(&["config", "user.name", "Bosk Columns Demo"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let branch = match index {
+            1 => "feature/columns",
+            3 => "fix/diff",
+            _ => "main",
+        };
+        for step in 0..4 {
+            let file = format!("src/module_{step}.rs");
+            let path = repo.join(&file);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir demo src");
+            }
+            std::fs::write(
+                &path,
+                format!(
+                    "// repo {} step {}\nfn main() {{\n    println!(\"repo {} step {}\");\n}}\n",
+                    index + 1,
+                    step,
+                    index + 1,
+                    step
+                ),
+            )
+            .expect("write demo file");
+            git(&["add", "."]);
+            git(&[
+                "commit",
+                "-q",
+                "-m",
+                &format!("repo {} commit {}", index + 1, step + 1),
+            ]);
+        }
+        if index == 1 {
+            git(&["branch", "-M", branch]);
+        }
+        if index % 2 == 1 {
+            std::fs::write(repo.join("README-dirty.md"), "dirty worktree for demo\n")
+                .expect("write dirty file");
+        }
+        repos.push(repo);
+    }
+    println!(
+        "COLUMNSDEMO fixture ready root={} repos={}",
+        root.display(),
+        repos.len()
+    );
+    repos
+}
+
 fn main() {
     let cli = parse_cli();
     let fixture_started = Instant::now();
@@ -386,6 +471,11 @@ fn main() {
     };
     let sidebar_bench_fixture = if cli.sidebar_bench {
         Some(build_sidebar_bench_fixture())
+    } else {
+        None
+    };
+    let columns_demo_fixture = if cli.columns_demo {
+        Some(build_columns_demo_fixture())
     } else {
         None
     };
@@ -408,6 +498,8 @@ fn main() {
         ]
     } else if let Some(dir) = &conflict_demo_fixture {
         vec![dir.clone()]
+    } else if let Some(repos) = &columns_demo_fixture {
+        repos.clone()
     } else if let Some(dir) = &sidebar_bench_fixture {
         vec![dir.clone()]
     } else if let Some((dir, ..)) = &diff_bench_fixture {
@@ -428,7 +520,8 @@ fn main() {
             || cli.diff_bench
             || cli.sidebar_bench
             || cli.status_bench
-            || cli.conflict_demo =>
+            || cli.conflict_demo
+            || cli.columns_demo =>
         {
             std::env::temp_dir().join(format!("bosk-workbench-bench-{}", std::process::id()))
         }
@@ -471,6 +564,9 @@ fn main() {
     }
     if cli.bench || cli.diff_bench || cli.sidebar_bench || cli.status_bench || cli.conflict_demo {
         saved = None; // bench 永远默认装配
+    }
+    if cli.columns_demo {
+        saved = None;
     }
     println!(
         "ui-workbench: repos={:?} state_dir={} bench={} diff_bench={} sidebar_bench={} status_bench={} conflict_demo={} bench_count={}",
@@ -523,6 +619,9 @@ fn main() {
             }
             if cli.conflict_demo {
                 cx.set_global(ConflictDemoRun { hold_ms: 60_000 });
+            }
+            if cli.columns_demo {
+                cx.set_global(ColumnsDemoRun { hold_ms: 60_000 });
             }
 
             let options = WindowOptions {

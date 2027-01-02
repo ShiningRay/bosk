@@ -1,7 +1,7 @@
 //! 仓库列表面板 UI 集成测试（issue #87 验收）：
 //! - GPUI 面板真实渲染 + 过滤输入 + 分组 / 排序 / 刷新按钮；
 //! - 右键菜单：打开为全视图（真实打开 workbench 标签）、打开为分列（#50
-//!   占位提示）、从 Workspace 移除（持久化排除）；
+//!   真实加入 workbench 分列视图）、从 Workspace 移除（持久化排除）；
 //! - 添加 Workspace 根：内置目录浏览器选择 + 路径输入；
 //! - 1,050 仓库 fixture 虚拟滚动帧耗时实测（R3：只渲染可视行）。
 
@@ -20,9 +20,9 @@ use gpui_kit::{
 use repo_list_support::{Fixture, TempDir, find_entry, init_repo, wait_hub_repos};
 use ui_workbench::panels::{RepoListPanel, RepoListPanelRegistry};
 use ui_workbench::{
-    LayoutStore, RepoRowAction, RootScanPhase, SettingsGlobal, SettingsStore, WorkbenchView,
-    WorkspaceHub, WorkspaceHubConfig, WorkspaceStore, install_workspace_hub,
-    register_workbench_panels, row_element_id, tab_action_bindings,
+    LayoutStore, RootScanPhase, SettingsGlobal, SettingsStore, WorkbenchView, WorkspaceHub,
+    WorkspaceHubConfig, WorkspaceStore, install_workspace_hub, register_workbench_panels,
+    row_element_id, tab_action_bindings,
 };
 use workspace_scan::ScanConfig;
 
@@ -259,7 +259,8 @@ fn repo_list_panel_filters_groups_sorts_refreshes_and_context_menu(cx: &mut Test
     })
     .expect("render after refresh");
 
-    // 右键菜单：打开为全视图（无 workbench 时明确提示）、打开为分列（#50 占位）、
+    // 右键菜单：打开为全视图（无 workbench 时明确提示）、打开为分列（无 workbench
+    // 时同样明确提示，不改变列表）、
     // 从 Workspace 移除（持久化排除，但不删除磁盘目录）。
     let gamma_row = cx.read(|cx| panel.read(cx).repo_list_view().row_index_of(&fixture.gamma));
     assert!(gamma_row.is_some());
@@ -275,14 +276,17 @@ fn repo_list_panel_filters_groups_sorts_refreshes_and_context_menu(cx: &mut Test
         );
     });
 
-    // menu second item：打开为分列占位提示。
+    // menu second item：打开为分列（无 workbench 窗口：明确提示，不改变列表）。
     right_click_row(cx, window_handle, gamma_row);
     press_menu(cx, window_handle, 2);
     cx.read(|cx| {
         let view = panel.read(cx).repo_list_view();
         let notice = view.notice().expect("open split notice").to_string();
-        assert!(notice.contains("#50"), "notice: {notice}");
-        assert_eq!(view.total(), 6, "占位动作不改变列表");
+        assert!(
+            notice.contains("未找到可用的 workbench 窗口"),
+            "notice: {notice}"
+        );
+        assert_eq!(view.total(), 6, "无 workbench 窗口时不改变列表");
     });
 
     // menu third item：从 Workspace 移除。
@@ -623,26 +627,64 @@ fn repo_list_context_menu_opens_workbench_tab_and_removes_repo(cx: &mut TestAppC
         );
     });
 
-    // 打开为分列（#50 占位）：不新增标签、给出提示。
-    cx.update_entity(&panel, |panel, cx| {
-        assert!(
-            panel.repo_list_view_mut().apply_action_for_path(
-                &fixture.alpha,
-                RepoRowAction::OpenSplit,
-                cx
-            ),
-            "split action handled"
-        );
-    });
+    // 右键 alpha → 第二项「打开为分列」（#50）：真实加入分列视图并聚焦该列，
+    // 不新增标签。
+    // 先切回 dummy 标签（tab 0），让仓库列表面板重新渲染（右键目标行可见）。
+    cx.update_window(window_handle, |_root, window, cx| {
+        let ix = workbench.update(cx, |workbench, cx| {
+            workbench.open_repo_tab(dummy.clone(), window, cx)
+        });
+        assert_eq!(ix, 0, "切回 dummy 标签");
+        window.render_frame(cx);
+    })
+    .expect("switch back to dummy tab");
+    cx.run_until_parked();
+    cx.update_window(window_handle, |_root, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render before split");
+    let alpha_row = cx
+        .read(|cx| panel.read(cx).repo_list_view().row_index_of(&fixture.alpha))
+        .expect("alpha row");
+    right_click_row(cx, window_handle, alpha_row);
+    press_menu(cx, window_handle, 2);
     cx.read(|cx| {
+        let workbench = workbench.read(cx);
+        assert!(workbench.columns_mode(), "打开为分列应切到分列视图模式");
+        let columns = workbench.columns_view().read(cx);
+        assert_eq!(columns.model().len(), 1, "alpha 加入分列视图为一列");
+        assert!(
+            columns.model().contains_path(&fixture.alpha),
+            "分列仓库集合应包含 alpha"
+        );
+        assert_eq!(columns.focused_path(), Some(fixture.alpha.as_path()));
+        assert_eq!(
+            workbench.tab_paths().len(),
+            2,
+            "打开为分列不新增标签列表条目"
+        );
         let notice = panel
             .read(cx)
             .repo_list_view()
             .notice()
             .expect("split notice")
             .to_string();
-        assert!(notice.contains("#50"), "split placeholder notice: {notice}");
-        assert_eq!(workbench.read(cx).tab_paths().len(), 2);
+        assert!(notice.contains("已加入分列视图"), "split notice: {notice}");
+    });
+    // 分列刷新后原标签 / 面板流程仍可用：关闭列后回到标签模式。
+    cx.update_window(window_handle, |_root, window, cx| {
+        let columns = workbench.read(cx).columns_view().clone();
+        columns.update(cx, |columns, cx| {
+            assert!(columns.close_column(0, window, cx));
+        });
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_columns_mode(false, window, cx);
+        });
+    })
+    .expect("close split column and return to tabs");
+    cx.read(|cx| {
+        assert!(!workbench.read(cx).columns_mode());
+        assert_eq!(workbench.read(cx).columns_view().read(cx).model().len(), 0);
     });
 
     drop(panel);
