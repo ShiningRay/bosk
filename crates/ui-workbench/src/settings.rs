@@ -81,6 +81,16 @@ pub mod keys {
     pub const GIT_EXECUTABLE_PATH: &str = "git.executable_path";
     pub const GIT_CUSTOM_ENV_VARS: &str = "git.custom_env_vars";
 
+    // Commit Signing（issue #105 / docs/plan.md §10.15）：Bosk 设置层的签名
+    // 表单值；真正写 git config 必须经 Commit Signing 页的 plan → 显式 apply。
+    pub const SIGNING_FORMAT: &str = "signing.format";
+    pub const SIGNING_KEY: &str = "signing.signing_key";
+    pub const SIGNING_GPG_PROGRAM: &str = "signing.gpg_program";
+    pub const SIGNING_SSH_PROGRAM: &str = "signing.ssh_program";
+    pub const SIGNING_ALLOWED_SIGNERS_FILE: &str = "signing.allowed_signers_file";
+    pub const SIGNING_SIGN_COMMITS: &str = "signing.sign_commits";
+    pub const SIGNING_SIGN_TAGS: &str = "signing.sign_tags";
+
     pub const EXTERNAL_EDITOR: &str = "external.editor";
     pub const EXTERNAL_DIFF_TOOL: &str = "external.diff_tool";
     pub const EXTERNAL_DIFF_ARGS: &str = "external.diff_args";
@@ -113,6 +123,13 @@ pub fn repo_scoped_keys() -> &'static [&'static str] {
         keys::GIT_USER_EMAIL,
         keys::AUTO_FETCH_INTERVAL,
         keys::AUTO_PRUNE,
+        keys::SIGNING_FORMAT,
+        keys::SIGNING_KEY,
+        keys::SIGNING_GPG_PROGRAM,
+        keys::SIGNING_SSH_PROGRAM,
+        keys::SIGNING_ALLOWED_SIGNERS_FILE,
+        keys::SIGNING_SIGN_COMMITS,
+        keys::SIGNING_SIGN_TAGS,
     ]
 }
 
@@ -491,12 +508,51 @@ impl Default for AccountsSettings {
     }
 }
 
+/// Commit Signing 分组设置（issue #105 / docs/plan.md §10.15）。
+///
+/// 只保存签名配置（格式、key 标识 / 公钥路径、程序路径、allowed_signers
+/// 路径与默认开关）。绝不保存私钥、passphrase 或 token；写 git config 前
+/// 必须经过 Commit Signing 页的 plan 预览与用户显式确认。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SigningSettings {
+    /// 签名格式：`off` / `openpgp` / `ssh`。
+    pub format: String,
+    /// GPG key id / fingerprint，或 SSH 公钥路径（`user.signingkey`）。
+    pub signing_key: String,
+    /// `gpg.program`（空 = 自动探测）。
+    pub gpg_program: String,
+    /// `gpg.ssh.program`（空 = 自动探测）。
+    pub ssh_program: String,
+    /// `gpg.ssh.allowedSignersFile` 路径。
+    pub allowed_signers_file: String,
+    /// `commit.gpgsign`（Sign commits by default）。
+    pub sign_commits: bool,
+    /// `tag.gpgsign`（Sign tags by default）。
+    pub sign_tags: bool,
+}
+
+impl Default for SigningSettings {
+    fn default() -> Self {
+        Self {
+            format: "off".to_string(),
+            signing_key: String::new(),
+            gpg_program: String::new(),
+            ssh_program: String::new(),
+            allowed_signers_file: String::new(),
+            sign_commits: false,
+            sign_tags: false,
+        }
+    }
+}
+
 /// 合并后的完整设置视图（分层 resolve 的输出）。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub general: GeneralSettings,
     pub git: GitSettings,
+    pub signing: SigningSettings,
     pub external: ExternalToolsSettings,
     pub appearance: AppearanceSettings,
     pub accounts: AccountsSettings,
@@ -1336,6 +1392,47 @@ mod tests {
             Some(json!(""))
         );
         assert_eq!(store.resolve_value(keys::GITHUB_CLIENT_ID), Some(json!("")));
+    }
+
+    #[test]
+    fn signing_defaults_and_repo_scope_roundtrip() {
+        let dir = temp_dir("signing-defaults");
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let store = SettingsStore::new(&dir, Some(repo.clone()));
+        let signing = &store.resolve().signing;
+        assert_eq!(signing.format, "off", "默认 off 不修改用户 git config");
+        assert!(!signing.sign_commits);
+        assert!(!signing.sign_tags);
+        assert_eq!(
+            store.resolve_value(keys::SIGNING_FORMAT),
+            Some(json!("off"))
+        );
+        assert_eq!(store.resolve_value(keys::SIGNING_KEY), Some(json!("")));
+        assert_eq!(
+            store.resolve_value(keys::SIGNING_SIGN_COMMITS),
+            Some(json!(false))
+        );
+
+        let mut store = store;
+        store
+            .set_user(keys::SIGNING_FORMAT, json!("openpgp"))
+            .unwrap();
+        store.set_repo(keys::SIGNING_FORMAT, json!("ssh")).unwrap();
+        store
+            .set_repo(keys::SIGNING_ALLOWED_SIGNERS_FILE, json!("/tmp/allowed"))
+            .unwrap();
+        assert_eq!(store.resolve().signing.format, "ssh");
+        assert_eq!(store.resolve().signing.allowed_signers_file, "/tmp/allowed");
+        // local 覆盖不影响全局用户层。
+        assert_eq!(
+            store.user_value(keys::SIGNING_FORMAT),
+            Some(&json!("openpgp"))
+        );
+        assert!(store.is_repo_overridden(keys::SIGNING_FORMAT));
+        store.remove_repo(keys::SIGNING_FORMAT).unwrap();
+        assert_eq!(store.resolve().signing.format, "openpgp");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // ---- 健壮性 ---------------------------------------------------------

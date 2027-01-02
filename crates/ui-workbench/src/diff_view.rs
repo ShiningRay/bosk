@@ -64,8 +64,9 @@ use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _, Subscription, WeakEntity, Window, div, px, rgb,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, WeakEntity, Window, div, px, rgb,
 };
 use task_scheduler::{CancelToken, Priority, Scheduler, TaskHandle};
 use viewmodels::{DiffModel, DiffState as VmDiffState, DiffTarget};
@@ -1382,6 +1383,15 @@ pub struct DiffPanelView {
     selected_file: Option<usize>,
     /// 最近一次选区描述（Diff 组件 SelectionEnded 事件透出）。
     selection_text: Option<SharedString>,
+    /// 本地签名验证结果（issue #105；`signing::verify_commit`）。
+    signature: Option<signing::SignatureInfo>,
+    signature_loading: bool,
+    signature_error: Option<String>,
+    /// GitHub commit verification 状态（只来自 API；绝不伪造 Verified）。
+    github_verification: crate::signing_ui::GitHubVerificationState,
+    github_remote: Option<String>,
+    /// 验证任务代数（切换 commit 时丢弃旧结果）。
+    verification_generation: u64,
     status: SharedString,
     /// hub 已消费的代数（泵去重）。
     hub_seen: u64,
@@ -1466,6 +1476,12 @@ impl DiffPanelView {
             lazy_mode: false,
             selected_file: None,
             selection_text: None,
+            signature: None,
+            signature_loading: false,
+            signature_error: None,
+            github_verification: crate::signing_ui::GitHubVerificationState::NotChecked,
+            github_remote: None,
+            verification_generation: 0,
             status: SharedString::from("在 Commit Graph 里点选一个 commit 查看只读 Diff"),
             hub_seen: 0,
             list_rev_seen: 0,
@@ -1516,6 +1532,28 @@ impl DiffPanelView {
         &self.patch
     }
 
+    /// 当前选中 commit 的本地签名验证结果（issue #105）。
+    pub fn signature(&self) -> Option<&signing::SignatureInfo> {
+        self.signature.as_ref()
+    }
+
+    pub fn signature_loading(&self) -> bool {
+        self.signature_loading
+    }
+
+    pub fn signature_error(&self) -> Option<&str> {
+        self.signature_error.as_deref()
+    }
+
+    /// 当前选中 commit 的 GitHub 验证状态（只来自 API 返回）。
+    pub fn github_verification(&self) -> &crate::signing_ui::GitHubVerificationState {
+        &self.github_verification
+    }
+
+    pub fn github_remote(&self) -> Option<&str> {
+        self.github_remote.as_deref()
+    }
+
     /// 选中一个 commit（hub 泵、bench 与测试共用入口）：
     /// 发起文件列表 + 全 commit patch 两条流水线（缓存命中同步完成）。
     pub fn select_commit(&mut self, sel: CommitSelection, cx: &mut Context<Self>) {
@@ -1525,6 +1563,59 @@ impl DiffPanelView {
         self.selected_file = None;
         self.lazy_mode = false;
         self.selection_text = None;
+        // 签名验证重置并后台执行（本地 verify-commit + 可选 GitHub API）。
+        self.verification_generation = self.verification_generation.wrapping_add(1);
+        let generation = self.verification_generation;
+        self.signature = None;
+        self.signature_loading = true;
+        self.signature_error = None;
+        self.github_verification = crate::signing_ui::GitHubVerificationState::Loading;
+        self.github_remote = None;
+        let repo_path = self.session.repo_path().to_path_buf();
+        let oid_hex = oid.to_string();
+        let configured_host = if cx.has_global::<crate::preferences::SettingsGlobal>() {
+            cx.global::<crate::preferences::SettingsGlobal>()
+                .store
+                .resolve()
+                .accounts
+                .github_host
+        } else {
+            "github.com".to_string()
+        };
+        let overrides = crate::signing_ui::test_overrides(cx).cloned();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::signing_ui::verify_commit_details_blocking(
+                        &repo_path,
+                        &oid_hex,
+                        &configured_host,
+                        overrides.as_ref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.verification_generation != generation {
+                    return;
+                }
+                view.signature_loading = false;
+                match outcome.local {
+                    Ok(info) => {
+                        view.signature = Some(info);
+                        view.signature_error = None;
+                    }
+                    Err(err) => {
+                        view.signature = None;
+                        view.signature_error = Some(err);
+                    }
+                }
+                view.github_verification = outcome.github;
+                view.github_remote = outcome.github_remote;
+                cx.notify();
+            });
+        })
+        .detach();
         self.files = FilesView::Loading;
         self.patch = PatchView::Loading;
         {
@@ -1873,10 +1964,109 @@ impl DiffPanelView {
             );
         }
 
+        // 签名徽标 strip（issue #105）：本地 git 验证 + GitHub verification API。
+        let signature_strip: Option<AnyElement> = self.current.as_ref().map(|_| {
+            let local_label = if self.signature_loading {
+                "本地验证中…".to_string()
+            } else if self.signature_error.is_some() {
+                "本地验证失败".to_string()
+            } else if let Some(info) = &self.signature {
+                crate::signing_ui::local_signature_badge_label(info.status).to_string()
+            } else {
+                "Unknown".to_string()
+            };
+            let local_color = if self.signature_loading {
+                0x8b949e
+            } else if self.signature_error.is_some() {
+                0xef6e5e
+            } else if let Some(info) = &self.signature {
+                crate::signing_ui::local_signature_badge_color(info.status)
+            } else {
+                0xe5b445
+            };
+            let local_detail = if self.signature_loading {
+                "本地验证：正在运行 git verify-commit / %G?…".to_string()
+            } else if let Some(error) = &self.signature_error {
+                format!("本地验证失败：{error}")
+            } else if let Some(info) = &self.signature {
+                crate::signing_ui::describe_signature_info(info)
+            } else {
+                "本地验证：无结果".to_string()
+            };
+            let github_badge = self.github_verification.badge();
+            let github_detail = self.github_verification.detail_text();
+            let detail_text = match &self.github_remote {
+                Some(remote) if !github_detail.contains(remote) => {
+                    format!("{local_detail} · {github_detail} · GitHub 远端 {remote}")
+                }
+                _ => format!("{local_detail} · {github_detail}"),
+            };
+            let mut badges = h_flex().gap_2().items_center().child(
+                div()
+                    .id(gpui_kit::ElementId::Name(SharedString::from(
+                        "commit-signature-badge",
+                    )))
+                    .test_support()
+                    .flex_none()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(rgb(local_color).opacity(0.2))
+                    .text_color(rgb(local_color))
+                    .text_size(px(10.0))
+                    .aria_label(format!("{local_label} · {local_detail}"))
+                    .child(SharedString::from(local_label)),
+            );
+            if let Some((label, color)) = github_badge {
+                badges = badges.child(
+                    div()
+                        .id(gpui_kit::ElementId::Name(SharedString::from(
+                            "commit-github-verified-badge",
+                        )))
+                        .test_support()
+                        .flex_none()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(rgb(color).opacity(0.2))
+                        .text_color(rgb(color))
+                        .text_size(px(10.0))
+                        .aria_label(format!("{label} · {github_detail}"))
+                        .child(SharedString::from(label)),
+                );
+            }
+            v_flex()
+                .id(gpui_kit::ElementId::Name(SharedString::from(
+                    "commit-signature-strip",
+                )))
+                .test_support()
+                .w_full()
+                .flex_none()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(border)
+                .child(badges)
+                .child(
+                    div()
+                        .id(gpui_kit::ElementId::Name(SharedString::from(
+                            "commit-signature-detail",
+                        )))
+                        .test_support()
+                        .w_full()
+                        .text_size(px(10.0))
+                        .text_color(muted)
+                        .whitespace_normal()
+                        .aria_label(detail_text.clone())
+                        .child(SharedString::from(detail_text)),
+                )
+                .into_any_element()
+        });
+
         v_flex()
             .size_full()
             .text_color(cx.theme().foreground)
             .child(header)
+            .when_some(signature_strip, |el, strip| el.child(strip))
             .child(
                 h_flex()
                     .flex_1()

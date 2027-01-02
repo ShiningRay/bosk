@@ -21,6 +21,11 @@
 //!   GPUI Kit `DiffConflict` 三方可视化（rebase 语义标签）+ 逐 hunk
 //!   Ours/Theirs/Both/Manual 选择 + 显式写入/标记已解决/Continue/Abort；
 //!   Quick Sync 冲突状态关联）
+//! - #105 提交签名 → Preferences [`signing_ui::signing_page`]（Commit Signing
+//!   设置 + plan/apply + GitHub 公钥上传/比对/删除）+ Commit Graph / Diff
+//!   详情签名徽标（本地 `%G?`/verify-commit → Good/Bad/Unknown/Unsigned；
+//!   GitHub commit verification API → Verified / Unverified + 原因诊断；
+//!   只信 git 本地验证与 GitHub API，绝不伪造 Verified）
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
 //!
@@ -42,6 +47,7 @@ pub mod pr_panel;
 pub mod preferences;
 pub mod settings;
 pub mod sidebar;
+pub mod signing_ui;
 pub mod state;
 pub mod status_view;
 pub mod virtual_list;
@@ -98,6 +104,21 @@ pub use settings::{SETTINGS_FILE_NAME, Settings, SettingsStore, keys as settings
 pub use sidebar::{
     LOCAL_GROUP_ID, REMOTES_GROUP_ID, RefLeaf, RemoteGroup, SIDEBAR_ROW_HEIGHT, SidebarBenchRun,
     SidebarTreeData, SidebarView, TAGS_GROUP_ID, leaf_id, remote_group_id,
+};
+pub use signing_ui::{
+    CommitVerificationOutcome, GitHubConnectionSource, GitHubKeyDeleteTarget, GitHubKeyKind,
+    GitHubTestConnection, GitHubVerificationState, GpgArmoredSource, KeyDiscoveryResult,
+    PlanPreview, PlanPreviewRow, RowSignatureMap, SigningForm, SigningScopeChoice,
+    SigningTestOverrides, SigningUi, SigningUiState, apply_signing_plan, cancel_delete_github_key,
+    confirm_delete_github_key, describe_signature_info, discover_signing_keys,
+    export_gpg_public_key, form_from_settings, github_connection_source,
+    github_verification_diagnosis, github_verification_from_api, list_github_keys_blocking,
+    load_row_signatures, local_signature_badge_color, local_signature_badge_label,
+    matching_uploaded_gpg, matching_uploaded_ssh, parse_row_signatures_output,
+    preview_signing_plan, preview_signing_plan_blocking, refresh_github_signing_keys,
+    refresh_signing_keys, request_delete_github_key, resolve_gpg_selection, resolve_ssh_selection,
+    signing_page, signing_snapshot, upload_gpg_key_to_github, upload_ssh_key_to_github,
+    upsert_allowed_signer_action, verify_commit_details_blocking,
 };
 pub use state::{LayoutStore, STATE_VERSION, TabState, WorkbenchState, default_state_dir};
 pub use status_view::StatusRow;

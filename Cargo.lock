@@ -8647,6 +8647,7 @@ dependencies = [
  "gpui-kit",
  "serde",
  "serde_json",
+ "signing",
  "task-scheduler",
  "viewmodels",
  "watcher",

@@ -1,9 +1,9 @@
 //! Preferences 面板（issue #63 / docs/plan.md §10.13，需求⑪）。
 //!
 //! 基于 gpui-kit 1.2.0 自带的 `setting` 框架（侧栏分组页签 + 内置搜索 +
-//! 页级「恢复默认」），页签：General / Git / Accounts & Profiles（GitHub 账号
-//! 连接 #65 + Profiles/SSH 占位）/ External Tools / Appearance / Repository /
-//! Advanced。
+//! 页级「恢复默认」），页签：General / Git / Commit Signing（#105）/ Accounts &
+//! Profiles（GitHub 账号连接 #65 + Profiles/SSH 占位）/ External Tools /
+//! Appearance / Repository / Advanced。
 //!
 //! - 每个字段经 [`SettingField`] 的 get/set 闭包直接读写
 //!   [`SettingsGlobal`]（`cx.global`）：get 读合并后的有效值，
@@ -695,6 +695,7 @@ pub fn preferences_pages() -> Vec<SettingPage> {
     vec![
         general_page(),
         git_page(),
+        crate::signing_ui::signing_page(),
         accounts_page(),
         external_tools_page(),
         appearance_page(),
@@ -779,7 +780,7 @@ fn general_page() -> SettingPage {
 }
 
 fn git_page() -> SettingPage {
-    SettingPage::new("Git").description("Git 身份、签名与可执行配置").groups([
+    SettingPage::new("Git").description("Git 身份与可执行配置（提交签名已移至 Commit Signing 页签）").groups([
         SettingGroup::new().title("身份（全局）").items([
             string_item(
                 keys::GIT_USER_NAME,
@@ -790,24 +791,6 @@ fn git_page() -> SettingPage {
                 keys::GIT_USER_EMAIL,
                 "user.email",
                 "全局提交作者邮箱。语义同上；测试与读写均以临时 GIT_CONFIG_GLOBAL 隔离。",
-            ),
-        ]),
-        SettingGroup::new().title("提交签名").items([
-            bool_item(
-                keys::GIT_COMMIT_SIGNING_ENABLED,
-                "启用提交签名",
-                "对应 `commit.gpgsign`；占位，由后续提交流程消费。",
-            ),
-            dropdown_item(
-                keys::GIT_COMMIT_SIGNING_FORMAT,
-                "签名格式",
-                "GPG 或 SSH（`gpg.format`）。",
-                SIGNING_FORMAT_OPTIONS,
-            ),
-            string_item(
-                keys::GIT_COMMIT_SIGNING_KEY,
-                "签名 Key",
-                "GPG key id 或 SSH 公钥路径（`user.signingkey`）。",
             ),
         ]),
         SettingGroup::new().title("Git 可执行").items([string_item(
@@ -1817,8 +1800,6 @@ const AUTO_CRLF_OPTIONS: &[(&str, &str)] = &[
     ("input", "input（提交转 LF）"),
 ];
 
-const SIGNING_FORMAT_OPTIONS: &[(&str, &str)] = &[("gpg", "GPG"), ("ssh", "SSH")];
-
 /// 允许仓库级覆盖的键（供 Repository 页签与测试对齐）。
 pub fn repository_page_keys() -> &'static [&'static str] {
     repo_scoped_keys()
@@ -1859,12 +1840,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pages_cover_all_seven_tabs() {
+    fn pages_cover_all_eight_tabs() {
         let pages = preferences_pages();
         assert_eq!(
             pages.len(),
-            7,
-            "七个分组页签：General/Git/Accounts/External/Appearance/Repository/Advanced"
+            8,
+            "八个分组页签：General/Git/Commit Signing/Accounts/External/Appearance/Repository/Advanced"
         );
     }
 

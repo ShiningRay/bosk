@@ -51,6 +51,10 @@ git-write = { path = "../git-write" }
 #（纯文件读取）。均为同仓 path 依赖，不引入新第三方。
 conflict = { path = "../conflict" }
 batch-engine = { path = "../batch-engine" }
+# 提交/标签签名核心（issue #105 / docs/plan.md §10.15）：GPG/SSH key 发现、
+# git config plan/apply、本地 `%G?` / verify-commit 验证。只读公开 API，
+# 不改动该 crate（#69 已交付）；同仓 path 依赖，不引入新第三方。
+signing = { path = "../signing" }
 
 # dev-dependencies：仅测试用 GPUI 实体级往返测试（TestAppContext），
 # 不影响正常构建产物。

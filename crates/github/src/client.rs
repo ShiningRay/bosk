@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::GitHubError;
 use crate::host::GitHubHost;
 use crate::models::{
-    AuthenticatedUser, BranchRef, CheckRunsResponse, CheckStatus, CombinedStatusResponse, Label,
-    PrFilter, PrState, PullRequest, PullRequestDetail, PullRequestFile, PullRequestFiles,
-    RepositoryRef, User,
+    AuthenticatedUser, BranchRef, CheckRunsResponse, CheckStatus, CombinedStatusResponse,
+    CommitVerification, GpgKey, Label, PrFilter, PrState, PullRequest, PullRequestDetail,
+    PullRequestFile, PullRequestFiles, RepositoryRef, SshSigningKey, User,
 };
 use crate::secret::{SecretToken, redact_text, truncate_chars};
 
@@ -452,6 +452,96 @@ impl GitHubClient {
         self.get_json("/user")
     }
 
+    // -----------------------------------------------------------------------
+    // 签名公钥管理（issue #105 / docs/plan.md §10.15）
+    // -----------------------------------------------------------------------
+
+    /// 列出当前账号已上传的 GPG 公钥：`GET /user/gpg_keys`。
+    pub fn list_gpg_keys(&self) -> Result<Vec<GpgKey>, GitHubError> {
+        self.get_json("/user/gpg_keys")
+    }
+
+    /// 上传 GPG 公钥：`POST /user/gpg_keys`（body: `{ armored_public_key, name? }`）。
+    pub fn create_gpg_key(
+        &self,
+        armored_public_key: &str,
+        name: Option<&str>,
+    ) -> Result<GpgKey, GitHubError> {
+        if armored_public_key.trim().is_empty() {
+            return Err(GitHubError::Config("GPG 公钥不能为空".to_string()));
+        }
+        #[derive(Serialize)]
+        struct Request<'a> {
+            armored_public_key: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<&'a str>,
+        }
+        let request = Request {
+            armored_public_key,
+            name: name.map(str::trim).filter(|name| !name.is_empty()),
+        };
+        self.post_json("/user/gpg_keys", &request)
+    }
+
+    /// 删除已上传的 GPG 公钥：`DELETE /user/gpg_keys/{id}`。
+    pub fn delete_gpg_key(&self, id: u64) -> Result<(), GitHubError> {
+        self.delete_empty(&format!("/user/gpg_keys/{id}"))
+    }
+
+    /// 列出当前账号已上传的 SSH 签名公钥：`GET /user/ssh_signing_keys`。
+    pub fn list_ssh_signing_keys(&self) -> Result<Vec<SshSigningKey>, GitHubError> {
+        self.get_json("/user/ssh_signing_keys")
+    }
+
+    /// 上传 SSH 签名公钥：`POST /user/ssh_signing_keys`（body: `{ key, title? }`）。
+    pub fn create_ssh_signing_key(
+        &self,
+        key: &str,
+        title: Option<&str>,
+    ) -> Result<SshSigningKey, GitHubError> {
+        if key.trim().is_empty() {
+            return Err(GitHubError::Config("SSH 公钥不能为空".to_string()));
+        }
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            title: Option<&'a str>,
+        }
+        let request = Request {
+            key: key.trim(),
+            title: title.map(str::trim).filter(|title| !title.is_empty()),
+        };
+        self.post_json("/user/ssh_signing_keys", &request)
+    }
+
+    /// 删除已上传的 SSH 签名公钥：`DELETE /user/ssh_signing_keys/{id}`。
+    pub fn delete_ssh_signing_key(&self, id: u64) -> Result<(), GitHubError> {
+        self.delete_empty(&format!("/user/ssh_signing_keys/{id}"))
+    }
+
+    /// 读取某个提交的 GitHub 验证状态：
+    /// `GET /repos/{owner}/{repo}/commits/{ref}` → `commit.verification`。
+    pub fn get_commit_verification(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: &str,
+    ) -> Result<CommitVerification, GitHubError> {
+        if owner.trim().is_empty() || repo.trim().is_empty() {
+            return Err(GitHubError::Config("owner/repo 不能为空".to_string()));
+        }
+        if git_ref.trim().is_empty() {
+            return Err(GitHubError::Config("commit ref 不能为空".to_string()));
+        }
+        let path = format!("/repos/{owner}/{repo}/commits/{git_ref}");
+        let response: CommitResponse = self.get_json(&path)?;
+        Ok(response
+            .commit
+            .and_then(|commit| commit.verification)
+            .unwrap_or_default())
+    }
+
     /// PR 列表：`GET /repos/{owner}/{repo}/pulls?state=...`。
     pub fn list_pull_requests(
         &self,
@@ -627,6 +717,18 @@ impl GitHubClient {
         }
         Ok(results)
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitResponse {
+    #[serde(default)]
+    commit: Option<CommitResponseInner>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitResponseInner {
+    #[serde(default)]
+    verification: Option<CommitVerification>,
 }
 
 const PR_LIST_QUERY: &str = r#"
