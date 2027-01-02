@@ -1,0 +1,13 @@
+# Git LFS 检测与提示（Phase 3 / issue #37 核心部分）。
+# 零第三方依赖：仅 std + `git lfs version` / `git lfs ls-files` 子进程（argv 数组）。
+[package]
+name = "lfs"
+description = "Bosk Git LFS detection: lfs availability/version, .gitattributes filter=lfs scan, pointer file detection and install hints"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]

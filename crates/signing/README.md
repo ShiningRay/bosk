@@ -49,6 +49,14 @@ Verified，也不调用 GitHub API。
   传入且 crate 不保存。生成后重新列 secret keys，返回新增 key（优先匹配 email）。
 - `detect_gpg_program()`：先 `PATH` 的 `gpg`，再 Windows Gpg4win /
   Git for Windows 自带路径与 Homebrew / `/usr/bin` 常见位置。
+- GPG 环境检查：`gpg_available()` / `gpg_version()`（执行 `gpg --version`，
+  解析 `GpgVersion { program, version, raw }`），`gpg_version_with(program)`
+  可注入自定义/伪造路径；gpg 缺失返回 `SigningError::ToolNotFound`。
+- **pinentry 说明**：GPG 签名/密钥生成时的口令弹窗由系统
+  `gpg-agent` / `pinentry` 外部配置决定（`~/.gnupg/gpg-agent.conf` 的
+  `pinentry-program` 等），本 crate 不内嵌、不启动、不配置 pinentry，也不保存
+  passphrase；无可用 pinentry 时签名会失败并由 `classify_signing_failure`
+  归类为 `PinentryCancelled` / `Other`。
 
 ## SSH 公钥与 `allowed_signers`（`ssh` 模块）
 
@@ -65,6 +73,33 @@ Verified，也不调用 GitHub API。
   保留；返回 `AllowedSignersUpdate { path, line, changed, entry_count }`。
   `remove_allowed_signer(path, email)` 删除该 email 条目。
 - `detect_ssh_keygen_program()` 探测 `PATH` / Windows Git / OpenSSH 位置。
+
+## SSH agent 与密钥列表（`ssh_agent` 模块）
+
+- `list_ssh_agent_keys()` / `list_ssh_agent_keys_with(&SshAgentOptions)`：
+  执行 `ssh-add -l` 解析 `<bits> <fingerprint> [comment] [(KEYTYPE)]` 为
+  `SshAgentKey { bits, fingerprint, comment, key_type }`，映射
+  `ED25519`/`RSA`/`ECDSA`/`ED25519-SK` 等到 OpenSSH key 类型名。
+  返回 `SshAgentInfo { auth_sock, state, keys, message }`：
+  - exit 0 且有身份 → `SshAgentState::IdentitiesLoaded`；
+  - exit 1 / `The agent has no identities.` → `NoIdentities`（`Ok`，空 keys）；
+  - exit 2 / `Could not open a connection...` 等无 agent 文本 → `NoAgent`
+    （`Ok`，空 keys）；
+  - `ssh-add` 缺失 → `SigningError::ToolNotFound`；其它异常非零退出 →
+    `SigningError::CommandFailed`。
+  `SSH_AUTH_SOCK` 由 `ssh_auth_sock()` 读取（空串视为无），
+  `ssh_auth_sock_from(Option<&OsStr>)` 为纯函数；`SshAgentOptions` 可注入
+  `ssh_add_program` 与 `auth_sock`。
+- `list_ssh_keys(ssh_dir)` / `list_ssh_keys_with(ssh_dir, &SshKeyListOptions)`：
+  合并 `ssh_dir` 下 `*.pub`（路径、comment、`ssh-keygen -lf` 指纹）与 agent
+  已加载身份，返回 `SshKeyListing { keys, agent, warnings }`；
+  `SshKeyEntry { path: Option<PathBuf>, key_type, key_data: Option<String>,
+  comment, fingerprint, in_agent }`。磁盘 key 按文件名排序在前，agent-only key
+  `path = None` 追加在后；指纹匹配决定 `in_agent`（无指纹时退化为
+  comment + key_type 匹配）。目录不存在、无 key、畸形 `.pub`、指纹失败、
+  `ssh-add` 缺失/异常均不整体失败：记入 `warnings`，agent 缺失/异常时
+  `agent.state = Unavailable`，磁盘 key 仍返回且 `in_agent = false`。
+- `detect_ssh_add_program()` 探测 `PATH` / Windows Git / OpenSSH 位置。
 
 ## git config 读写（`config` 模块）
 
@@ -143,10 +178,20 @@ Verified，也不调用 GitHub API。
 - gpg colons fixture（多 UID / 子密钥 / 过期 / 多主键 / 转义 UID / 无邮箱）与
   `%G?` G/B/U/X/Y/R/E/N + 未知码、`verify-commit`/`verify-tag` 输出解析 fixture
   均为单测。
+- SSH agent / 密钥合并已实测（`crates/signing/tests/tool_env.rs`）：真实
+  `ssh-keygen` 生成两把 ed25519 key + fake `ssh-add` shim（已加载两把身份：一把
+  匹配磁盘 key、一把 agent-only；另测 no-agent exit 2、no-identities exit 1、
+  未知失败 exit 42、缺失 `.ssh` 目录、畸形 `.pub`）→ `list_ssh_keys_with`
+  合并结果、`in_agent` 标记、`warnings` 与 `SSH_AUTH_SOCK` 透传均通过；默认
+  `list_ssh_agent_keys()` / `list_ssh_keys()` 在本机真实 agent 上冒烟通过。
+  GPG 环境检查用 fake gpg shim 解析 `9.9.9`、缺失路径 `ToolNotFound` 与真实
+  `gpg --version`（本机 GnuPG 2.4.9）实测。
 - **未验证 / 限制**：
-  - 交互式 pinentry（取消/输入密码）、硬件 key（YubiKey）、ssh-agent 委托签名、
-    key 实际过期/吊销后的真实签名未实测；`KeyExpired` / `PinentryCancelled`
-    仅由输出 fixture 单测与 git/gpg 错误文本分类覆盖。
+  - 交互式 pinentry（取消/输入密码）弹窗本身、硬件 key（YubiKey）、ssh-agent
+    委托签名、key 实际过期/吊销后的真实签名未实测；`KeyExpired` /
+    `PinentryCancelled` 仅由输出 fixture 单测与 git/gpg 错误文本分类覆盖。
+    真实 ssh-agent 加载/删除 key（`ssh-add add/del`）未由本 crate 执行（只读探测
+    `-l`）；agent-only key 的 `key_data` 为 `None`（`ssh-add -l` 不提供 blob）。
   - `gpg --batch --generate-key` 带 passphrase 的参数路径未实测（仅无口令 key
     实测）；`render_gpg_batch_params` 有单测。
   - 非英文 locale 下 git/gpg 的英文错误关键字可能不命中；`%G?` 状态码与

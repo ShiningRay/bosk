@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use signing::{
@@ -17,6 +18,11 @@ use signing::{
 };
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+// Serialize tests that write and spawn wrapper scripts: a concurrent fork in
+// this process can inherit a writable script fd and make the immediate exec
+// fail with ETXTBSY on Linux.
+static SCRIPT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir {
     root: PathBuf,
@@ -131,6 +137,9 @@ fn commit_file(repo: &Path, name: &str, contents: &str, message: &str, env: &[(S
 
 #[test]
 fn git_config_roundtrip_global_local_plan_and_show_origin() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("config");
     let env = isolated_env(&dir.root);
     let repo = init_repo(&dir.root, &env);
@@ -340,6 +349,9 @@ fn git_config_roundtrip_global_local_plan_and_show_origin() {
 
 #[test]
 fn ssh_discovery_allowed_signers_config_and_real_signing() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(ssh_keygen) = detect_ssh_keygen_program() else {
         eprintln!("skip: ssh-keygen not found in PATH");
         return;
@@ -582,27 +594,33 @@ fn write_gpg_wrapper(root: &Path, gpg: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let wrapper = root.join("gpg-wrapper.cmd");
+        let temp_wrapper = root.join("gpg-wrapper.cmd.tmp");
         let script = format!(
             "@echo off\r\ncd /d \"{}\"\r\n\"{}\" --homedir gnupg %*\r\n",
             root.display(),
             gpg.display()
         );
-        fs::write(&wrapper, script).expect("write gpg wrapper");
+        // Temp file + rename: never expose an executable that is still open for
+        // writing while another test thread may fork (Linux ETXTBSY).
+        fs::write(&temp_wrapper, script).expect("write gpg wrapper");
+        fs::rename(&temp_wrapper, &wrapper).expect("rename gpg wrapper");
         wrapper
     }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
         let wrapper = root.join("gpg-wrapper.sh");
+        let temp_wrapper = root.join("gpg-wrapper.sh.tmp");
         let script = format!(
             "#!/bin/sh\ncd '{}' || exit 1\nexec '{}' --homedir gnupg \"$@\"\n",
             root.display(),
             gpg.display()
         );
-        fs::write(&wrapper, script).expect("write gpg wrapper");
-        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        fs::write(&temp_wrapper, script).expect("write gpg wrapper");
+        let mut perms = fs::metadata(&temp_wrapper).unwrap().permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(&wrapper, perms).unwrap();
+        fs::set_permissions(&temp_wrapper, perms).unwrap();
+        fs::rename(&temp_wrapper, &wrapper).expect("rename gpg wrapper");
         wrapper
     }
 }
@@ -621,6 +639,9 @@ fn kill_gpg_agent(root: &Path, gpg: &Path) {
 
 #[test]
 fn gpg_discovery_generation_and_real_signing() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(gpg) = detect_gpg_program() else {
         eprintln!("skip: gpg not found in PATH or known install locations");
         return;

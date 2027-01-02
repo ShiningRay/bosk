@@ -2,6 +2,7 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::{MockResponse, MockServer};
@@ -10,6 +11,11 @@ use github::{
     connect_with_gh_cli, connect_with_pat, load_host_token, validate_token,
 };
 use serde_json::Value;
+
+// Serialize tests that write and spawn fake executable scripts: a concurrent
+// fork in this process can inherit a writable script fd and make the immediate
+// exec fail with ETXTBSY on Linux.
+static SCRIPT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -22,20 +28,29 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn write_fake_gh(tag: &str, windows_body: &str, unix_body: &str) -> (PathBuf, PathBuf) {
     let dir = temp_dir(tag);
     fs::create_dir_all(&dir).expect("create fake gh dir");
-    let path = if cfg!(windows) {
-        let path = dir.join("fake-gh.cmd");
-        fs::write(&path, windows_body.replace('\n', "\r\n")).expect("write fake gh cmd");
-        path
+    let (path, temp_path, body) = if cfg!(windows) {
+        (
+            dir.join("fake-gh.cmd"),
+            dir.join("fake-gh.cmd.tmp"),
+            windows_body.replace('\n', "\r\n"),
+        )
     } else {
-        let path = dir.join("fake-gh.sh");
-        fs::write(&path, unix_body).expect("write fake gh sh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
-        }
-        path
+        (
+            dir.join("fake-gh.sh"),
+            dir.join("fake-gh.sh.tmp"),
+            unix_body.to_owned(),
+        )
     };
+    // Write to a private temp file, then rename: an executable that is spawned
+    // concurrently by another test thread must never be open for writing
+    // (Linux ETXTBSY).
+    fs::write(&temp_path, body).expect("write fake gh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+    }
+    fs::rename(&temp_path, &path).expect("rename fake gh");
     (dir, path)
 }
 
@@ -45,6 +60,9 @@ fn cleanup(dir: &Path) {
 
 #[test]
 fn pat_validation_saves_only_to_token_store_and_never_logs() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let server = MockServer::start(|req, _ix| match (req.method.as_str(), req.path()) {
         ("GET", "/user") => {
             if req.header("authorization") == Some("Bearer ghp_pat_secret_123") {
@@ -94,6 +112,9 @@ fn pat_validation_saves_only_to_token_store_and_never_logs() {
 
 #[test]
 fn gh_cli_token_import_and_connect() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let server = MockServer::start(|req, _ix| match (req.method.as_str(), req.path()) {
         ("GET", "/user") => {
             if req.header("authorization") == Some("Bearer ghp_gh_cli_secret") {
@@ -136,6 +157,9 @@ fn gh_cli_token_import_and_connect() {
 
 #[test]
 fn gh_cli_failures_do_not_echo_output() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // 失败脚本故意把“secret”写到 stdout 与 stderr：错误里不得出现。
     let (dir, failing) = write_fake_gh(
         "fail",
@@ -164,6 +188,9 @@ fn gh_cli_failures_do_not_echo_output() {
 
 #[test]
 fn token_redaction_across_debug_display_and_errors() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let secret = "ghp_echo_token_abc";
     let token = SecretToken::new(secret);
     assert_eq!(format!("{token:?}"), "SecretToken(<redacted>)");
