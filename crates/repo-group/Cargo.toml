@@ -1,0 +1,22 @@
+# RepoGroup（docs/plan.md §10.3，需求③ / GitHub issue #53 核心部分）：
+# submodule 管理（状态解析 / init / deinit / update / sync / 指针变更视图 /
+# 跨仓库批量 update）、worktree 管理（列表 / add / remove / prune / lock /
+# unlock / 分支占用冲突 / 跨 worktree 批量操作）、按 gitdir 串行调度锁。
+#
+# 独立成 crate（members = ["crates/*"] 自动纳入，不改根 Cargo.toml）。
+# 依赖纪律（§6.3）：只复用本仓既有 path crate workspace-scan（用于与扫描模型
+# 互转），零新增第三方依赖；全部 git 操作走系统 git CLI 的 argv 数组，不拼
+# shell 字符串。
+[package]
+name = "repo-group"
+description = "Bosk repo group core (docs/plan.md §10.3 #53): submodule status/init/deinit/update/sync/pointer changes, worktree list/add/remove/prune/lock/unlock, branch occupancy and per-gitdir serialization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+workspace-scan = { path = "../workspace-scan" }
+
+[dev-dependencies]
+# （无：测试全部使用 std + 真实 git 临时仓库/本地 bare 仓库，不 mock。）
