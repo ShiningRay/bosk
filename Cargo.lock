@@ -2329,6 +2329,7 @@ version = "0.1.0"
 dependencies = [
  "conflict",
  "git-engine",
+ "signing",
 ]
 
 [[package]]
@@ -7760,6 +7761,10 @@ dependencies = [
  "errno",
  "libc",
 ]
+
+[[package]]
+name = "signing"
+version = "0.1.0"
 
 [[package]]
 name = "simd-adler32"

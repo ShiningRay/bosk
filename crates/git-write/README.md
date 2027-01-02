@@ -1,12 +1,12 @@
-# git-write — Bosk 提交 / Amend、分支管理、merge / rebase 与 stash / tag 写路径执行器（#24 / #25 / #26 / #28 核心部分）
+# git-write — Bosk 提交 / Amend、分支管理、merge / rebase、stash / tag 与签名写路径执行器（#24 / #25 / #26 / #28 / #69 核心部分）
 
-对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、GitHub issue #24、
-issue #25、issue #26 与 issue #28（核心部分）的 crate。只做写路径执行器：提交面板、
+对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、§10.15、GitHub issue #24、
+issue #25、issue #26、issue #28 与 issue #69（核心部分）的 crate。只做写路径执行器：提交面板、
 分支菜单、交互式 rebase 拖拽排序与 stash/tag 列表/详情视图 UI 拆为后续独立
 issue；本 crate 不改 `crates/git-engine`、`crates/ui-workbench`、`crates/github`、
 根 `Cargo.toml`、`docs/`、`LICENSE`。
 
-依赖：仅 workspace 内 `git-engine` 与 `conflict`（均为 path），**零新增第三方依赖**。
+依赖：仅 workspace 内 `git-engine`、`conflict` 与 `signing`（均为 path），**零新增第三方依赖**。
 全部写操作走系统 `git` CLI 子进程、argv 数组传参，绝不拼 shell 字符串。
 
 ## 能力与 API
@@ -18,11 +18,43 @@ issue；本 crate 不改 `crates/git-engine`、`crates/ui-workbench`、`crates/g
 | 构造引擎（绑定仓库；可指定临时目录） | `GitCliWriteEngine::new(repo)` / `.with_temp_dir(dir)` |
 | 普通提交 / amend / `--allow-empty` | `GitCliWriteEngine::commit(CommitRequest)` → `CommitOutcome { oid, final_message }` |
 | 精确 argv（供日志 / dry-run / 测试） | `GitCliWriteEngine::commit_argv(message_file, amend, allow_empty)` |
-| 失败保留原稿 | `CommitError::Rejected { hook_output, draft }` / `CommitError::Failed { error, draft }` |
+| 带签名覆盖的精确 argv | `GitCliWriteEngine::commit_argv_with_sign(message_file, amend, allow_empty, sign)` |
+| 失败保留原稿 | `CommitError::Rejected { hook_output, draft }` / `CommitError::SigningFailed { kind, error, draft }` / `CommitError::Failed { error, draft }` |
 | 映射到 `WriteErrorKind` | `impl From<CommitError> for WriteError`、`CommitError::kind() / draft() / hook_output() / to_write_error()` |
 
-`CommitRequest` 字段：`message`（原稿）、`amend`、`allow_empty`；自定义 author 与
-GPG/SSH 签名留给后续 #69。
+`CommitRequest` 字段：`message`（原稿）、`amend`、`allow_empty`、`sign: Option<bool>`
+（`None` 遵循 git 配置；`Some(true)` → `-S`；`Some(false)` → `--no-gpg-sign`；
+链式构造 `.with_sign(...)`）。自定义 author 留给后续 issue。
+
+### 提交 / 标签签名（issue #69 核心）
+
+- **提交签名**：`CommitRequest::sign` 在 `commit` 子命令之后插入
+  `signing::commit_sign_args(sign)`（`-S` / `--no-gpg-sign` / 无参数）；`-F <file>`
+  传参不变，钩子语义不变。`WriteOp::Commit` 没有单次签名覆盖字段（`git-engine`
+  不在本任务范围），`plan()`/`run()` 保持无签名参数，遵循 `commit.gpgsign` 配置。
+- **签名失败**：git 因 gpg/ssh-keygen 缺失、未设 `user.signingkey`、key 过期/不可用、
+  pinentry 取消等导致签名失败时返回 `CommitError::SigningFailed { kind, error, draft }`，
+  保留用户原稿；`kind: signing::SigningFailureKind` 分类为
+  `ToolMissing`（gpg/ssh-keygen 无法启动）/ `NoSigningKey` / `KeyExpired` /
+  `PinentryCancelled` / `Other`。映射到 `WriteErrorKind`：`ToolMissing → Spawn`、
+  `NoSigningKey`/`KeyExpired → Precondition`、其余 → `Other`；`WriteError.context =
+  "commit signing"`，消息含修复提示与 `no unsigned fallback is attempted`。
+  **绝不自动降级为未签名提交**（真实 git 临时仓库测试断言 HEAD 不存在/不变、暂存内容
+  保留、无未签名提交）。
+- **显式覆盖**：`Some(false)` 在 `commit.gpgsign=true` 且 `gpg.program` 指向不存在程序
+  时仍成功创建未签名提交（`%G? = N`）；`Some(true)` 在 `commit.gpgsign=false` 时仍强制
+  签名（真实 SSH 签名测试断言 `%G? = G` 且 `git verify-commit` Good）。
+- **标签签名**：`CreateTagRequest` 增加 `sign: bool` 与 `.with_sign(true)`；
+  `with_sign(true)` 必须同时 `annotate = true` 且有非空消息，否则 spawn 前返回
+  `TagError::SignedTagRequiresAnnotation`（`Precondition`）。签名附注 tag argv 为
+  `git -C <repo> tag -s <name> -m <msg> [<target>]`（`-s` 取代 `-a`，不传 `-u`）；
+  签名失败返回 `TagError::SigningFailed { kind, name, error }`（`WriteError.context =
+  "tag signing"`），不创建未签名 tag。`WriteOp::Tag` 与显式 API 都经 `git tag`
+  遵循 `tag.gpgsign` 配置（注意 git 在 `tag.gpgsign=true` 时会对附注 tag 自动签名，
+  且裸轻量 `git tag <name>` 会因缺少 tag 消息失败；本 crate 不额外传 `--no-sign`）。
+- **密钥发现 / git config / 本地验证**：在 `crates/signing`（GPG/SSH key 发现、
+  allowed_signers 幂等维护、git config 计划/应用、`%G?` 与 `git verify-commit` /
+  `verify-tag` 解析）；本 crate 只做写路径签名参数与错误分类的最小改动。
 
 ### 分支管理 / checkout（issue #25）
 
@@ -190,7 +222,8 @@ tag：
 | 能力 | API | 实际 git argv |
 |---|---|---|
 | 创建轻量 tag | `create_tag(CreateTagRequest { name, target: None, annotate: false, message: None })` | `git -C <repo> tag <name> [<target>]` |
-| 创建附注 tag | `create_tag(CreateTagRequest { name, target, annotate: true, message: Some(msg) })` | `git -C <repo> tag -a <name> -m <msg> [<target>]` |
+| 创建附注 tag | `create_tag(CreateTagRequest { name, target, annotate: true, message: Some(msg), sign: false })` | `git -C <repo> tag -a <name> -m <msg> [<target>]` |
+| 创建签名附注 tag | `create_tag(CreateTagRequest::annotated(name, msg).with_sign(true))` | `git -C <repo> tag -s <name> -m <msg> [<target>]` |
 | 删除本地 tag | `delete_tag(name)` → `Result<TagDeleteOutcome, TagError>` | `git -C <repo> tag -d <name>` |
 | 推送 tag 到远端 | `push_tag(remote, name)` → `Result<WriteOutcome, TagError>` | `git -C <repo> push <remote> <name>` |
 | 显式删除远端 tag（可选扩展） | `delete_remote_tag(remote, name)` → `Result<WriteOutcome, TagError>` | `git -C <repo> push <remote> --delete refs/tags/<name>` |
@@ -198,7 +231,8 @@ tag：
 | 精确 argv 辅助函数 | `create_tag_argv` / `create_tag_file_argv` / `delete_tag_argv` / `push_tag_argv` / `delete_remote_tag_argv` | 均返回 `Vec<String>` |
 
 `CreateTagRequest`（`lightweight(name)` / `annotated(name, message)` / `with_target` / `with_annotate` /
-`with_message`）字段 `name`、`target: Option<Oid>`、`annotate`、`message: Option<String>`。
+`with_message` / `with_sign`）字段 `name`、`target: Option<Oid>`、`annotate`、
+`message: Option<String>`、`sign: bool`。
 结果类型：
 
 - `TagOutcome { name, refname, oid, peeled_oid, annotated, stdout }`（附注 tag 的 `oid` 为新 tag
@@ -206,7 +240,7 @@ tag：
 - `TagDeleteOutcome { name, stdout }`；
 - `TagEntry { name, refname, oid, object_type, annotated, peeled_oid, tagger_name, tagger_email, tagger_time }`
   （`tagger_email` 去掉尖括号；轻量 tag 的 tagger 字段与 `peeled_oid` 为 `None`）；
-- `TagError::{AlreadyExists, InvalidName { name, reason, stderr }, NotFound, EmptyMessage { name }, Failed { error }}`
+- `TagError::{AlreadyExists, InvalidName { name, reason, stderr }, NotFound, EmptyMessage { name }, SignedTagRequiresAnnotation { name }, SigningFailed { kind, name, error }, Failed { error }}`
   （`kind()` / `to_write_error()` / `From<TagError> for WriteError`）。
 
 `WriteOp` 对接（`GitWriteEngine::run` / `plan`）：
@@ -529,12 +563,13 @@ tag：
     `%(taggerdate:unix)`）；
   - 不包含 tag 消息正文；按 refname 排序；`TagEntry::target_oid()` 对附注取
     `peeled_oid`，对轻量取 `oid`。
-- **错误模型**：`TagError::{AlreadyExists, InvalidName, NotFound, EmptyMessage}` 均
-  映射 `Precondition`；`Failed { error }` 保留内部 `WriteError.kind`（`LockConflict`
-  / `Remote` / `Precondition` / `Spawn` / `Other`）。`From<TagError> for WriteError`
-  供 trait 路径映射。
-- **未提供**：签名 tag（GPG/SSH）、tag 重命名、tag 消息编辑（`-e`）、tag 详情视图
-  与 UI 列表留给后续 issue；`WriteOp::Tag` 写入使用 `-F`，显式 API 使用 `-m`。
+- **错误模型**：`TagError::{AlreadyExists, InvalidName, NotFound, EmptyMessage,
+  SignedTagRequiresAnnotation}` 均映射 `Precondition`；`SigningFailed { error, .. }` 与
+  `Failed { error }` 保留内部 `WriteError.kind`（`LockConflict` / `Remote` /
+  `Precondition` / `Spawn` / `Other`）。`From<TagError> for WriteError` 供 trait 路径映射。
+- **未提供**：tag 重命名、tag 消息编辑（`-e`）、tag 详情视图与 UI 列表留给后续
+  issue；`WriteOp::Tag` 写入使用 `-F`，显式 API 使用 `-m`。`CreateTagRequest::with_sign(false)`
+  不强制传 `--no-sign`，附注 tag 仍可能被用户 `tag.gpgsign=true` 自动签名（同上）。
 
 ## 钩子 / 模板实测固化（真实 git fixture 仓库，不 mock）
 
@@ -751,8 +786,10 @@ cargo build --release -p git-write
   默认规则（含 submodule 状态）之外的 `status.showUntrackedFiles` 已被显式参数覆盖。
 - 本机工具链 `rustc 1.101.0` 的 stable 缺 `cargo-fmt`，fmt 检查/格式化使用
   `cargo +1.99.1 fmt`；CI 使用其锁定工具链。
-- GPG/SSH 签名、自定义 author/committer、`-m` 多段消息、交互式编辑器路径不在本
-  crate 范围（签名/author 见 #69）。
+- 自定义 author/committer、`-m` 多段消息、交互式编辑器路径不在本 crate 范围。
+  GPG/SSH 签名核心（单次 `-S` / `--no-gpg-sign`、签名附注 tag、失败分类）已在
+  #69 接入；密钥发现、git config 计划/应用与本地验证在 `crates/signing`；签名
+  UI、GitHub 公钥上传与 Verified 徽标拆分到后续独立 issue。
 - 提交面板 UI、分支菜单 / 分支树 UI（`crates/ui-workbench`）按任务范围拆分到后续独立
   issue，未改动。
 - 交互式 rebase 拖拽排序 UI（`crates/ui-workbench`）与 merge/rebase 入口 UI 按任务范围
@@ -768,8 +805,10 @@ cargo build --release -p git-write
   `stash_ref` 非 `stash@{0}`（如 `stash@{2}`）的保留判定（按 oid 核对，逻辑同样适用但未
   单独测试）；`stash_show`/详情、`stash clear`、`--patch` / `--staged` / `--all` 未实现
   （见上）。`stash push -m` 多行消息会被 git 自行折叠为空格（仅探针观察，未作断言）。
-- tag 未验证：GPG/SSH 签名 tag（`tag.gpgsign` 配置与 `-s`/`-u` 不在本 crate 范围，未实测
-  git 配置交互）；`push_tag` 使用裸 `<name>` refspec（按任务要求），当本地分支与 tag
+- tag 未验证：`-u <keyid>` 显式指定签名 key 未提供；`tag.gpgsign` 自动签名交互已在
+  `crates/signing` 真实仓库测试中观察到（附注 tag 自动签名、轻量 tag 因无消息失败），
+  但本 crate 的 `WriteOp::Tag` / `CreateTagRequest` 在 `tag.gpgsign=true` 下的每种
+  组合未逐一断言；`push_tag` 使用裸 `<name>` refspec（按任务要求），当本地分支与 tag
   同名时 git 的解析行为未测（`delete_remote_tag` 显式使用 `refs/tags/<name>`）；
   HTTPS/SSH 真实远端推送/删除与凭据助手交互、远端服务端 tag 保护/pre-receive 钩子拒绝
   仅通过本地 bare 远端实测，未验证网络远端；非英文 locale 下 `AlreadyExists`/
@@ -777,3 +816,11 @@ cargo build --release -p git-write
   `list_tags` 不返回 tag 消息正文，嵌套附注 tag 的 `peeled_oid` 未单独验证。
 - stash/tag 的列表与详情视图 UI 按任务范围拆分到后续 UI issue，未改动
   `crates/ui-workbench` / `crates/github`。
+- 签名（#69 核心）本机（Windows，git 2.55.0.windows.3，GnuPG 2.4.9，OpenSSH ssh-keygen）
+  真实 SSH 签名（`-S` / `-s`、`commit.gpgsign`、单次覆盖、`git verify-commit` /
+  `verify-tag`、allowed_signers）全部实测通过；GPG 真实签名与验证在
+  `crates/signing/tests/signing_e2e.rs` 用临时 GNUPGHOME 实测通过。签名失败分类
+  依赖英文 git/gpg stderr 关键字（非英文 locale 下可能退化为通用 `Other`，仍不降级）；
+  本机没有交互式 pinentry/硬件 key/ssh-agent 场景与 key 过期/吊销真实签名测试，
+  `KeyExpired` / `PinentryCancelled` 仅经输出 fixture 单测。GitHub 公钥上传与
+  Verified API 拆到后续 issue，未验证。

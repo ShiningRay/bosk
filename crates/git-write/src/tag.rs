@@ -42,6 +42,9 @@ pub struct CreateTagRequest {
     /// 附注 tag 消息（`-m <message>`）；轻量 tag 必须为 `None`。消息不能为空/
     /// 全空白或含 NUL；换行原样作为单个 argv 元素传入。
     pub message: Option<String>,
+    /// `true` → 签名附注 tag（`-s`，取代 `-a`）；必须同时 `annotate = true`
+    /// 且有非空消息。签名失败不降级为未签名 tag。
+    pub sign: bool,
 }
 
 impl CreateTagRequest {
@@ -52,6 +55,7 @@ impl CreateTagRequest {
             target: None,
             annotate: false,
             message: None,
+            sign: false,
         }
     }
 
@@ -62,6 +66,7 @@ impl CreateTagRequest {
             target: None,
             annotate: true,
             message: Some(message.into()),
+            sign: false,
         }
     }
 
@@ -80,6 +85,12 @@ impl CreateTagRequest {
     /// 设置消息。
     pub fn with_message(mut self, message: impl Into<String>) -> Self {
         self.message = Some(message.into());
+        self
+    }
+
+    /// 设置是否签名附注 tag（`-s`）；需配合 `annotate = true` 使用。
+    pub fn with_sign(mut self, sign: bool) -> Self {
+        self.sign = sign;
         self
     }
 }
@@ -151,8 +162,12 @@ impl GitCliWriteEngine {
     /// 纯函数：不做参数校验（执行时由 [`Self::create_tag`] 在 spawn 前校验）。
     pub fn create_tag_argv(&self, request: &CreateTagRequest) -> Vec<String> {
         let mut argv = git::base_argv(self.repo(), "tag");
-        if request.annotate {
-            argv.push("-a".to_owned());
+        if request.annotate || request.sign {
+            if request.sign {
+                argv.extend(signing::tag_sign_args(true));
+            } else {
+                argv.push("-a".to_owned());
+            }
             argv.push(request.name.clone());
             if let Some(message) = &request.message {
                 argv.push("-m".to_owned());
@@ -391,6 +406,11 @@ impl GitCliWriteEngine {
 
 fn validate_create_request(repo: &Path, request: &CreateTagRequest) -> Result<(), TagError> {
     validate_tag_name(repo, &request.name)?;
+    if request.sign && !request.annotate {
+        return Err(TagError::SignedTagRequiresAnnotation {
+            name: request.name.clone(),
+        });
+    }
     if request.annotate {
         match request.message.as_deref() {
             None => {
@@ -702,6 +722,21 @@ fn classify_tag_create_failure(name: &str, output: &git::WriteCommandOutput) -> 
             &format!("tag create '{name}'"),
             output,
         );
+    }
+    if let Some(signing_kind) =
+        signing::classify_signing_failure(&format!("{}\n{}", output.stderr, output.stdout))
+    {
+        let error = git::signing_write_error(
+            "tag signing",
+            output.exit_code,
+            &output.stderr,
+            signing_kind,
+        );
+        return TagError::SigningFailed {
+            kind: signing_kind,
+            name: name.to_owned(),
+            error: Box::new(error),
+        };
     }
     if lower.contains("already exists") {
         return TagError::AlreadyExists {

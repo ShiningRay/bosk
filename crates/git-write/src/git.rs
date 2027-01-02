@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use git_engine::{WriteError, WriteErrorKind};
+use signing::{SigningFailureKind, classify_signing_failure};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -373,6 +374,25 @@ pub(crate) fn classify_commit_failure(
     let summary = first_nonempty_line(stderr)
         .or_else(|| first_nonempty_line(stdout))
         .unwrap_or("no output");
+    if is_lock_conflict(&combined_lower) {
+        return WriteError {
+            kind: WriteErrorKind::LockConflict,
+            context: "commit",
+            message: format!(
+                "git commit failed{}: {summary}",
+                exit_code
+                    .map(|code| format!(" (exit {code})"))
+                    .unwrap_or_default()
+            ),
+            lock_conflict: true,
+            hook_rejected: None,
+            exit_code,
+            stderr: stderr.to_owned(),
+        };
+    }
+    if let Some(signing_kind) = classify_signing_failure(&format!("{stderr}\n{stdout}")) {
+        return signing_write_error("commit signing", exit_code, stderr, signing_kind);
+    }
     let message = format!(
         "git commit failed{}: {}",
         exit_code
@@ -380,17 +400,6 @@ pub(crate) fn classify_commit_failure(
             .unwrap_or_default(),
         summary
     );
-    if is_lock_conflict(&combined_lower) {
-        return WriteError {
-            kind: WriteErrorKind::LockConflict,
-            context: "commit",
-            message,
-            lock_conflict: true,
-            hook_rejected: None,
-            exit_code,
-            stderr: stderr.to_owned(),
-        };
-    }
     let kind = if is_precondition(&combined_lower) {
         WriteErrorKind::Precondition
     } else {
@@ -400,6 +409,38 @@ pub(crate) fn classify_commit_failure(
         kind,
         context: "commit",
         message,
+        lock_conflict: false,
+        hook_rejected: None,
+        exit_code,
+        stderr: stderr.to_owned(),
+    }
+}
+
+/// 签名失败到 [`WriteError`] 的清晰错误（带分类与修复提示）。
+pub(crate) fn signing_write_error(
+    context: &'static str,
+    exit_code: Option<i32>,
+    stderr: &str,
+    signing_kind: SigningFailureKind,
+) -> WriteError {
+    let summary = first_nonempty_line(stderr).unwrap_or("no output");
+    let kind = match signing_kind {
+        SigningFailureKind::ToolMissing => WriteErrorKind::Spawn,
+        SigningFailureKind::NoSigningKey | SigningFailureKind::KeyExpired => {
+            WriteErrorKind::Precondition
+        }
+        SigningFailureKind::PinentryCancelled | SigningFailureKind::Other => WriteErrorKind::Other,
+    };
+    WriteError {
+        kind,
+        context,
+        message: format!(
+            "git {context} failed{}: {summary}; {}; no unsigned fallback is attempted",
+            exit_code
+                .map(|code| format!(" (exit {code})"))
+                .unwrap_or_default(),
+            signing_kind.hint()
+        ),
         lock_conflict: false,
         hook_rejected: None,
         exit_code,
