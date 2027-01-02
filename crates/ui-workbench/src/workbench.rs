@@ -9,20 +9,25 @@
 
 use std::{path::Path, path::PathBuf, time::Duration};
 
+use github::{MyWorkFilter, MyWorkItem, NotificationEvent};
 use gpui_kit::component::dock::{DockArea, DockEvent, DockSkin};
+use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _, KeyBinding,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement as _, KeyBinding, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
     Window, div, px, rgb,
 };
 
 use crate::commit_graph::{CommitGraphSession, SessionEntry, SessionRegistry};
-use crate::github_pr::{PrConfig, PrHub};
-use crate::panels::install_default_layout;
+use crate::github_pr::{PrConfig, PrHub, PrPhase, PrSnapshot};
+use crate::my_work::{MyWorkHub, MyWorkOptions, MyWorkPhase, MyWorkSnapshot};
+use crate::panels::{activate_pr_panel, install_default_layout};
 use crate::preferences::{SettingsGlobal, open_preferences};
 use crate::state::{LayoutStore, TabState, WorkbenchState};
+use crate::virtual_list::{RowProvider, VirtualListDelegate, virtual_list_state};
 
 pub const WINDOW_TITLE: &str = "Bosk Phase 1 Workbench";
 
@@ -108,6 +113,267 @@ pub fn default_repos() -> Vec<PathBuf> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// 通知中心 / My Work 虚拟行数据源（#68）
+// ---------------------------------------------------------------------------
+
+/// 通知中心聚合条目（某仓库标签下的单条通知事件）。
+#[derive(Debug, Clone)]
+pub struct NotificationCenterEntry {
+    pub tab_ix: usize,
+    pub full_name: String,
+    pub event: NotificationEvent,
+}
+
+/// 通知中心虚拟列表行（点击 → 切仓库标签 + 选中 PR + 切 PR 面板 + 标已读）。
+pub struct NotificationCenterRows {
+    view: WeakEntity<WorkbenchView>,
+}
+
+impl RowProvider for NotificationCenterRows {
+    fn rows(&self, cx: &App) -> usize {
+        let Some(entity) = self.view.upgrade() else {
+            return 0;
+        };
+        entity.read(cx).aggregate_notifications().len()
+    }
+
+    fn render_row(&mut self, row: usize, cx: &App) -> AnyElement {
+        let Some(entity) = self.view.upgrade() else {
+            return div().h(px(34.0)).w_full().into_any_element();
+        };
+        let entry = entity
+            .read(cx)
+            .aggregate_notifications()
+            .into_iter()
+            .nth(row);
+        let Some(entry) = entry else {
+            return div().h(px(34.0)).w_full().into_any_element();
+        };
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let kind = entry.event.kind;
+        let color_u32 = match kind {
+            github::NotificationKind::ReviewRequested => 0x4c8bf5,
+            github::NotificationKind::Approved => 0x2fbf71,
+            github::NotificationKind::ChangesRequested => 0xe5b445,
+            github::NotificationKind::ChecksFailed => 0xcf222e,
+        };
+        let color: gpui_kit::Hsla = rgb(color_u32).into();
+        let unread = !entry.event.read;
+        let icon = SharedString::from(kind.icon());
+        let kind_label = SharedString::from(kind.label());
+        let title = SharedString::from(format!(
+            "{}#{} {}",
+            entry.full_name, entry.event.number, entry.event.title
+        ));
+        let detail = SharedString::from(format!(
+            "{}{}",
+            entry.event.detail,
+            entry
+                .event
+                .branch
+                .as_deref()
+                .map(|branch| format!(" · {branch}"))
+                .unwrap_or_default()
+        ));
+        let view = self.view.clone();
+        let click_entry = entry.clone();
+        let row_id = SharedString::from(format!("notification-row-{row}"));
+        h_flex()
+            .id(ElementId::Name(row_id))
+            .test_support()
+            .h(px(34.0))
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .text_size(px(11.0))
+            .when(unread, |el| el.bg(rgb(0x1b2434)))
+            .hover(|el| el.bg(rgb(0x1f2937)))
+            .on_click(move |_event, window, cx: &mut App| {
+                let _ = view.update(cx, |view, cx| {
+                    let entry = click_entry.clone();
+                    if let Some(hub) = view
+                        .tabs
+                        .get(entry.tab_ix)
+                        .and_then(|tab| tab.session.as_ref())
+                        .and_then(|session| session.pr_hub())
+                    {
+                        hub.mark_notification_read(&entry.event.id);
+                    }
+                    let opened = view.open_pr_from_inbox(
+                        &entry.full_name,
+                        entry.event.number,
+                        entry.event.branch.clone(),
+                        window,
+                        cx,
+                    );
+                    if opened {
+                        view.show_notifications = false;
+                    }
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .w(px(12.0))
+                    .flex_none()
+                    .text_color(color)
+                    .child(SharedString::from(if unread { "●" } else { " " })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(color.opacity(0.18))
+                    .text_color(color)
+                    .child(SharedString::from(format!("{icon} {kind_label}"))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(if unread { foreground } else { muted })
+                    .child(title),
+            )
+            .child(
+                div()
+                    .max_w(px(320.0))
+                    .flex_none()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(muted)
+                    .child(detail),
+            )
+            .into_any_element()
+    }
+}
+
+/// My Work 收件箱虚拟列表行（点击 → 打开对应仓库标签 / 提示未打开）。
+pub struct MyWorkRows {
+    view: WeakEntity<WorkbenchView>,
+}
+
+impl RowProvider for MyWorkRows {
+    fn rows(&self, cx: &App) -> usize {
+        let Some(entity) = self.view.upgrade() else {
+            return 0;
+        };
+        entity
+            .read(cx)
+            .my_work_snapshot()
+            .map(|snapshot| snapshot.filtered_items().len())
+            .unwrap_or(0)
+    }
+
+    fn render_row(&mut self, row: usize, cx: &App) -> AnyElement {
+        let Some(entity) = self.view.upgrade() else {
+            return div().h(px(38.0)).w_full().into_any_element();
+        };
+        let item: Option<MyWorkItem> = entity
+            .read(cx)
+            .my_work_snapshot()
+            .and_then(|snapshot| snapshot.filtered_items().into_iter().nth(row));
+        let Some(item) = item else {
+            return div().h(px(38.0)).w_full().into_any_element();
+        };
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let state_color: gpui_kit::Hsla = match item.display_state() {
+            "Open" => rgb(0x2fbf71).into(),
+            "Draft" => rgb(0x8b949e).into(),
+            "Merged" => rgb(0x8957e5).into(),
+            _ => rgb(0xcf222e).into(),
+        };
+        let repo = SharedString::from(format!("{}#{}", item.repo, item.number));
+        let title = SharedString::from(item.title.clone());
+        let state_label = SharedString::from(item.display_state());
+        let meta = SharedString::from(format!(
+            "{} · {} · {}{}",
+            item.category_labels(),
+            item.author.as_deref().unwrap_or("unknown"),
+            item.head_ref.as_deref().unwrap_or("?"),
+            item.checks_state
+                .map(|state| format!(" · checks {}", state.as_str()))
+                .unwrap_or_default()
+        ));
+        let view = self.view.clone();
+        let click_item = item.clone();
+        let row_id = SharedString::from(format!("my-work-row-{row}"));
+        h_flex()
+            .id(ElementId::Name(row_id))
+            .test_support()
+            .h(px(38.0))
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .text_size(px(11.0))
+            .hover(|el| el.bg(rgb(0x1f2937)))
+            .on_click(move |_event, window, cx: &mut App| {
+                let _ = view.update(cx, |view, cx| {
+                    let opened = view.open_pr_from_inbox(
+                        &click_item.repo,
+                        click_item.number,
+                        click_item.head_ref.clone(),
+                        window,
+                        cx,
+                    );
+                    if opened {
+                        view.show_my_work = false;
+                    }
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .w(px(150.0))
+                    .flex_none()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(muted)
+                    .child(repo),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(foreground)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .max_w(px(240.0))
+                    .flex_none()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(muted)
+                    .child(meta),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(state_color.opacity(0.18))
+                    .text_color(state_color)
+                    .child(state_label),
+            )
+            .into_any_element()
+    }
+}
+
 struct RepoTab {
     path: PathBuf,
     area: Entity<DockArea>,
@@ -142,6 +408,19 @@ pub struct WorkbenchView {
     /// 根视图焦点：Ctrl/Cmd+1..9 的动作从焦点沿祖先链冒泡，必须先落到
     /// 本视图焦点（根 div track_focus 同一把手），键盘切签才能命中根容器。
     focus: FocusHandle,
+    /// 跨仓库 My Work 收件箱 Hub（#68；惰性加载，不在构造时触碰 keychain）。
+    my_work: Option<std::sync::Arc<MyWorkHub>>,
+    /// 通知中心浮层是否展开（#68）。
+    show_notifications: bool,
+    /// My Work 收件箱浮层是否展开（#68）。
+    show_my_work: bool,
+    /// 全局工作台提示（通知/收件箱点击目标未打开等）。
+    workspace_notice: Option<SharedString>,
+    notification_list: Entity<ListState<VirtualListDelegate<NotificationCenterRows>>>,
+    my_work_list: Entity<ListState<VirtualListDelegate<MyWorkRows>>>,
+    /// 各标签 PR Hub 已观测 revision（后台泵去重）。
+    seen_pr_revisions: Vec<u64>,
+    seen_my_work_revision: u64,
 }
 
 impl WorkbenchView {
@@ -183,6 +462,32 @@ impl WorkbenchView {
             default_repos().into_iter().map(|p| (p, None)).collect()
         };
 
+        let weak_view = cx.weak_entity();
+        let notification_list = virtual_list_state(
+            NotificationCenterRows {
+                view: weak_view.clone(),
+            },
+            window,
+            cx,
+        );
+        let my_work_list = virtual_list_state(MyWorkRows { view: weak_view }, window, cx);
+        let my_work = {
+            let (configured_host, login) = if cx.has_global::<SettingsGlobal>() {
+                let settings = cx.global::<SettingsGlobal>().store.resolve();
+                (
+                    settings.accounts.github_host,
+                    settings.accounts.github_login,
+                )
+            } else {
+                ("github.com".to_string(), String::new())
+            };
+            Some(MyWorkHub::new_production(
+                std::sync::Arc::new(github::KeyringTokenStore::new()),
+                configured_host,
+                login,
+                MyWorkOptions::default(),
+            ))
+        };
         let mut view = Self {
             store,
             tabs: Vec::new(),
@@ -190,11 +495,20 @@ impl WorkbenchView {
             save_pending: false,
             preferences_opens: 0,
             focus: cx.focus_handle(),
+            my_work,
+            show_notifications: false,
+            show_my_work: false,
+            workspace_notice: None,
+            notification_list,
+            my_work_list,
+            seen_pr_revisions: Vec::new(),
+            seen_my_work_revision: 0,
         };
         for (ix, (path, tab_state)) in entries.into_iter().enumerate() {
             view.tabs
                 .push(view.build_tab(ix, path, tab_state, window, cx));
         }
+        view.seen_pr_revisions = vec![0; view.tabs.len()];
         if let Some(state) = saved.as_ref() {
             view.active = state
                 .clamped_active()
@@ -227,6 +541,24 @@ impl WorkbenchView {
         // 注册 workbench 句柄（PR 面板打开 worktree 标签用）。
         let weak_self = cx.weak_entity();
         cx.default_global::<WorkbenchOpener>().view = Some(weak_self);
+        // 后台泵（#68）：定时触发限频通知轮询 / My Work 自动刷新，并轮询
+        // snapshot revision 变化刷新标签栏徽标与浮层（主线程无 IO）。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        view.poll_background(cx);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
         view
     }
 
@@ -254,23 +586,30 @@ impl WorkbenchView {
         // 每仓库标签一个 GitHub PR Hub（issue #66）：remote / keychain 检测
         // 与 API 请求都在后台线程（不阻塞 UI）；无 GitHub remote 时优雅提示。
         if let Some(session) = session.as_ref() {
-            let (configured_host, login) = if cx.has_global::<SettingsGlobal>() {
-                let settings = cx.global::<SettingsGlobal>().store.resolve();
-                (
-                    settings.accounts.github_host,
-                    settings.accounts.github_login,
-                )
+            let override_factory = cx
+                .try_global::<crate::github_pr::PrHubFactoryOverride>()
+                .and_then(|override_global| override_global.factory.clone());
+            let pr_hub = if let Some(factory) = override_factory {
+                factory(session.repo_path(), std::sync::Arc::clone(session.engine()))
             } else {
-                ("github.com".to_string(), String::new())
+                let (configured_host, login) = if cx.has_global::<SettingsGlobal>() {
+                    let settings = cx.global::<SettingsGlobal>().store.resolve();
+                    (
+                        settings.accounts.github_host,
+                        settings.accounts.github_login,
+                    )
+                } else {
+                    ("github.com".to_string(), String::new())
+                };
+                let config = PrConfig::production(
+                    std::sync::Arc::clone(session.engine()),
+                    session.repo_path().to_path_buf(),
+                    std::sync::Arc::new(github::KeyringTokenStore::new()),
+                    configured_host,
+                    login,
+                );
+                PrHub::new_production(config)
             };
-            let config = PrConfig::production(
-                std::sync::Arc::clone(session.engine()),
-                session.repo_path().to_path_buf(),
-                std::sync::Arc::new(github::KeyringTokenStore::new()),
-                configured_host,
-                login,
-            );
-            let pr_hub = PrHub::new_production(config);
             session.attach_pr_hub(pr_hub);
         }
         let entry = SessionEntry {
@@ -352,6 +691,188 @@ impl WorkbenchView {
             .and_then(|session| session.pr_hub())
     }
 
+    /// 注入 My Work Hub（测试用；生产在 `new` 中构造 keychain 版本）。
+    pub fn set_my_work_hub(&mut self, hub: std::sync::Arc<MyWorkHub>) {
+        self.my_work = Some(hub);
+    }
+
+    pub fn my_work_hub(&self) -> Option<&std::sync::Arc<MyWorkHub>> {
+        self.my_work.as_ref()
+    }
+
+    pub fn my_work_snapshot(&self) -> Option<MyWorkSnapshot> {
+        self.my_work.as_ref().map(|hub| hub.snapshot())
+    }
+
+    pub fn show_notifications(&self) -> bool {
+        self.show_notifications
+    }
+
+    pub fn show_my_work(&self) -> bool {
+        self.show_my_work
+    }
+
+    pub fn workspace_notice(&self) -> Option<&str> {
+        self.workspace_notice.as_deref()
+    }
+
+    pub fn active_tab(&self) -> usize {
+        self.active
+    }
+
+    /// 汇总所有打开仓库标签的通知（按时间倒序；虚拟 List 数据源）。
+    pub fn aggregate_notifications(&self) -> Vec<NotificationCenterEntry> {
+        let mut entries = Vec::new();
+        for (tab_ix, tab) in self.tabs.iter().enumerate() {
+            let Some(hub) = tab.session.as_ref().and_then(|session| session.pr_hub()) else {
+                continue;
+            };
+            let snapshot: PrSnapshot = hub.snapshot();
+            let full_name = match &snapshot.phase {
+                PrPhase::Ready { full_name, .. } => full_name.clone(),
+                _ => continue,
+            };
+            for event in snapshot.notifications.iter() {
+                entries.push(NotificationCenterEntry {
+                    tab_ix,
+                    full_name: full_name.clone(),
+                    event: event.clone(),
+                });
+            }
+        }
+        entries.sort_by(|a, b| {
+            b.event
+                .created_at
+                .cmp(&a.event.created_at)
+                .then_with(|| a.full_name.cmp(&b.full_name))
+                .then_with(|| a.event.number.cmp(&b.event.number))
+                .then_with(|| a.event.kind.sort_key().cmp(&b.event.kind.sort_key()))
+        });
+        entries
+    }
+
+    /// 所有标签未读通知总数（标签栏徽标）。
+    pub fn total_unread_notifications(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter_map(|tab| tab.session.as_ref().and_then(|session| session.pr_hub()))
+            .map(|hub| hub.unread_notifications())
+            .sum()
+    }
+
+    /// 后台泵轮询入口：触发到期的通知轮询 / My Work 自动刷新，并检测
+    /// snapshot revision 变化刷新 UI（无主线程 IO）。返回是否有变化。
+    pub fn poll_background(&mut self, cx: &mut Context<Self>) -> bool {
+        for tab in &self.tabs {
+            if let Some(hub) = tab.session.as_ref().and_then(|session| session.pr_hub()) {
+                hub.maybe_poll_notifications();
+            }
+        }
+        if let Some(my_work) = &self.my_work {
+            my_work.maybe_auto_refresh();
+        }
+        if self.seen_pr_revisions.len() != self.tabs.len() {
+            self.seen_pr_revisions = vec![0; self.tabs.len()];
+        }
+        let mut changed = false;
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let revision = tab
+                .session
+                .as_ref()
+                .and_then(|session| session.pr_hub())
+                .map(|hub| hub.snapshot().revision)
+                .unwrap_or(0);
+            if revision != self.seen_pr_revisions[ix] {
+                self.seen_pr_revisions[ix] = revision;
+                changed = true;
+            }
+        }
+        let my_work_revision = self
+            .my_work
+            .as_ref()
+            .map(|hub| hub.snapshot().revision)
+            .unwrap_or(0);
+        if my_work_revision != self.seen_my_work_revision {
+            self.seen_my_work_revision = my_work_revision;
+            changed = true;
+        }
+        if changed {
+            self.notification_list.update(cx, |_, cx| cx.notify());
+            self.my_work_list.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+        changed
+    }
+
+    /// 手动刷新所有标签的通知（限频仅约束自动轮询，手动不受限）。
+    pub fn poll_all_notifications(&self) {
+        for tab in &self.tabs {
+            if let Some(hub) = tab.session.as_ref().and_then(|session| session.pr_hub()) {
+                hub.poll_notifications();
+            }
+        }
+    }
+
+    /// 全部通知标为已读。
+    pub fn mark_all_notifications_read(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if let Some(hub) = tab.session.as_ref().and_then(|session| session.pr_hub()) {
+                hub.mark_all_notifications_read();
+            }
+        }
+        self.notification_list.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    /// 打开通知 / My Work 指向的 PR：切到对应仓库标签、选中 PR、切换到
+    /// PR 面板；仓库未打开时给出明确提示（不静默失败）。
+    pub fn open_pr_from_inbox(
+        &mut self,
+        repo: &str,
+        number: u64,
+        branch: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tab_ix = self.tabs.iter().position(|tab| {
+            tab.session
+                .as_ref()
+                .and_then(|session| session.pr_hub())
+                .is_some_and(|hub| {
+                    matches!(
+                        &hub.snapshot().phase,
+                        PrPhase::Ready { full_name, .. } if full_name.eq_ignore_ascii_case(repo)
+                    )
+                })
+        });
+        let Some(tab_ix) = tab_ix else {
+            self.workspace_notice = Some(SharedString::from(format!(
+                "仓库 {repo} 未在 workbench 打开：请先在标签栏打开该仓库（可在终端 `ui-workbench <path>` 或 checkout 后打开），再点击通知/收件箱条目"
+            )));
+            cx.notify();
+            return false;
+        };
+        self.activate_tab(tab_ix, cx);
+        if let Some(hub) = self.tabs[tab_ix]
+            .session
+            .as_ref()
+            .and_then(|session| session.pr_hub())
+        {
+            hub.select_pr(number);
+        }
+        let area = self.tabs[tab_ix].area.downgrade();
+        activate_pr_panel(Some(&area), window, cx);
+        let branch = branch
+            .filter(|branch| !branch.is_empty())
+            .map(|branch| format!("（分支 {branch}）"))
+            .unwrap_or_default();
+        self.workspace_notice = Some(SharedString::from(format!(
+            "已跳转到 {repo}#{number}{branch}"
+        )));
+        cx.notify();
+        true
+    }
+
     /// 当前打开的仓库标签路径（测试与诊断用）。
     pub fn tab_paths(&self) -> Vec<PathBuf> {
         self.tabs.iter().map(|tab| tab.path.clone()).collect()
@@ -372,6 +893,7 @@ impl WorkbenchView {
         let ix = self.tabs.len();
         let tab = self.build_tab(ix, path, None, window, cx);
         self.tabs.push(tab);
+        self.seen_pr_revisions.push(0);
         self.activate_tab(ix, cx);
         ix
     }
@@ -545,6 +1067,74 @@ impl WorkbenchView {
             .child(div().flex_1())
             .child(
                 div()
+                    .id(ElementId::Name("workbench-notifications".into()))
+                    .test_support()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_size(px(11.0))
+                    .when(self.show_notifications, |el| {
+                        el.bg(rgb(0x2b3648)).text_color(rgb(0xdde6f0))
+                    })
+                    .when(!self.show_notifications, |el| {
+                        el.text_color(if self.total_unread_notifications() > 0 {
+                            gpui_kit::Hsla::from(rgb(0xe5b445))
+                        } else {
+                            theme.muted_foreground
+                        })
+                    })
+                    .hover(|el| el.bg(rgb(0x1f2937)))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.show_notifications = !this.show_notifications;
+                        if this.show_notifications {
+                            this.show_my_work = false;
+                            this.workspace_notice = None;
+                            this.poll_all_notifications();
+                        }
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(format!(
+                        "通知 ({})",
+                        self.total_unread_notifications()
+                    ))),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name("workbench-my-work".into()))
+                    .test_support()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_size(px(11.0))
+                    .when(self.show_my_work, |el| {
+                        el.bg(rgb(0x2b3648)).text_color(rgb(0xdde6f0))
+                    })
+                    .when(!self.show_my_work, |el| {
+                        el.text_color(theme.muted_foreground)
+                    })
+                    .hover(|el| el.bg(rgb(0x1f2937)))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.show_my_work = !this.show_my_work;
+                        if this.show_my_work {
+                            this.show_notifications = false;
+                            this.workspace_notice = None;
+                            if let Some(hub) = &this.my_work {
+                                hub.activate();
+                                hub.refresh();
+                            }
+                            this.my_work_list.update(cx, |_, cx| cx.notify());
+                        }
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(format!(
+                        "My Work ({})",
+                        self.my_work_snapshot()
+                            .map(|snapshot| snapshot.items.len())
+                            .unwrap_or(0)
+                    ))),
+            )
+            .child(
+                div()
                     .id(ElementId::Name("open-preferences".into()))
                     .px_2()
                     .py_1()
@@ -566,6 +1156,292 @@ impl WorkbenchView {
             );
         bar
     }
+
+    fn overlay_button(
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let on_click = std::rc::Rc::new(on_click);
+        div()
+            .id(ElementId::Name(SharedString::from(id)))
+            .test_support()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .border_1()
+            .border_color(border)
+            .text_size(px(11.0))
+            .text_color(muted)
+            .hover(move |el| el.bg(rgb(0x1f2937)).text_color(foreground))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                on_click(this, cx);
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_notification_center(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let count = self.aggregate_notifications().len();
+        let unread = self.total_unread_notifications();
+        let mut column = v_flex()
+            .w_full()
+            .flex_none()
+            .border_b_1()
+            .border_color(border)
+            .bg(rgb(0x161b22));
+        let header = h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .text_size(px(11.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(foreground)
+                    .child(SharedString::from(format!(
+                        "通知中心 · 共 {count} 条 · 未读 {unread}"
+                    ))),
+            )
+            .child(Self::overlay_button(
+                "workbench-notifications-refresh",
+                "刷新通知",
+                cx,
+                |this, cx| {
+                    this.poll_all_notifications();
+                    this.notification_list.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                },
+            ))
+            .child(Self::overlay_button(
+                "workbench-notifications-read-all",
+                "全部已读",
+                cx,
+                |this, cx| this.mark_all_notifications_read(cx),
+            ))
+            .child(Self::overlay_button(
+                "workbench-notifications-close",
+                "关闭",
+                cx,
+                |this, cx| {
+                    this.show_notifications = false;
+                    cx.notify();
+                },
+            ));
+        column = column.child(header);
+        if count == 0 {
+            column = column.child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_2()
+                    .text_size(px(11.0))
+                    .text_color(muted)
+                    .whitespace_normal()
+                    .child("暂无高信号通知（review requested / approved / changes requested / checks failed）。仅轮询已打开仓库标签的 open PR 状态变化（默认 20s 限频）；系统级 OS toast 当前未实现（不引入跨平台新依赖），使用应用内通知中心 + 徽标。"),
+            );
+        } else {
+            column = column.child(
+                div()
+                    .w_full()
+                    .h(px(220.0))
+                    .min_h_0()
+                    .child(List::new(&self.notification_list)),
+            );
+        }
+        column
+    }
+
+    fn render_my_work(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let snapshot = self.my_work_snapshot();
+        let filter = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.filter)
+            .unwrap_or(MyWorkFilter::All);
+        let mut column = v_flex()
+            .w_full()
+            .flex_none()
+            .border_b_1()
+            .border_color(border)
+            .bg(rgb(0x161b22));
+        let total = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.items.len())
+            .unwrap_or(0);
+        let mut header = h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .text_size(px(11.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(foreground)
+                    .child(SharedString::from(format!(
+                        "My Work 收件箱 · 跨仓库 · 共 {total} 条"
+                    ))),
+            );
+        for item in MyWorkFilter::ALL {
+            let active = item == filter;
+            let count = snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.count_for(item))
+                .unwrap_or(0);
+            let id = SharedString::from(format!("workbench-my-work-filter-{}", item.as_str()));
+            let label = SharedString::from(format!("{} ({count})", item.label()));
+            header = header.child(
+                div()
+                    .id(ElementId::Name(id))
+                    .test_support()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if active { rgb(0x4c8bf5).into() } else { border })
+                    .bg(if active {
+                        rgb(0x24304a).into()
+                    } else {
+                        cx.theme().background
+                    })
+                    .text_color(if active { rgb(0xdde6f0).into() } else { muted })
+                    .hover(|el| el.bg(rgb(0x1f2937)))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if let Some(hub) = &this.my_work {
+                            hub.set_filter(item);
+                        }
+                        this.my_work_list.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        header = header
+            .child(Self::overlay_button(
+                "workbench-my-work-refresh",
+                "刷新",
+                cx,
+                |this, cx| {
+                    if let Some(hub) = &this.my_work {
+                        hub.refresh();
+                    }
+                    this.my_work_list.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                },
+            ))
+            .child(Self::overlay_button(
+                "workbench-my-work-close",
+                "关闭",
+                cx,
+                |this, cx| {
+                    this.show_my_work = false;
+                    cx.notify();
+                },
+            ));
+        column = column.child(header);
+        let Some(snapshot) = snapshot else {
+            return column.child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_size(px(11.0))
+                    .text_color(muted)
+                    .child("未配置 My Work Hub"),
+            );
+        };
+        match &snapshot.phase {
+            MyWorkPhase::Idle => {
+                column = column.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child("点击 My Work 按钮加载收件箱"),
+                );
+            }
+            MyWorkPhase::Loading if snapshot.items.is_empty() => {
+                column = column.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child("正在后台拉取 My Work（单次 GraphQL：我的 PR / 待我 review / assigned）…"),
+                );
+            }
+            MyWorkPhase::NotConnected { host } => {
+                column = column.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .whitespace_normal()
+                        .child(SharedString::from(format!(
+                            "未连接 GitHub 账号（{host}）：请到 Preferences → Accounts 连接后点击「刷新」。"
+                        ))),
+                );
+            }
+            MyWorkPhase::Error(message) => {
+                column = column.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0xcf222e))
+                        .whitespace_normal()
+                        .child(SharedString::from(format!("My Work 加载失败：{message}"))),
+                );
+            }
+            _ => {
+                let filtered = snapshot.filtered_items();
+                if filtered.is_empty() {
+                    column = column.child(
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_size(px(11.0))
+                            .text_color(muted)
+                            .child(SharedString::from(format!(
+                                "当前筛选（{}）下没有条目",
+                                filter.label()
+                            ))),
+                    );
+                } else {
+                    column = column.child(
+                        div()
+                            .w_full()
+                            .h(px(240.0))
+                            .min_h_0()
+                            .child(List::new(&self.my_work_list)),
+                    );
+                }
+            }
+        }
+        column
+    }
 }
 
 impl Focusable for WorkbenchView {
@@ -580,17 +1456,20 @@ impl gpui_kit::Render for WorkbenchView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl gpui_kit::IntoElement {
-        let theme = cx.theme();
+        let (background, foreground, border) = {
+            let theme = cx.theme();
+            (theme.background, theme.foreground, theme.border)
+        };
         let active_area = self
             .tabs
             .get(self.active)
             .map(|tab| tab.area.clone())
             .map(|area| div().flex_1().min_h_0().child(area));
 
-        v_flex()
+        let mut root = v_flex()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(background)
+            .text_color(foreground)
             .track_focus(&self.focus)
             // Ctrl/Cmd+1..9：根容器是整棵树的祖先，动作冒泡必经此处。
             .on_action(cx.listener(|this, _: &ActivateRepoTab1, _, cx| this.activate_tab(0, cx)))
@@ -608,7 +1487,29 @@ impl gpui_kit::Render for WorkbenchView {
                 cx.notify();
                 open_preferences(window, cx)
             }))
-            .child(self.render_tab_bar(cx))
-            .child(active_area.unwrap_or_else(|| div().flex_1()))
+            .child(self.render_tab_bar(cx));
+        if let Some(notice) = self.workspace_notice.clone() {
+            root = root.child(
+                div()
+                    .id(ElementId::Name(SharedString::from("workbench-notice")))
+                    .test_support()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .bg(rgb(0x161b22))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xe5b445))
+                    .whitespace_normal()
+                    .child(notice),
+            );
+        }
+        if self.show_notifications {
+            root = root.child(self.render_notification_center(cx));
+        } else if self.show_my_work {
+            root = root.child(self.render_my_work(cx));
+        }
+        root.child(active_area.unwrap_or_else(|| div().flex_1()))
     }
 }

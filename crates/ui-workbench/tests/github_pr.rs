@@ -777,6 +777,7 @@ fn fork_workspace_matches_fork_pr_and_diff_degrades_over_cap() {
             auto_refresh: Duration::ZERO,
             max_patch_bytes: 100,
             files_max_pages: 5,
+            ..PrOptions::default()
         },
     );
     wait_until("fork branch loaded", Duration::from_secs(10), || {

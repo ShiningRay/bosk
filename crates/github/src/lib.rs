@@ -9,6 +9,16 @@
 //! - [`models`]：PR 列表/详情、checks 状态的 serde 模型（供 #66 使用）。
 //! - [`pr_ops`]：PR 写操作（创建 / 评论 / 审核 / 行内评论 / suggestion /
 //!   元数据更新 / 合并三策略 / 关闭 / 删除分支）与错误分类（#67）。
+//! - [`notifications`]：高信号通知事件模型 + 状态快照差异检测（review
+//!   requested / approved / changes requested / checks failed）与 GraphQL
+//!   轮询查询（#68）。
+//! - [`my_work`]：跨仓库 My Work 收件箱（一次 GraphQL 拉取我的 PR / 待我
+//!   review / assigned + 客户端筛选，#68）。
+//! - [`checks`]：checks rerun 计划与 REST 请求（Actions workflow run
+//!   rerun / rerun-failed-jobs、check-run rerequest，#68）。
+//! - [`links`]：commit 消息 `#123` 链接解析（#68）。
+//! - [`branch_cleanup`]：已合并 PR 匹配本地分支（squash/rebase merge）与
+//!   删除参数生成（#68）。
 //! - [`store`]：token 只进 OS keychain（keyring 4.2.0，与 git-engine 同后端）；
 //!   settings 只存 host/login 元数据。
 //! - [`secret`]：token 包装（`Debug`/`Display` 脱敏；错误消息兜底替换）。
@@ -21,10 +31,15 @@
 //! - GitHub App User Access Token（8h）仅预留 [`auth::AuthMethod::GitHubAppUser`]。
 
 pub mod auth;
+pub mod branch_cleanup;
+pub mod checks;
 pub mod client;
 pub mod error;
 pub mod host;
+pub mod links;
 pub mod models;
+pub mod my_work;
+pub mod notifications;
 pub mod pr_ops;
 pub mod secret;
 pub mod store;
@@ -36,16 +51,37 @@ pub use auth::{
     connect_with_device_token, connect_with_gh_cli, connect_with_pat, resolve_client_id,
     resolve_client_id_from_env, validate_token,
 };
+pub use branch_cleanup::{
+    BranchCleanupItem, CleanupSuggestion, DEFAULT_PROTECTED_BRANCHES, LocalBranchInfo,
+    build_branch_cleanup, confirm_branch_delete_args, delete_branch_args, pr_matches_branch,
+    validate_branch_name,
+};
+pub use checks::{
+    RerunMode, RerunPlan, RerunRequest, execute_rerun_plan, extract_workflow_run_id,
+    plan_check_rerun,
+};
 pub use client::{
     ApiResponse, GitHubClient, PR_FILES_MAX_PAGES, PR_FILES_PAGE_SIZE, PR_LIST_MAX_PAGES,
     PR_LIST_PAGE_SIZE, RateLimit, rate_limit_backoff,
 };
 pub use error::{DeviceFlowError, GitHubError};
 pub use host::GitHubHost;
+pub use links::{
+    CommitTextSegment, IssueRef, issue_url, parse_commit_issue_refs, scan_issue_refs,
+    split_issue_segments,
+};
 pub use models::{
     AuthenticatedUser, BranchRef, CheckRun, CheckRunsResponse, CheckState, CheckStatus,
     CombinedStatusResponse, CommitStatus, Label, Milestone, PrFilter, PrState, PullRequest,
     PullRequestDetail, PullRequestFile, PullRequestFiles, RepositoryRef, User,
+};
+pub use my_work::{
+    MY_WORK_PAGE_SIZE, MY_WORK_QUERY, MyWorkCategory, MyWorkFilter, MyWorkItem, filter_my_work,
+    my_work_variables,
+};
+pub use notifications::{
+    NotificationDetector, NotificationEvent, NotificationKind, PrWatchState, ReviewSignal,
+    ReviewVerdict, WATCH_PR_MAX_PAGES, WATCH_PR_PAGE_SIZE,
 };
 pub use pr_ops::{
     CommentSide, CreatePullRequest, CreateReviewRequest, InlineCommentRequest, IssueComment,

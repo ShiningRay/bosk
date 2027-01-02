@@ -34,11 +34,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use git_engine::{GitEngine, RefKind};
 use github::{
-    BranchRef, CheckState, CheckStatus, CreatePullRequest, CreateReviewRequest, GitHubClient,
-    GitHubError, GitHubHost, InlineCommentRequest, IssueComment, MergePullRequest, MergeResult,
-    PrErrorKind, PullRequest, PullRequestDetail, PullRequestFile, PullRequestFiles, ReviewComment,
-    ReviewResponse, SecretToken, TokenStore, UpdatePullRequestMetadata, classify_pr_error,
-    describe_pr_error,
+    BranchCleanupItem, BranchRef, CheckState, CheckStatus, CreatePullRequest, CreateReviewRequest,
+    GitHubClient, GitHubError, GitHubHost, InlineCommentRequest, IssueComment, LocalBranchInfo,
+    MergePullRequest, MergeResult, NotificationDetector, NotificationEvent, PrErrorKind,
+    PrWatchState, PullRequest, PullRequestDetail, PullRequestFile, PullRequestFiles, RerunMode,
+    RerunRequest, ReviewComment, ReviewResponse, SecretToken, TokenStore,
+    UpdatePullRequestMetadata, build_branch_cleanup, classify_pr_error, confirm_branch_delete_args,
+    describe_pr_error, plan_check_rerun,
 };
 use task_scheduler::CancelToken;
 
@@ -49,6 +51,10 @@ pub use github::PrFilter;
 
 /// 自动刷新间隔（限频：默认 60s；手动刷新按钮不受此限制）。
 pub const PR_AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// 通知轮询默认间隔（限频：20s；手动「刷新通知」不受此限制）。
+pub const NOTIFICATION_POLL_INTERVAL: Duration = Duration::from_secs(20);
+/// 每仓库保留的通知事件上限（超出丢弃最旧，避免无限增长）。
+pub const NOTIFICATION_MAX_EVENTS: usize = 100;
 /// PR diff 合成 patch 总量上限（4 MiB；超出降级为仅前 N 个文件 patch）。
 pub const PR_DIFF_MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
 /// PR 文件列表最多翻页数（GitHub REST per_page=100，上限 500 个文件）。
@@ -56,6 +62,9 @@ pub const PR_FILES_MAX_PAGES: usize = github::PR_FILES_MAX_PAGES;
 /// `git remote -v` 读取预算。
 const GIT_REMOTES_BUDGET: Duration = Duration::from_secs(5);
 const GIT_REMOTES_MAX_BYTES: u64 = 1024 * 1024;
+/// 分支清理的 git 子进程预算（读取分支列表 / 删除本地分支）。
+const BRANCH_CLEANUP_GIT_BUDGET: Duration = Duration::from_secs(10);
+const BRANCH_CLEANUP_GIT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // remote URL 解析 + 仓库定位
@@ -674,6 +683,18 @@ pub trait PrApi: Send + Sync {
     fn close_pull_request(&self, _number: u64) -> Result<PullRequestDetail, GitHubError> {
         Err(GitHubError::Config("当前 PR API 不支持关闭 PR".into()))
     }
+
+    /// 关注仓库 open PR 的通知轮询快照（#68；默认返回空，不产生通知）。
+    fn watched_pr_states(&self) -> Result<Vec<PrWatchState>, GitHubError> {
+        Ok(Vec::new())
+    }
+
+    /// 执行 checks rerun 请求（#68；必须由 UI 显式确认后调用）。
+    fn rerun_requests(&self, _requests: &[RerunRequest]) -> Result<usize, GitHubError> {
+        Err(GitHubError::Config(
+            "当前 PR API 不支持 rerun checks".into(),
+        ))
+    }
 }
 
 /// 生产实现：包装 `github::GitHubClient`（REST + GraphQL）。
@@ -792,16 +813,61 @@ impl PrApi for GitHubPrApi {
         self.client
             .close_pull_request(&self.owner, &self.repo, number)
     }
+
+    fn watched_pr_states(&self) -> Result<Vec<PrWatchState>, GitHubError> {
+        self.client
+            .get_watched_pull_requests(&self.owner, &self.repo)
+    }
+
+    fn rerun_requests(&self, requests: &[RerunRequest]) -> Result<usize, GitHubError> {
+        let mut sent = 0usize;
+        for request in requests {
+            match request {
+                RerunRequest::WorkflowRerun {
+                    run_id,
+                    failed_only,
+                } => {
+                    let mode = if *failed_only {
+                        RerunMode::FailedOnly
+                    } else {
+                        RerunMode::All
+                    };
+                    self.client
+                        .rerun_workflow_run(&self.owner, &self.repo, *run_id, mode)?;
+                }
+                RerunRequest::CheckRunRerequest { check_run_id } => {
+                    self.client
+                        .rerequest_check_run(&self.owner, &self.repo, *check_run_id)?;
+                }
+            }
+            sent += 1;
+        }
+        Ok(sent)
+    }
 }
 
 /// 测试注入：从 host + token 构造 fake/自定义 API（生产走默认 `GitHubPrApi`）。
 pub type PrApiFactory =
     Arc<dyn Fn(GitHubHost, SecretToken) -> Result<Arc<dyn PrApi>, GitHubError> + Send + Sync>;
 
+/// 测试注入：WorkbenchView 为每个仓库标签创建 PR Hub 的覆盖工厂
+/// （未设置时走生产 `PrConfig::production` + keychain）。
+pub type PrHubFactory = Arc<dyn Fn(&Path, Arc<dyn GitEngine>) -> Arc<PrHub> + Send + Sync>;
+
+/// 全局 PR Hub 工厂覆盖（测试用；避免 WorkbenchView 触碰真实 keychain）。
+#[derive(Default)]
+pub struct PrHubFactoryOverride {
+    pub factory: Option<PrHubFactory>,
+}
+
+impl gpui_kit::Global for PrHubFactoryOverride {}
+
 /// PR Hub 选项（刷新间隔 / diff 降级上限；测试可调小以覆盖降级路径）。
 #[derive(Debug, Clone)]
 pub struct PrOptions {
     pub auto_refresh: Duration,
+    /// 通知轮询最小间隔（#68；默认 20s，限频不刷屏）。
+    pub notification_poll: Duration,
     pub max_patch_bytes: usize,
     pub files_max_pages: usize,
 }
@@ -810,6 +876,7 @@ impl Default for PrOptions {
     fn default() -> Self {
         Self {
             auto_refresh: PR_AUTO_REFRESH_INTERVAL,
+            notification_poll: NOTIFICATION_POLL_INTERVAL,
             max_patch_bytes: PR_DIFF_MAX_PATCH_BYTES,
             files_max_pages: PR_FILES_MAX_PAGES,
         }
@@ -889,6 +956,8 @@ pub enum PrActionKind {
     UpdateMetadata,
     Merge,
     ClosePullRequest,
+    RerunChecks,
+    DeleteLocalBranch,
 }
 
 impl PrActionKind {
@@ -903,6 +972,8 @@ impl PrActionKind {
             Self::UpdateMetadata => "更新元数据",
             Self::Merge => "合并 PR",
             Self::ClosePullRequest => "关闭 PR",
+            Self::RerunChecks => "Rerun checks",
+            Self::DeleteLocalBranch => "删除本地分支",
         }
     }
 }
@@ -950,6 +1021,16 @@ pub struct PrSnapshot {
     pub action_result: Option<Arc<PrActionReport>>,
     /// 最近一次成功的 checkout / worktree 结果。
     pub checkout_result: Option<Arc<PrCheckoutOutcome>>,
+    /// 高信号通知事件（最新在前；#68）。
+    pub notifications: Arc<Vec<NotificationEvent>>,
+    pub notifications_loading: bool,
+    pub notifications_error: Option<String>,
+    pub notifications_updated_at: Option<Instant>,
+    /// 分支清理视图（#68；None = 尚未加载）。
+    pub cleanup: Option<Arc<Vec<BranchCleanupItem>>>,
+    pub cleanup_loading: bool,
+    pub cleanup_error: Option<String>,
+    pub cleanup_selected: Option<String>,
 }
 
 impl PrSnapshot {
@@ -961,7 +1042,26 @@ impl PrSnapshot {
             || self.detail_loading
             || self.checks_loading
             || self.diff_loading
+            || self.notifications_loading
+            || self.cleanup_loading
             || self.write_busy
+    }
+
+    /// 未读通知数量（徽标用）。
+    pub fn unread_notifications(&self) -> usize {
+        self.notifications
+            .iter()
+            .filter(|event| !event.read)
+            .count()
+    }
+
+    /// 当前选中的清理分支项。
+    pub fn selected_cleanup_item(&self) -> Option<&BranchCleanupItem> {
+        let selected = self.cleanup_selected.as_deref()?;
+        self.cleanup
+            .as_ref()?
+            .iter()
+            .find(|item| item.branch == selected)
     }
 
     /// 当前分支关联的 PR（按 open/draft > merged > closed、更新时间倒序）。
@@ -1024,6 +1124,18 @@ struct PrInner {
     write_generation: u64,
     action_result: Option<Arc<PrActionReport>>,
     checkout_result: Option<Arc<PrCheckoutOutcome>>,
+    detector: NotificationDetector,
+    notifications: Vec<NotificationEvent>,
+    notifications_loading: bool,
+    notifications_error: Option<String>,
+    notifications_updated_at: Option<Instant>,
+    notifications_generation: u64,
+    last_notifications_poll: Option<Instant>,
+    cleanup: Option<Arc<Vec<BranchCleanupItem>>>,
+    cleanup_loading: bool,
+    cleanup_error: Option<String>,
+    cleanup_selected: Option<String>,
+    cleanup_generation: u64,
     options: PrOptions,
 }
 
@@ -1068,6 +1180,18 @@ impl PrInner {
             write_generation: 0,
             action_result: None,
             checkout_result: None,
+            detector: NotificationDetector::new(),
+            notifications: Vec::new(),
+            notifications_loading: false,
+            notifications_error: None,
+            notifications_updated_at: None,
+            notifications_generation: 0,
+            last_notifications_poll: None,
+            cleanup: None,
+            cleanup_loading: false,
+            cleanup_error: None,
+            cleanup_selected: None,
+            cleanup_generation: 0,
             options,
         }
     }
@@ -1119,6 +1243,14 @@ impl PrInner {
             write_busy: self.write_busy,
             action_result: self.action_result.clone(),
             checkout_result: self.checkout_result.clone(),
+            notifications: Arc::new(self.notifications.clone()),
+            notifications_loading: self.notifications_loading,
+            notifications_error: self.notifications_error.clone(),
+            notifications_updated_at: self.notifications_updated_at,
+            cleanup: self.cleanup.clone(),
+            cleanup_loading: self.cleanup_loading,
+            cleanup_error: self.cleanup_error.clone(),
+            cleanup_selected: self.cleanup_selected.clone(),
         }
     }
 }
@@ -1599,6 +1731,452 @@ impl PrHub {
                 closed.pull.state
             ))
         })
+    }
+
+    // ----- Checks rerun（#68；必须由 UI 显式确认后调用） ---------------------
+
+    /// 按模式从当前选中 PR 的 checks 快照规划并执行 rerun；成功后刷新
+    /// 列表 / 详情 / checks / diff。
+    pub fn rerun_checks(self: &Arc<Self>, mode: RerunMode) -> bool {
+        let Some(_api) = self.api_and_target() else {
+            let number = self.snapshot().selected;
+            return self.report_without_api(
+                PrActionKind::RerunChecks,
+                number,
+                "PR API 未就绪（无 GitHub remote 或未连接账号）",
+            );
+        };
+        let (number, checks) = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (inner.selected, inner.checks.clone())
+        };
+        let Some(checks) = checks else {
+            return self.report_without_api(
+                PrActionKind::RerunChecks,
+                number,
+                "尚未加载该 PR 的 checks 数据，无法 rerun",
+            );
+        };
+        let plan = plan_check_rerun(&checks, mode);
+        if plan.is_empty() {
+            return self.report_without_api(
+                PrActionKind::RerunChecks,
+                number,
+                &format!("{}：没有可 rerun 的 checks", mode.label()),
+            );
+        }
+        self.spawn_api_write(PrActionKind::RerunChecks, number, move |api| {
+            let sent = api.rerun_requests(&plan.requests)?;
+            let described = plan
+                .requests
+                .iter()
+                .map(RerunRequest::describe)
+                .collect::<Vec<_>>()
+                .join("；");
+            Ok(format!(
+                "{}：已发送 {sent} 个 rerun 请求（{described}）",
+                plan.mode.label()
+            ))
+        })
+    }
+
+    // ----- 高信号通知（#68；轮询限频、不刷屏） ------------------------------
+
+    /// 当前仓库未读通知数量。
+    pub fn unread_notifications(&self) -> usize {
+        self.snapshot().unread_notifications()
+    }
+
+    /// 立即轮询通知（手动刷新；不受限频间隔限制）。
+    pub fn poll_notifications(self: &Arc<Self>) -> bool {
+        self.start_notifications_poll()
+    }
+
+    /// 自动轮询通知（限频：`options.notification_poll`；rate limit 退避中
+    /// 或已有轮询在飞时跳过）。
+    pub fn maybe_poll_notifications(self: &Arc<Self>) -> bool {
+        let trigger = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let blocked = inner.options.notification_poll.is_zero()
+                || inner.initializing
+                || inner.api.is_none()
+                || inner.target.is_none()
+                || inner.notifications_loading
+                || inner
+                    .rate_limited_until
+                    .is_some_and(|until| Instant::now() < until);
+            if blocked {
+                false
+            } else {
+                let due = inner
+                    .last_notifications_poll
+                    .is_none_or(|last| last.elapsed() >= inner.options.notification_poll);
+                if due {
+                    inner.last_notifications_poll = Some(Instant::now());
+                }
+                due
+            }
+        };
+        if trigger {
+            self.start_notifications_poll()
+        } else {
+            false
+        }
+    }
+
+    fn start_notifications_poll(self: &Arc<Self>) -> bool {
+        let Some((api, target)) = self.api_and_target() else {
+            return false;
+        };
+        let generation = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.notifications_loading {
+                return false;
+            }
+            inner.notifications_generation += 1;
+            inner.notifications_loading = true;
+            inner.notifications_error = None;
+            inner.last_notifications_poll = Some(Instant::now());
+            inner.bump();
+            inner.notifications_generation
+        };
+        let hub = Arc::clone(self);
+        let host = target.host.name.clone();
+        let repo = target.full_name();
+        let spawned = std::thread::Builder::new()
+            .name("bosk-pr-notify".into())
+            .spawn(move || {
+                let result = api.watched_pr_states();
+                hub.finish_notifications(generation, &host, &repo, result);
+            });
+        if let Err(err) = spawned {
+            self.finish_notifications(
+                generation,
+                &target.host.name,
+                &target.full_name(),
+                Err(GitHubError::Network(format!("无法启动通知轮询线程：{err}"))),
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn finish_notifications(
+        &self,
+        generation: u64,
+        host: &str,
+        repo: &str,
+        result: Result<Vec<PrWatchState>, GitHubError>,
+    ) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.notifications_generation != generation {
+            return;
+        }
+        inner.notifications_loading = false;
+        match result {
+            Ok(states) => {
+                let login = inner.login.clone();
+                let events = inner.detector.detect(host, repo, &login, &states);
+                for event in events.into_iter().rev() {
+                    if !inner
+                        .notifications
+                        .iter()
+                        .any(|existing| existing.id == event.id)
+                    {
+                        inner.notifications.insert(0, event);
+                    }
+                }
+                if inner.notifications.len() > NOTIFICATION_MAX_EVENTS {
+                    inner.notifications.truncate(NOTIFICATION_MAX_EVENTS);
+                }
+                inner.notifications_error = None;
+                inner.notifications_updated_at = Some(Instant::now());
+            }
+            Err(err) => {
+                inner.note_error(&err);
+                inner.notifications_error = Some(format_api_error(&err));
+            }
+        }
+        inner.bump();
+    }
+
+    /// 标记单条通知已读。
+    pub fn mark_notification_read(self: &Arc<Self>, id: &str) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(event) = inner.notifications.iter_mut().find(|event| event.id == id) else {
+            return false;
+        };
+        if event.read {
+            return false;
+        }
+        event.read = true;
+        inner.bump();
+        true
+    }
+
+    /// 全部标记已读。
+    pub fn mark_all_notifications_read(self: &Arc<Self>) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut changed = false;
+        for event in &mut inner.notifications {
+            if !event.read {
+                event.read = true;
+                changed = true;
+            }
+        }
+        if changed {
+            inner.bump();
+        }
+        changed
+    }
+
+    /// 清空通知列表（同时重置检测器基线，下一轮会重新提示当前高信号状态）。
+    pub fn clear_notifications(self: &Arc<Self>) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let had = !inner.notifications.is_empty();
+        inner.notifications.clear();
+        inner.detector.reset();
+        if had {
+            inner.bump();
+        }
+        had
+    }
+
+    // ----- 分支清理（#68；删除必须用户显式确认） ----------------------------
+
+    /// 首次打开分支清理视图时加载（已有数据或正在加载则跳过）。
+    pub fn ensure_branch_cleanup_loaded(self: &Arc<Self>) -> bool {
+        let need = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.cleanup.is_none() && !inner.cleanup_loading
+        };
+        if need {
+            self.load_branch_cleanup()
+        } else {
+            false
+        }
+    }
+
+    /// 重新加载分支清理视图（本地分支 + merged/open/closed PR 匹配）。
+    pub fn load_branch_cleanup(self: &Arc<Self>) -> bool {
+        let Some((api, _target)) = self.api_and_target() else {
+            return false;
+        };
+        let generation = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.cleanup_generation += 1;
+            inner.cleanup_loading = true;
+            inner.cleanup_error = None;
+            inner.bump();
+            inner.cleanup_generation
+        };
+        let local_full_names = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .local_full_names
+            .clone();
+        let repo_path = self.repo_path.clone();
+        let hub = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("bosk-branch-cleanup".into())
+            .spawn(move || {
+                let result = load_branch_cleanup_data(&repo_path, api.as_ref(), &local_full_names);
+                hub.finish_branch_cleanup(generation, result);
+            });
+        if let Err(err) = spawned {
+            self.finish_branch_cleanup(generation, Err(format!("无法启动分支清理线程：{err}")));
+            false
+        } else {
+            true
+        }
+    }
+
+    fn finish_branch_cleanup(
+        &self,
+        generation: u64,
+        result: Result<Vec<BranchCleanupItem>, String>,
+    ) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.cleanup_generation != generation {
+            return;
+        }
+        inner.cleanup_loading = false;
+        match result {
+            Ok(items) => {
+                if let Some(selected) = &inner.cleanup_selected
+                    && !items.iter().any(|item| &item.branch == selected)
+                {
+                    inner.cleanup_selected = None;
+                }
+                inner.cleanup = Some(Arc::new(items));
+                inner.cleanup_error = None;
+            }
+            Err(err) => {
+                inner.cleanup_error = Some(err);
+            }
+        }
+        inner.bump();
+    }
+
+    /// 选中分支清理视图中的一行（`None` 取消选择）。
+    pub fn select_cleanup_branch(self: &Arc<Self>, branch: Option<&str>) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = branch.map(str::to_string);
+        if inner.cleanup_selected == next {
+            return false;
+        }
+        if let Some(name) = &next
+            && !inner
+                .cleanup
+                .as_ref()
+                .is_some_and(|items| items.iter().any(|item| &item.branch == name))
+        {
+            return false;
+        }
+        inner.cleanup_selected = next;
+        inner.bump();
+        true
+    }
+
+    /// 显式确认后删除本地分支（argv `git branch -d/-D -- <branch>`，绝不
+    /// 自动删除；当前分支 / 受保护分支 / 非法分支名直接拒绝）。
+    pub fn delete_local_branch(self: &Arc<Self>, branch: &str) -> bool {
+        let item = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner
+                .cleanup
+                .as_ref()
+                .and_then(|items| items.iter().find(|item| item.branch == branch).cloned())
+        };
+        let Some(item) = item else {
+            return self.report_without_api(
+                PrActionKind::DeleteLocalBranch,
+                None,
+                &format!("分支清理列表中没有分支 {branch}（请先刷新）"),
+            );
+        };
+        let args = match confirm_branch_delete_args(&item, &[]) {
+            Ok(args) => args,
+            Err(message) => {
+                return self.report_without_api(PrActionKind::DeleteLocalBranch, None, &message);
+            }
+        };
+        let Some(generation) = self.begin_write() else {
+            return false;
+        };
+        let repo_path = self.repo_path.clone();
+        let branch_name = branch.to_string();
+        let pr_number = item.pr_number();
+        let hub = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("bosk-branch-delete".into())
+            .spawn(move || {
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let token = CancelToken::new();
+                let outcome = run_git_bounded(
+                    &repo_path,
+                    &arg_refs,
+                    &token,
+                    BRANCH_CLEANUP_GIT_BUDGET,
+                    BRANCH_CLEANUP_GIT_MAX_BYTES,
+                );
+                match outcome {
+                    Ok((out, _truncated)) => {
+                        let stdout = String::from_utf8_lossy(&out).trim().to_string();
+                        let message = if stdout.is_empty() {
+                            format!("已删除本地分支 {branch_name}（git {}）", args.join(" "))
+                        } else {
+                            format!("已删除本地分支 {branch_name}：{stdout}")
+                        };
+                        {
+                            let mut inner = hub
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if inner.write_generation == generation {
+                                let items =
+                                    inner.cleanup.as_ref().map(|cleanup| (**cleanup).clone());
+                                if let Some(mut items) = items {
+                                    items.retain(|item| item.branch != branch_name);
+                                    inner.cleanup = Some(Arc::new(items));
+                                }
+                                if inner.cleanup_selected.as_deref() == Some(branch_name.as_str()) {
+                                    inner.cleanup_selected = None;
+                                }
+                            }
+                        }
+                        let report = PrActionReport {
+                            action: PrActionKind::DeleteLocalBranch,
+                            success: true,
+                            message,
+                            error_kind: None,
+                            pr_number,
+                        };
+                        hub.finish_write(generation, report, None, false);
+                    }
+                    Err(err) => {
+                        let report = PrActionReport {
+                            action: PrActionKind::DeleteLocalBranch,
+                            success: false,
+                            message: format!("删除本地分支 {branch_name} 失败：{err}"),
+                            error_kind: None,
+                            pr_number,
+                        };
+                        hub.finish_write(generation, report, None, false);
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            let report = PrActionReport {
+                action: PrActionKind::DeleteLocalBranch,
+                success: false,
+                message: format!("无法启动删除分支线程：{err}"),
+                error_kind: None,
+                pr_number,
+            };
+            self.finish_write(generation, report, None, false);
+            false
+        } else {
+            true
+        }
     }
 
     /// 检出 PR 到本地分支 `pr-<N>`（`options.worktree_path = Some` 时打开
@@ -2170,6 +2748,145 @@ impl PrHub {
         }
         inner.bump();
     }
+}
+
+// ---------------------------------------------------------------------------
+// 分支清理：本地分支采集（git argv，后台线程） + PR 匹配
+// ---------------------------------------------------------------------------
+
+fn git_stdout_bounded(repo_path: &Path, args: &[&str]) -> Result<String, String> {
+    let token = CancelToken::new();
+    let (out, truncated) = run_git_bounded(
+        repo_path,
+        args,
+        &token,
+        BRANCH_CLEANUP_GIT_BUDGET,
+        BRANCH_CLEANUP_GIT_MAX_BYTES,
+    )
+    .map_err(|err| format!("git {} 失败：{err}", args.join(" ")))?;
+    if truncated {
+        return Err(format!("git {} 输出被截断", args.join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// 探测 base 分支：优先 `refs/remotes/origin/HEAD` 指向的分支，其次本地
+/// `main` / `master`；都没有时返回 None（不做本地已合并判定）。
+fn detect_base_branch(repo_path: &Path) -> Option<String> {
+    if let Ok(out) = git_stdout_bounded(
+        repo_path,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    ) {
+        let trimmed = out.trim();
+        if let Some(name) = trimmed.strip_prefix("origin/")
+            && !name.is_empty()
+        {
+            return Some(name.to_string());
+        }
+    }
+    let out = git_stdout_bounded(
+        repo_path,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+    .ok()?;
+    let names: Vec<&str> = out.lines().map(str::trim).collect();
+    for candidate in ["main", "master"] {
+        if names.contains(&candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// 读取本地分支信息（当前分支、合并进 base 的分支、upstream 与时间）。
+pub fn read_local_branches(repo_path: &Path) -> Result<Vec<LocalBranchInfo>, String> {
+    let current = git_stdout_bounded(repo_path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|out| out.trim().to_string())
+        .filter(|branch| !branch.is_empty());
+    let merged: std::collections::HashSet<String> = match detect_base_branch(repo_path) {
+        Some(base) => git_stdout_bounded(
+            repo_path,
+            &[
+                "branch",
+                "--merged",
+                base.as_str(),
+                "--format=%(refname:short)",
+            ],
+        )
+        .map(|out| {
+            out.lines()
+                .map(|line| line.trim().to_string())
+                .filter(|line| !line.is_empty())
+                .collect()
+        })
+        .unwrap_or_default(),
+        None => std::collections::HashSet::new(),
+    };
+    let output = git_stdout_bounded(
+        repo_path,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)\t%(objectname)\t%(upstream:short)\t%(committerdate:unix)",
+            "refs/heads",
+        ],
+    )?;
+    let mut branches = Vec::new();
+    for line in output.lines() {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(4, '\t');
+        let name = parts.next().unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let sha = parts.next().unwrap_or("").trim().to_string();
+        let upstream = parts
+            .next()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let last_commit_time = parts
+            .next()
+            .and_then(|value| value.trim().parse::<i64>().ok());
+        branches.push(LocalBranchInfo {
+            is_current: current.as_deref() == Some(name.as_str()),
+            merged_into_base: merged.contains(&name),
+            name,
+            sha,
+            upstream,
+            last_commit_time,
+        });
+    }
+    branches.sort_by(|a, b| {
+        b.is_current
+            .cmp(&a.is_current)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(branches)
+}
+
+fn load_branch_cleanup_data(
+    repo_path: &Path,
+    api: &dyn PrApi,
+    local_full_names: &[String],
+) -> Result<Vec<BranchCleanupItem>, String> {
+    let branches = read_local_branches(repo_path)?;
+    let mut prs = Vec::new();
+    for filter in [PrFilter::Merged, PrFilter::Open, PrFilter::Closed] {
+        let batch = api
+            .list_pull_requests(filter)
+            .map_err(|err| format_api_error(&err))?;
+        prs.extend(batch);
+    }
+    Ok(build_branch_cleanup(&branches, &prs, local_full_names, &[]))
 }
 
 fn init_pr_backend(

@@ -46,10 +46,11 @@ use gpui_kit::{
 use viewmodels::{ChangeNotice, CommitListSnapshot, CommitListStatus, RepoSession};
 
 use crate::diff_view::{DiffBridge, SelectionHub};
-use crate::github_pr::{PrDisplayState, PrHub, pr_display_state};
+use crate::github_pr::{PrDisplayState, PrHub, PrPhase, pr_display_state};
 use crate::panels::{CommitListPanel, activate_pr_panel};
 use crate::status_view::{StatusHub, StatusSnapshot};
 use crate::virtual_list::{RowProvider, virtual_list_state};
+use github::{CommitTextSegment, parse_commit_issue_refs, split_issue_segments};
 
 /// 默认加载窗口上限（issue #18「10 万提交预算」；§6.3.1 常驻内存几十 MB）。
 pub const COMMIT_GRAPH_WINDOW: usize = 100_000;
@@ -822,11 +823,15 @@ impl RowProvider for CommitGraphRows {
         let foreground = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let hash = SharedString::from(commit.oid.hex_prefix(7));
-        let subject = SharedString::from(commit.subject.clone());
+        let subject_text = commit.subject.clone();
         let author = SharedString::from(commit.author.clone());
         let date = SharedString::from(format_commit_time(commit.commit_time));
         type RefChip = (String, gpui_kit::Hsla, Vec<(u64, PrDisplayState)>);
         let pr_snapshot = self.pr.as_ref().map(|hub| hub.snapshot());
+        // 仅在 GitHub remote 仓库启用 `#123` 链接（#68）。
+        let issue_base: Option<(String, String, String)> = pr_snapshot
+            .as_ref()
+            .and_then(|snap| issue_base_from_phase(&snap.phase));
         let refs: Vec<RefChip> = commit
             .refs
             .iter()
@@ -863,6 +868,12 @@ impl RowProvider for CommitGraphRows {
         let area = self.area.clone();
         let lane = lane.clone();
         drop(shared);
+        let issue_refs = issue_base
+            .as_ref()
+            .map(|(web_base, owner, repo)| {
+                parse_commit_issue_refs(&subject_text, web_base, owner, repo)
+            })
+            .unwrap_or_default();
 
         let mut line = div()
             .h(px(ROW_HEIGHT))
@@ -927,17 +938,59 @@ impl RowProvider for CommitGraphRows {
                 );
             }
         }
+        let subject_el: AnyElement = if issue_refs.is_empty() {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_color(foreground)
+                .child(SharedString::from(subject_text))
+                .into_any_element()
+        } else {
+            let mut row = h_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(foreground);
+            let segments = split_issue_segments(&subject_text, &issue_refs);
+            for (ix, segment) in segments.into_iter().enumerate() {
+                match segment {
+                    CommitTextSegment::Text(text) => {
+                        row = row.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_color(foreground)
+                                .child(SharedString::from(text.to_string())),
+                        );
+                    }
+                    CommitTextSegment::IssueLink { text, number, url } => {
+                        let _ = number;
+                        let url = SharedString::from(url.to_string());
+                        row = row.child(
+                            div()
+                                .id(gpui_kit::ElementId::Name(SharedString::from(format!(
+                                    "commit-issue-link-{absolute}-{ix}"
+                                ))))
+                                .test_support()
+                                .flex_none()
+                                .text_color(rgb(0x58a6ff))
+                                .hover(|el| el.bg(rgb(0x1f2937)))
+                                .on_click(move |_event, _window, cx: &mut App| {
+                                    cx.open_url(url.as_ref());
+                                })
+                                .child(SharedString::from(text.to_string())),
+                        );
+                    }
+                }
+            }
+            row.into_any_element()
+        };
         line = line
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_color(foreground)
-                    .child(subject),
-            )
+            .child(subject_el)
             .child(
                 div()
                     .w(px(110.0))
@@ -1028,6 +1081,26 @@ pub fn format_commit_time(unix: i64) -> String {
         secs / 3600,
         (secs % 3600) / 60
     )
+}
+
+/// GitHub remote 解析成功（`PrPhase::Ready`）时返回 `(web_base, owner, repo)`；
+/// 其它阶段（无 GitHub remote / 未连接 / 初始化中）返回 `None`，commit 消息
+/// 不做 `#123` 链接（#68：仅对 GitHub 远端仓库生效）。
+pub fn issue_base_from_phase(phase: &PrPhase) -> Option<(String, String, String)> {
+    match phase {
+        PrPhase::Ready {
+            host, full_name, ..
+        } => {
+            let (owner, repo) = full_name.split_once('/')?;
+            let web_base = if host.eq_ignore_ascii_case("github.com") {
+                "https://github.com".to_string()
+            } else {
+                format!("https://{host}")
+            };
+            Some((web_base, owner.to_string(), repo.to_string()))
+        }
+        _ => None,
+    }
 }
 
 /// 天数 → 公历年月日（Howard Hinnant civil_from_days 算法）。
