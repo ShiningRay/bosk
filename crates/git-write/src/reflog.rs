@@ -267,6 +267,11 @@ impl GitCliWriteEngine {
                 .trim()
                 .to_owned();
             let lower = combined.to_ascii_lowercase();
+            if is_empty_reflog_error(&lower) {
+                // 旧版 git 可能对空 reflog 报 "log for 'HEAD' only has 0 entries"
+                // 而不是退出 0 + 空输出；按空列表处理。
+                return Ok(Vec::new());
+            }
             if is_missing_reflog(&lower) {
                 return Err(ReflogError::RefNotFound {
                     refname: ref_arg.to_owned(),
@@ -669,13 +674,19 @@ fn is_missing_reflog(lower: &str) -> bool {
         "unknown revision",
         "ambiguous argument",
         "bad revision",
+        "bad default revision",
         "does not have any commits",
+        "does not have any commits yet",
         "no reflog",
         "unknown ref",
         "needed a single revision",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+}
+
+fn is_empty_reflog_error(lower: &str) -> bool {
+    lower.contains("only has 0 entries") || lower.contains("only has 0 entry")
 }
 
 fn argument_failure(context: &'static str, message: impl Into<String>) -> ReflogError {
@@ -951,6 +962,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn empty_and_missing_reflog_error_markers_are_classified() {
+        assert!(is_empty_reflog_error(
+            "fatal: log for 'head' only has 0 entries"
+        ));
+        assert!(!is_empty_reflog_error(
+            "fatal: log for 'head' only has 3 entries"
+        ));
+        assert!(is_missing_reflog(
+            "fatal: ambiguous argument 'head': unknown revision"
+        ));
+        assert!(is_missing_reflog("fatal: bad default revision 'head'"));
+        assert!(is_missing_reflog(
+            "fatal: your current branch 'main' does not have any commits yet"
+        ));
+        assert!(!is_missing_reflog("fatal: not a git repository"));
     }
 
     #[test]
