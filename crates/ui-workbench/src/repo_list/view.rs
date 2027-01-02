@@ -8,7 +8,7 @@
 //!   worktree/bare 标注与 submodule 关联（submodule 不进主列表）；
 //! - 过滤（名称 / 路径）、按目录分组、排序（名称 / 路径 / 状态）；
 //! - 右键菜单：打开为全视图（真实打开 workbench 标签）/ 打开为分列
-//!   （#50 占位提示）/ 从 Workspace 移除；
+//!   （#50：真实加入 workbench 分列视图并聚焦该列）/ 从 Workspace 移除；
 //! - 数据经 [`WorkspaceHub`] 后台扫描 + 缓存 + watcher 2s 防抖增量重扫 +
 //!   轻量状态限频并发加载；UI 泵仅按 revision 拉快照，不阻塞 UI。
 
@@ -37,7 +37,10 @@ use crate::repo_list::model::{
     path_key, row_element_id, workspace_name,
 };
 use crate::virtual_list::{RowProvider, VirtualListDelegate, virtual_list_state};
-use crate::workbench::{open_repo_in_workbench, open_repo_in_workbench_with_window};
+use crate::workbench::{
+    open_repo_in_columns, open_repo_in_columns_with_window, open_repo_in_workbench,
+    open_repo_in_workbench_with_window,
+};
 
 /// 面板名（持久化契约，冻结）。
 pub const REPO_LIST_PANEL: &str = "RepoListPanel";
@@ -995,13 +998,23 @@ impl RepoListView {
         };
         match action {
             RepoRowAction::OpenSplit => {
-                self.notice = Some(SharedString::from(format!(
-                    "「打开为分列」占位（#50 后续接入）：{}",
-                    entry.name
-                )));
+                let opened = match window {
+                    Some(window) => {
+                        open_repo_in_columns_with_window(entry.path.clone(), window, cx)
+                    }
+                    None => open_repo_in_columns(entry.path.clone(), cx),
+                };
+                self.notice = Some(SharedString::from(if opened {
+                    format!("已加入分列视图：{}", entry.path.display())
+                } else {
+                    format!(
+                        "未找到可用的 workbench 窗口，无法加入分列：{}",
+                        entry.path.display()
+                    )
+                }));
                 self.refresh_status_text();
                 cx.notify();
-                true
+                opened
             }
             RepoRowAction::OpenFullView => {
                 let opened = match window {

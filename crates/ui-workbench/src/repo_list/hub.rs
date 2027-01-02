@@ -1284,3 +1284,11 @@ pub fn ahead_behind_for_test(path: &Path) -> (Option<u32>, Option<u32>) {
 pub fn load_repo_status_for_test(path: &Path) -> RepoStatusInfo {
     load_repo_status(path)
 }
+
+/// 单仓轻量状态（分支 / ahead-behind / dirty / submodules）生产入口。
+///
+/// 分列视图（#50）的非焦点列只调用本函数取轻量状态行，绝不启动提交历史
+/// 流或 Diff 请求；失败以 `RepoStatusPhase::Error` 返回，不影响其它列。
+pub fn load_lightweight_status(path: &Path) -> RepoStatusInfo {
+    load_repo_status(path)
+}

@@ -34,6 +34,12 @@
 //!   「同步到 git config」includeIf plan/apply/revert）+ Repository → Identity
 //!   （生效身份与来源、显式绑定/解绑、`git config --show-origin` 对照、repo-local
 //!   同步）+ Workbench 状态栏活动标签身份（[`identity_ui::active_identity_display`]）
+//! - #50 分列式多仓库 → [`columns`]（[`ColumnsView`]：每仓库一列 = 提交列表 +
+//!   Diff 纵向组合；列宽拖拽 / 折叠为标签 / 恢复、列头仓库名+分支+状态 chips、
+//!   `Cmd/Ctrl+1..9` 切列焦点、Project 保存/切换（`projects.json`）、可见列
+//!   上限 6、watcher 三档降频（焦点实时 / 可见 ≥2s 慢轮询防抖合并 / 隐藏按需）、
+//!   非焦点列仅轻量状态不加载历史与 Diff、列级错误边界；仓库列表面板右键
+//!   「打开为分列」真实接入列视图）
 //!
 //! # 虚拟化纪律（docs/plan.md §8 R3，硬性门禁）
 //!
@@ -43,6 +49,7 @@
 //! notify → 重跑视图构建」，非虚拟大列表会把帧率拖到 12fps（plan.md
 //! §4.3 实测教训）。Code Review 以此为门禁。
 
+pub mod columns;
 pub mod commit_graph;
 pub mod commit_panel;
 pub mod conflict_panel;
@@ -63,6 +70,14 @@ pub mod status_view;
 pub mod virtual_list;
 pub mod workbench;
 
+pub use columns::{
+    AddColumnResult, COLUMN_RESIZE_HANDLE_WIDTH, ColumnEntry, ColumnLoadEvent, ColumnLoadKind,
+    ColumnLoadStats, ColumnModel, ColumnProject, ColumnScheduler, ColumnTier, ColumnsOptions,
+    ColumnsView, DEFAULT_COLUMN_WIDTH, DEFAULT_PROJECT_NAME, MAX_COLUMN_WIDTH, MAX_VISIBLE_COLUMNS,
+    MIN_COLUMN_WIDTH, PROJECTS_FILE_NAME, PROJECTS_VERSION, ProjectColumn, ProjectStore,
+    ProjectsFile, RefreshReason, RefreshRequest, SlotStats, VISIBLE_POLL_INTERVAL, clamp_width,
+    load_restored_columns_mode, projects_file,
+};
 pub use commit_graph::{
     BenchRun, COMMIT_GRAPH_WINDOW, CommitGraphRows, CommitGraphSession, GraphModel, GraphShared,
     JumpHub, JumpRequest, RefRow, RefsHub, RefsSnapshot, SessionEntry, SessionRegistry,
@@ -155,8 +170,9 @@ pub use status_view::{
 pub use virtual_list::{PlaceholderRows, RowProvider, VirtualListDelegate, virtual_list_state};
 pub use workbench::{
     ActivateRepoTab1, ActivateRepoTab2, ActivateRepoTab3, ActivateRepoTab4, ActivateRepoTab5,
-    ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, MyWorkRows,
-    NotificationCenterEntry, NotificationCenterRows, OpenPreferences, WINDOW_TITLE,
-    WorkbenchOpener, WorkbenchView, default_repos, open_repo_in_workbench,
-    open_repo_in_workbench_with_window, preferences_key_bindings, tab_action_bindings,
+    ActivateRepoTab6, ActivateRepoTab7, ActivateRepoTab8, ActivateRepoTab9, ColumnsDemoRun,
+    MyWorkRows, NotificationCenterEntry, NotificationCenterRows, OpenPreferences, WINDOW_TITLE,
+    WorkbenchOpener, WorkbenchView, default_repos, open_repo_in_columns,
+    open_repo_in_columns_with_window, open_repo_in_workbench, open_repo_in_workbench_with_window,
+    preferences_key_bindings, tab_action_bindings,
 };
