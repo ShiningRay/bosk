@@ -155,11 +155,14 @@ pub fn tab_action_bindings() -> Vec<KeyBinding> {
             ]
         };
     }
-    tab_bindings! {
+    let mut bindings = tab_bindings! {
         1 => ActivateRepoTab1, 2 => ActivateRepoTab2, 3 => ActivateRepoTab3,
         4 => ActivateRepoTab4, 5 => ActivateRepoTab5, 6 => ActivateRepoTab6,
         7 => ActivateRepoTab7, 8 => ActivateRepoTab8, 9 => ActivateRepoTab9,
-    }
+    };
+    // 提交面板内 Cmd/Ctrl+G 生成 AI 提交信息草稿（context="CommitPanel"，不影响其它面板）。
+    bindings.extend(crate::ai_commit::commit_key_bindings());
+    bindings
 }
 
 /// Preferences 快捷键（Ctrl + Cmd 双绑；macOS 惯例 Cmd+,）。
