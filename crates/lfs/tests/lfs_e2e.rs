@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lfs::{
@@ -11,6 +12,11 @@ use lfs::{
 };
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+// Serialize tests that write and spawn fake git scripts: a concurrent fork in
+// this process can inherit a writable script fd and make the immediate exec
+// fail with ETXTBSY on Linux.
+static SCRIPT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir {
     root: PathBuf,
@@ -66,25 +72,37 @@ fn write_fake_git(tag: &str, unix_body: &str, windows_body: &str) -> (PathBuf, P
     let dir = std::env::temp_dir().join(format!("bosk-lfs-shim-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create shim dir");
-    let path = if cfg!(windows) {
-        let path = dir.join("fake-git.cmd");
-        fs::write(&path, windows_body.replace('\n', "\r\n")).expect("write fake git cmd");
-        path
+    let (path, temp_path, body) = if cfg!(windows) {
+        (
+            dir.join("fake-git.cmd"),
+            dir.join("fake-git.cmd.tmp"),
+            windows_body.replace('\n', "\r\n"),
+        )
     } else {
-        let path = dir.join("fake-git.sh");
-        fs::write(&path, unix_body).expect("write fake git sh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake git");
-        }
-        path
+        (
+            dir.join("fake-git.sh"),
+            dir.join("fake-git.sh.tmp"),
+            unix_body.to_owned(),
+        )
     };
+    // Write to a private temp file, then rename: an executable that is spawned
+    // concurrently by another test thread must never be open for writing
+    // (Linux ETXTBSY).
+    fs::write(&temp_path, body).expect("write fake git");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755)).expect("chmod fake git");
+    }
+    fs::rename(&temp_path, &path).expect("rename fake git");
     (dir, path)
 }
 
 #[test]
 fn repo_usage_detects_attributes_and_pointer_files_in_real_git_repo() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = TempDir::new("usage");
     init_repo(&temp.root);
     fs::write(
@@ -178,6 +196,9 @@ fn repo_usage_detects_attributes_and_pointer_files_in_real_git_repo() {
 
 #[test]
 fn repo_without_lfs_has_no_attributes_pointers_or_warning() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = TempDir::new("clean");
     init_repo(&temp.root);
     fs::write(
@@ -206,6 +227,9 @@ fn repo_without_lfs_has_no_attributes_pointers_or_warning() {
 
 #[test]
 fn missing_git_binary_reports_not_installed_for_version_and_usage_hint() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = TempDir::new("missing");
     init_repo(&temp.root);
     fs::write(temp.root.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
@@ -234,6 +258,9 @@ fn missing_git_binary_reports_not_installed_for_version_and_usage_hint() {
 
 #[test]
 fn forged_empty_path_child() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if std::env::var_os("BOSK_LFS_FORGED_PATH_CHILD").is_none() {
         return;
     }
@@ -245,6 +272,9 @@ fn forged_empty_path_child() {
 
 #[test]
 fn forged_empty_path_reports_not_installed_without_panic() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if std::env::var_os("BOSK_LFS_FORGED_PATH_CHILD").is_some() {
         return;
     }
@@ -268,6 +298,9 @@ fn forged_empty_path_reports_not_installed_without_panic() {
 
 #[test]
 fn fake_git_shim_parses_version_and_tracked_files_and_reports_missing_lfs() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = TempDir::new("shimrepo");
     init_repo(&temp.root);
     fs::write(temp.root.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
@@ -355,6 +388,9 @@ exit /b 0
 
 #[test]
 fn real_lfs_version_on_this_host_if_installed() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !lfs_available() {
         eprintln!("skip: git lfs not installed on this host");
         return;

@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use signing::{
@@ -14,6 +15,11 @@ use signing::{
 };
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+// Serialize tests that write and spawn shim scripts: a concurrent fork in this
+// process can inherit a writable script fd and make the immediate exec fail
+// with ETXTBSY on Linux.
+static SCRIPT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir {
     root: PathBuf,
@@ -38,20 +44,30 @@ impl Drop for TempDir {
 }
 
 fn write_shim(dir: &Path, name: &str, unix_body: &str, windows_body: &str) -> PathBuf {
-    if cfg!(windows) {
-        let path = dir.join(format!("{name}.cmd"));
-        fs::write(&path, windows_body.replace('\n', "\r\n")).expect("write shim cmd");
-        path
+    let (path, temp_path, body) = if cfg!(windows) {
+        (
+            dir.join(format!("{name}.cmd")),
+            dir.join(format!("{name}.cmd.tmp")),
+            windows_body.replace('\n', "\r\n"),
+        )
     } else {
-        let path = dir.join(format!("{name}.sh"));
-        fs::write(&path, unix_body).expect("write shim sh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod shim");
-        }
-        path
+        (
+            dir.join(format!("{name}.sh")),
+            dir.join(format!("{name}.sh.tmp")),
+            unix_body.to_owned(),
+        )
+    };
+    // Write to a private temp file, then rename: an executable that is spawned
+    // concurrently by another test thread must never be open for writing
+    // (Linux ETXTBSY).
+    fs::write(&temp_path, body).expect("write shim");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755)).expect("chmod shim");
     }
+    fs::rename(&temp_path, &path).expect("rename shim");
+    path
 }
 
 fn generate_key(ssh_keygen: &Path, ssh_dir: &Path, name: &str, comment: &str) -> PathBuf {
@@ -114,6 +130,9 @@ fn broken_agent_shim(dir: &Path) -> PathBuf {
 
 #[test]
 fn merges_real_pub_keys_with_loaded_agent_keys() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = TempDir::new("merge");
     let ssh_dir = temp.root.join(".ssh");
     fs::create_dir_all(&ssh_dir).unwrap();
@@ -207,6 +226,9 @@ fn merges_real_pub_keys_with_loaded_agent_keys() {
 
 #[test]
 fn no_agent_and_no_identities_are_tolerated_with_accurate_in_agent_flags() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = TempDir::new("noagent");
     let ssh_dir = temp.root.join(".ssh");
     fs::create_dir_all(&ssh_dir).unwrap();
@@ -266,6 +288,9 @@ fn no_agent_and_no_identities_are_tolerated_with_accurate_in_agent_flags() {
 
 #[test]
 fn missing_ssh_dir_malformed_pub_and_broken_agent_are_tolerated() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = TempDir::new("tolerant");
     let Some(ssh_keygen) = detect_ssh_keygen_program() else {
         eprintln!("skip: ssh-keygen not found on this host");
@@ -328,6 +353,9 @@ fn missing_ssh_dir_malformed_pub_and_broken_agent_are_tolerated() {
 
 #[test]
 fn real_default_agent_probe_and_key_listing_are_sane() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = TempDir::new("realagent");
     let ssh_dir = temp.root.join(".ssh");
     fs::create_dir_all(&ssh_dir).unwrap();
@@ -380,6 +408,9 @@ fn real_default_agent_probe_and_key_listing_are_sane() {
 
 #[test]
 fn gpg_version_parses_fake_shim_reports_missing_and_probes_real_gpg() {
+    let _guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = TempDir::new("gpgver");
     let shim = write_shim(
         &temp.root,
