@@ -31,7 +31,8 @@ use crate::identity_ui::{
 };
 use crate::my_work::{MyWorkHub, MyWorkOptions, MyWorkPhase, MyWorkSnapshot};
 use crate::panels::{
-    ConflictPanelRegistry, activate_conflict_panel, activate_pr_panel, install_default_layout,
+    BatchPanelRegistry, ConflictPanelRegistry, activate_conflict_panel, activate_pr_panel,
+    install_default_layout,
 };
 use crate::preferences::{SettingsGlobal, open_preferences};
 use crate::state::{LayoutStore, TabState, WorkbenchState};
@@ -646,6 +647,7 @@ impl WorkbenchView {
                 crate::panels::PrPanelRegistry::detach(cx, tab.area.entity_id());
                 ConflictPanelRegistry::detach(cx, tab.area.entity_id());
                 crate::panels::RepoListPanelRegistry::detach(cx, tab.area.entity_id());
+                BatchPanelRegistry::detach(cx, tab.area.entity_id());
             }
         })
         .detach();

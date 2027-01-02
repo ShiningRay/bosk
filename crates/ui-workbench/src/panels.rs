@@ -39,6 +39,7 @@ use crate::repo_list::RepoListAutoFocus;
 use crate::sidebar::SidebarView;
 use crate::status_view::{StatusBenchRun, StatusView};
 
+pub use crate::batch_ui::{BATCH_PANEL, BatchDemoRun, BatchPanel};
 pub use crate::pr_panel::{PR_PANEL, PullRequestPanel};
 pub use crate::repo_list::{REPO_LIST_PANEL, RepoListPanel};
 
@@ -189,6 +190,48 @@ impl RepoListPanelRegistry {
     pub fn detach(cx: &mut App, area_id: EntityId) {
         if cx.has_global::<RepoListPanelRegistry>() {
             cx.global_mut::<RepoListPanelRegistry>()
+                .entries
+                .remove(&area_id);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 批量操作面板注册表（#89；测试与跨面板定位用）
+// ---------------------------------------------------------------------------
+
+/// DockArea EntityId → BatchPanel 弱实体（每标签一份；面板恢复 / 默认
+/// 装配时 attach，窗口释放时 detach）。
+#[derive(Default)]
+pub struct BatchPanelRegistry {
+    entries: std::collections::HashMap<EntityId, WeakEntity<BatchPanel>>,
+}
+
+impl gpui_kit::Global for BatchPanelRegistry {}
+
+impl BatchPanelRegistry {
+    /// 记录某标签的批量面板。
+    pub fn attach(cx: &mut App, area_id: EntityId, panel: WeakEntity<BatchPanel>) {
+        cx.default_global::<BatchPanelRegistry>()
+            .entries
+            .insert(area_id, panel);
+    }
+
+    /// 查弱实体引用。
+    pub fn lookup(cx: &App, area_id: EntityId) -> Option<WeakEntity<BatchPanel>> {
+        cx.try_global::<BatchPanelRegistry>()
+            .and_then(|registry| registry.entries.get(&area_id).cloned())
+    }
+
+    /// 查已升级面板实体。
+    pub fn entity(cx: &App, area_id: EntityId) -> Option<Entity<BatchPanel>> {
+        Self::lookup(cx, area_id).and_then(|weak| weak.upgrade())
+    }
+
+    /// 解除某标签的映射。
+    pub fn detach(cx: &mut App, area_id: EntityId) {
+        if cx.has_global::<BatchPanelRegistry>() {
+            cx.global_mut::<BatchPanelRegistry>()
                 .entries
                 .remove(&area_id);
         }
@@ -1052,8 +1095,13 @@ pub fn install_default_layout(
     let conflict_entity = cx.new(|cx| ConflictPanel::for_area(window, cx, Some(area_id)));
     ConflictPanelRegistry::attach(cx, area_id, conflict_entity.downgrade());
     let conflict = panel_handle(conflict_entity);
+    let batch_entity =
+        cx.new(|cx| BatchPanel::for_area(window, cx, Some(area_id), Some(area_weak.clone())));
+    BatchPanelRegistry::attach(cx, area_id, batch_entity.downgrade());
+    let batch = panel_handle(batch_entity);
     let status_id = status.panel_id(cx);
     let conflict_id = conflict.panel_id(cx);
+    let batch_id = batch.panel_id(cx);
 
     area.set_center(
         DockLayout::tabs()
@@ -1076,7 +1124,8 @@ pub fn install_default_layout(
             .panel_view(diff, cx)
             .panel_view(status, cx)
             .panel_view(commit, cx)
-            .panel_view(conflict, cx),
+            .panel_view(conflict, cx)
+            .panel_view(batch, cx),
         window,
         cx,
     );
@@ -1098,6 +1147,11 @@ pub fn install_default_layout(
     if cx.has_global::<ConflictDemoRun>() {
         area.set_dock_size(DockPlacement::Bottom, px(460.0), window, cx);
         area.select_panel(conflict_id, window, cx);
+    }
+    // 批量演示/截图模式：展开底 dock 并选中批量操作面板。
+    if cx.has_global::<BatchDemoRun>() {
+        area.set_dock_size(DockPlacement::Bottom, px(620.0), window, cx);
+        area.select_panel(batch_id, window, cx);
     }
 }
 
@@ -1159,16 +1213,25 @@ pub fn register_workbench_panels(cx: &mut App) {
         }
         panel_handle(entity)
     });
+    register_panel(cx, BATCH_PANEL, |ctx, window, cx| {
+        let area_weak = ctx.dock_area();
+        let area_id = area_weak.upgrade().map(|area| area.entity_id());
+        let entity = cx.new(|cx| BatchPanel::for_area(window, cx, area_id, Some(area_weak)));
+        if let Some(area_id) = area_id {
+            BatchPanelRegistry::attach(cx, area_id, entity.downgrade());
+        }
+        panel_handle(entity)
+    });
 }
 
 /// 默认布局对应的最小持久化结构（供测试断言；与 install_default_layout
-/// 的装配一一对应：center TabPanel[Commit, PR]、left 1、bottom 4 签）。
+/// 的装配一一对应：center TabPanel[Commit, PR]、left 2 签、bottom 5 签）。
 pub fn expected_default_shape() -> serde_json::Value {
     json!({
         "center": { "panel_name": "StackPanel" },
-        "panels": [COMMIT_LIST_PANEL, PR_PANEL, SIDEBAR_PANEL, REPO_LIST_PANEL, DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL, CONFLICT_PANEL],
+        "panels": [COMMIT_LIST_PANEL, PR_PANEL, SIDEBAR_PANEL, REPO_LIST_PANEL, DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL, CONFLICT_PANEL, BATCH_PANEL],
         "center_tabs": [COMMIT_LIST_PANEL, PR_PANEL],
         "left_tabs": [SIDEBAR_PANEL, REPO_LIST_PANEL],
-        "bottom_tabs": [DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL, CONFLICT_PANEL],
+        "bottom_tabs": [DIFF_PANEL, STATUS_PANEL, COMMIT_PANEL, CONFLICT_PANEL, BATCH_PANEL],
     })
 }
