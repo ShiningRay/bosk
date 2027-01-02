@@ -1,0 +1,25 @@
+# Bosk AI 冲突合并核心（docs/plan.md §10.6 / issue #54）：
+# Provider 可插拔（BYOK，API key 只存 OS keychain）/ 上下文安全（±50 行、200KB、
+# 排除二进制与 lockfile）/ 发送前脱敏 / 每仓库同意门控 / temperature 0 +
+# 严格 JSON schema 校验失败回退 Fallback / 与 conflict crate 的仅建议集成 /
+# 平凡冲突队列（空白、import 排序，可暂停/跳过）。
+#
+# 依赖纪律（docs/plan.md §6.3）：全部精确锁定，复用 workspace Cargo.lock 已有版本；
+# 脱敏复用 crash-reporting::Redactor，冲突模型复用 conflict。
+[package]
+name = "ai-resolver"
+description = "Bosk AI conflict resolution core: BYOK providers, bounded redacted context, per-repo consent, strict schema validation with fallback, conflict suggestions and trivial-conflict queue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+conflict = { path = "../conflict" }
+crash-reporting = { path = "../crash-reporting" }
+reqwest = { version = "=0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.158"
+keyring = "=4.2.0"
+
+[dev-dependencies]
