@@ -705,32 +705,46 @@ fn argv_never_contains_no_verify_or_dash_m_for_all_flag_combinations() {
 }
 
 #[test]
-fn remaining_write_ops_are_explicitly_not_implemented() {
-    let repo = TestRepo::new();
+fn stage_and_unstage_write_ops_are_implemented() {
+    let repo = TestRepo::new_on_main();
+    repo.commit_file("a.txt", "one\n", "base");
     let engine = engine_for(&repo);
-    let ops = vec![
-        WriteOp::Stage {
-            paths: vec![PathBuf::from("a.txt")],
-        },
-        WriteOp::Unstage {
-            paths: vec![PathBuf::from("a.txt")],
-        },
-    ];
-    for op in ops {
-        assert!(
-            engine.plan(&op).is_empty(),
-            "plan for unsupported op should be empty"
-        );
-        let mut called = false;
-        let err = engine
-            .run(op.clone(), &mut |_| called = true)
-            .expect_err("unsupported op must error");
-        assert_eq!(err.kind, WriteErrorKind::Other);
-        assert!(
-            err.message.contains("not implemented"),
-            "op {op:?}: {}",
-            err.message
-        );
-        assert!(!called, "no events for unsupported op");
-    }
+    repo.write_file("a.txt", "two\n");
+
+    let stage_op = WriteOp::Stage {
+        paths: vec![PathBuf::from("a.txt")],
+    };
+    let stage_plan = engine.plan(&stage_op);
+    assert_eq!(stage_plan.len(), 1);
+    assert_eq!(
+        stage_plan[0],
+        engine.stage_paths_argv(&[PathBuf::from("a.txt")])
+    );
+    let mut events = Vec::new();
+    let outcome = engine
+        .run(stage_op, &mut |event| events.push(event))
+        .expect("Stage must be implemented");
+    assert!(outcome.new_head.is_none());
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        repo.git(&["diff", "--cached", "--name-only"]).trim(),
+        "a.txt"
+    );
+
+    let unstage_op = WriteOp::Unstage {
+        paths: vec![PathBuf::from("a.txt")],
+    };
+    let unstage_plan = engine.plan(&unstage_op);
+    assert_eq!(unstage_plan.len(), 1);
+    assert_eq!(
+        unstage_plan[0],
+        engine.unstage_paths_argv(&[PathBuf::from("a.txt")])
+    );
+    let mut events = Vec::new();
+    let outcome = engine
+        .run(unstage_op, &mut |event| events.push(event))
+        .expect("Unstage must be implemented");
+    assert!(outcome.new_head.is_none());
+    assert_eq!(events.len(), 2);
+    assert_eq!(repo.git(&["diff", "--cached", "--name-only"]).trim(), "");
 }

@@ -842,3 +842,115 @@ impl fmt::Display for ReflogError {
 }
 
 impl std::error::Error for ReflogError {}
+
+/// Stage / Unstage 失败（issue #112 核心部分）。
+///
+/// 前两种显式变体均映射 [`WriteErrorKind::Precondition`]（参数或路径前置条件
+/// 不满足，仓库未被改动）；锁冲突、权限拒绝、spawn 失败等保留在
+/// [`StageError::Failed`] 的 [`WriteError`] 中。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageError {
+    /// 路径参数校验失败（空路径列表、空路径、含 NUL、以 `:` 开头的 pathspec
+    /// magic），在 spawn git 之前拒绝，不产生任何命令事件。
+    InvalidPath {
+        context: &'static str,
+        reason: String,
+    },
+    /// git 拒绝路径集：路径不存在、pathspec 未匹配任何文件、位于仓库之外，
+    /// 或被 `.gitignore` 忽略（永不使用 `-f` 强制添加）。
+    PathsRejected {
+        context: &'static str,
+        paths: Vec<PathBuf>,
+        stderr: String,
+    },
+    /// 其它失败（index.lock 冲突、权限拒绝、spawn 失败、git 无法判断 HEAD
+    /// 状态等），已映射到 [`WriteErrorKind`]。
+    Failed { error: Box<WriteError> },
+}
+
+impl StageError {
+    /// 映射后的错误类别；[`StageError::InvalidPath`] 与
+    /// [`StageError::PathsRejected`] 恒为 [`WriteErrorKind::Precondition`]。
+    pub fn kind(&self) -> WriteErrorKind {
+        match self {
+            Self::InvalidPath { .. } | Self::PathsRejected { .. } => WriteErrorKind::Precondition,
+            Self::Failed { error } => error.kind,
+        }
+    }
+
+    /// 以拥有所有权的形式取得映射后的 [`WriteError`]。
+    pub fn to_write_error(&self) -> WriteError {
+        self.clone().into()
+    }
+}
+
+impl From<StageError> for WriteError {
+    fn from(err: StageError) -> Self {
+        match err {
+            StageError::InvalidPath { context, reason } => WriteError {
+                kind: WriteErrorKind::Precondition,
+                context,
+                message: format!("invalid {context} path: {reason}"),
+                lock_conflict: false,
+                hook_rejected: None,
+                exit_code: None,
+                stderr: String::new(),
+            },
+            StageError::PathsRejected {
+                context,
+                paths,
+                stderr,
+            } => {
+                let summary = stderr
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("pathspec rejected by git");
+                let requested = if paths.is_empty() {
+                    String::new()
+                } else {
+                    let shown: Vec<String> = paths
+                        .iter()
+                        .map(|path| path.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    format!("; requested path(s): {}", shown.join(", "))
+                };
+                WriteError {
+                    kind: WriteErrorKind::Precondition,
+                    context,
+                    message: format!(
+                        "git {context} rejected path(s): {summary}{requested}; paths must exist in the repository (for unstage: in HEAD or the index), must stay inside the worktree, and ignored paths are never force-added"
+                    ),
+                    lock_conflict: false,
+                    hook_rejected: None,
+                    exit_code: None,
+                    stderr,
+                }
+            }
+            StageError::Failed { error } => *error,
+        }
+    }
+}
+
+impl fmt::Display for StageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StageError::InvalidPath { context, reason } => {
+                write!(f, "invalid {context} path: {reason}")
+            }
+            StageError::PathsRejected {
+                context, stderr, ..
+            } => {
+                let summary = stderr
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("pathspec rejected by git");
+                write!(f, "git {context} rejected path(s): {summary}")
+            }
+            StageError::Failed { error } => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for StageError {}

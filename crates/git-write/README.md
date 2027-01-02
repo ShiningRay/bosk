@@ -1,9 +1,9 @@
-# git-write — Bosk 提交 / Amend、分支管理、merge / rebase、stash / tag、reflog 与签名写路径执行器（#24 / #25 / #26 / #28 / #30 / #69 核心部分 + #31 写操作安全）
+# git-write — Bosk 暂存 / 取消暂存、提交 / Amend、分支管理、merge / rebase、stash / tag、reflog 与签名写路径执行器（#24 / #25 / #26 / #28 / #30 / #69 / #112 核心部分 + #31 写操作安全）
 
 对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、§10.15、GitHub issue #24、
-issue #25、issue #26、issue #28、issue #30（reflog 核心部分）、issue #69（核心部分）
-与 issue #31（写操作安全）的 crate。
-只做写路径执行器：提交面板、
+issue #25、issue #26、issue #28、issue #30（reflog 核心部分）、issue #69（核心部分）、
+issue #112（Stage/Unstage 核心部分）与 issue #31（写操作安全）的 crate。
+只做写路径执行器：提交面板、Status 面板每行/分组暂存与取消暂存、
 分支菜单、交互式 rebase 拖拽排序与 stash/tag 列表/详情视图 UI 拆为后续独立
 issue；本 crate 不改 `crates/git-engine`、`crates/ui-workbench`、`crates/github`、
 根 `Cargo.toml`、`docs/`、`LICENSE`。
@@ -80,8 +80,43 @@ issue；本 crate 不改 `crates/git-engine`、`crates/ui-workbench`、`crates/g
 - `plan(&op)` 返回与 `run` 完全一致的 argv（`CheckoutBranch` 一条命令；`run` 成功时
   发 `Command` / `CommandDone`，预检拒绝时不发任何事件）；
 - `rename_branch`、`delete_remote_branch`、`checkout_commit` 不在 `WriteOp` 中，只能
-  经上述显式 API 调用；`Stage` / `Unstage` 仍返回 `WriteErrorKind::Other` +
-  `"not implemented in git-write yet"`（`plan` 返回空序列）。
+  经上述显式 API 调用；`Stage` / `Unstage` 见下文「暂存 / 取消暂存」一节。
+
+### 暂存 / 取消暂存（issue #112 核心部分）
+
+| 能力 | API | 实际 git argv |
+|---|---|---|
+| 暂存路径集（单文件 / 多文件 / 目录） | `stage_paths(&[PathBuf])` → `Result<StageOutcome, StageError>` | `git -C <repo> add -A -- <paths...>` |
+| 暂存整个工作区 | `stage_all()` → `Result<StageOutcome, StageError>` | `git -C <repo> add -A` |
+| 取消暂存路径集（已出生 HEAD） | `unstage_paths(&[PathBuf])` → `Result<UnstageOutcome, StageError>` | `git -C <repo> restore --staged -- <paths...>` |
+| 取消暂存路径集（unborn HEAD 回退） | 同上 | `git -C <repo> reset -q -- <paths...>` |
+| 取消暂存整个工作区 | `unstage_all()` → `Result<UnstageOutcome, StageError>` | 已出生 `git -C <repo> restore --staged -- .`；unborn `git -C <repo> reset -q -- .` |
+| 精确 argv 辅助函数 | `stage_paths_argv` / `stage_all_argv` / `unstage_paths_argv` / `unstage_paths_unborn_argv` / `unstage_all_argv` / `unstage_all_unborn_argv`（同时提供自由函数 `stage_paths(repo, ..)` 与 `GitCliWriteEngine` 同名方法） | 均返回 `Vec<String>` |
+
+`WriteOp` 对接（`GitWriteEngine::run` / `plan`）：
+
+- `WriteOp::Stage { paths }` → `stage_paths(paths)`（`git add -A -- <paths...>`）；
+  `WriteOp::Unstage { paths }` → `unstage_paths(paths)`（`git restore --staged -- <paths...>`，
+  unborn HEAD 回退 `git reset -q -- <paths...>`）；
+- `run` 成功发 `Command` / `CommandDone`（两者 argv 一致），返回
+  `WriteOutcome { new_head: None, stdout }`；路径校验/预检/lock 冲突失败在 spawn 前
+  拒绝且**不发任何事件**；git 执行失败只发 `Command`、不发 `CommandDone`；
+- `plan` 返回与 `run` 完全一致的 argv；`Unstage` 的 `plan` 会只读探测
+  `git rev-parse --verify --quiet HEAD` 以在 unborn HEAD 下选择 `reset -q --` 回退
+  （其余 plan 分支仍不触碰文件系统）；
+- 空 `paths` 列表**不表示全部**：spawn 前返回 `StageError::InvalidPath`
+  （`Precondition`）且 `plan` 返回空序列；全量操作必须显式调用 `stage_all()` /
+  `unstage_all()`（或经 `WriteOp` 时传入包含实际路径的列表 / `.`）。
+
+结果与错误类型：
+
+- `StageOutcome { stdout }`、`UnstageOutcome { stdout }`；
+- `StageError::{InvalidPath { context, reason }, PathsRejected { context, paths, stderr }, Failed { error }}`
+  （`kind()` / `to_write_error()` / `From<StageError> for WriteError`；
+  已实现 `LockConflictError`，可直接配 `retry_on_lock`）；
+  `InvalidPath` 与 `PathsRejected` 恒映射 `WriteErrorKind::Precondition`；
+  `index.lock` 预检/竞态锁冲突映射 `LockConflict`（含锁路径与恢复提示）；
+  权限拒绝不误判锁冲突，保留原始 stderr 并附恢复提示。
 
 ## 分支操作行为
 
@@ -482,6 +517,52 @@ let result = retry_on_lock(|| engine.commit(request), policy);
   `feature; touch pwned` 的 argv 长度与元素完全精确、不产生任何 shell 命令，并且
   实际执行被 git 作为非法分支名拒绝。
 
+## Stage / Unstage 行为（issue #112 核心部分，实测 Git 2.55.0.windows.3）
+
+- **精确 argv**：
+  - `stage_paths`：`git -C <repo> add -A -- <path1> <path2> ...`（每个路径是独立 argv
+    元素；`--` 之后前导 `-` 的文件名按路径处理，实测 `-dash.txt` 可暂存/取消暂存）；
+  - `stage_all`：`git -C <repo> add -A`（无 pathspec，`-C <repo>` 固定 cwd 为仓库根）；
+  - `unstage_paths`（已出生 HEAD）：`git -C <repo> restore --staged -- <paths...>`；
+  - `unstage_paths`（unborn HEAD）：`git -C <repo> reset -q -- <paths...>`；
+  - `unstage_all`（已出生）：`git -C <repo> restore --staged -- .`；
+  - `unstage_all`（unborn）：`git -C <repo> reset -q -- .`。
+- **stage 语义**：`git add -A -- <paths>` 一次覆盖修改、未跟踪新增与已跟踪文件删除
+  （实测 `--name-status` 显示 `M` / `A` / `D`）；改名（删除旧路径 + 未跟踪新路径）
+  需把旧路径与新路径都放入路径集（`git diff --cached --name-status -M` 显示
+  `R100 old new`），或使用 `stage_all`；目录路径递归覆盖其下全部变化；只影响路径集
+  匹配的条目，不触碰其它文件。`stage_all` 覆盖整个工作区（含未跟踪文件），遵守
+  `.gitignore`（被忽略文件不被添加）。
+- **unstage 语义**：已出生 HEAD 用 `git restore --staged` 将索引条目恢复为 `HEAD`，
+  **工作区内容不变**：已 stage 的修改取消后保留工作区改动（status ` M`）；已 stage
+  的删除取消后工作区仍缺失（` D`，索引恢复 HEAD 内容）；已 stage 的 rename 取消后
+  旧路径回到索引、新路径回到 untracked（` D old` + `?? new`），工作区文件不动。
+  `unstage_all` 在干净索引上幂等成功。
+- **unborn HEAD**（`git init` 后尚无提交）：Git 2.55 上 `git restore --staged` 与
+  `git reset -q HEAD --`（显式 `HEAD`）报 `fatal: could not resolve 'HEAD'`，因此
+  改用不带 revision 参数的 `git reset -q -- <paths|.>`（git 自 1.8.3 起在 unborn
+  分支按空树重置索引，不触碰工作区；实测可清空索引且文件保留为 untracked）。
+  **未选** `git rm --cached -r --`：当暂存内容与工作区不同（如 stage 后继续修改文件）
+  时它报 `staged content different from both the file and the HEAD (use -f to force
+  removal)`，本 crate 永不 force。unborn 下 `unstage_paths` 还会先以只读
+  `git ls-files --cached -z -- <path>` 逐路径确认索引中存在匹配条目（`git reset`
+  对未匹配 pathspec 静默退出 0），未匹配即返回 `PathsRejected`（`Precondition`）且
+  不改索引；混合有效/无效路径时与已出生 HEAD 下 `git restore --staged` 的原子失败一致。
+  `unstage_all` 在空索引 unborn 仓库同样幂等成功。
+- **路径校验**：接受仓库相对路径与仓库内绝对路径（实测 `git add` / `git restore
+  --staged` 均接受仓库内绝对路径）；`../` 逃出仓库、仓库外绝对路径、不存在路径、
+  被 `.gitignore` 忽略的路径由 git 拒绝并映射 `PathsRejected` → `Precondition`
+  （保留原始 stderr；忽略路径绝不 `-f` 强制添加）；空路径、含 NUL、以 `:` 开头
+  （pathspec magic 如 `:(exclude)a.txt`）在 spawn 前返回 `InvalidPath` →
+  `Precondition`。含空格/分号的路径保持单个 argv 元素，不经过 shell。
+- **安全**：argv 数组传参，绝不拼 shell 字符串；所有 argv 永不含 `-f`、`--force`、
+  `-D`、`--no-verify`；不 force、不触碰路径集之外的文件；子进程固定
+  `GIT_TERMINAL_PROMPT=0`、`GIT_EDITOR=true`、`GIT_SEQUENCE_EDITOR=true`；spawn 前
+  `index.lock` 预检 + 只读仓库检查，锁冲突返回 `LockConflict` 且不发事件；可配
+  `retry_on_lock` 在锁释放后成功、耗尽附 `retry exhausted after N attempt(s)`。
+- **版本限制**：已出生 HEAD 的 `unstage` 使用 `git restore`（Git 2.23+）；未对更旧
+  git 做自动回退（仅在文档声明限制）。unborn 回退仅依赖 `git reset`（1.8.3+）。
+
 ## merge / rebase 行为
 
 ### merge
@@ -820,7 +901,7 @@ let result = retry_on_lock(|| engine.commit(request), policy);
   不变、草稿保留）、静默拒绝 trace2 识别、`pre-commit` 拒绝与默认运行；
   `commit.template` 在 `-F` / `-m` 下被忽略，仅编辑器路径生效；不调用编辑器与环境
   注入、临时文件清理；所有 flag 组合 argv 永不含 `--no-verify` / `-m` / `--message`；
-  剩余 `WriteOp`（Stage/Unstage）返回明确「not implemented」。
+  `WriteOp::Stage` / `WriteOp::Unstage` 已实现并校验 plan/run/事件。
 - `crates/git-write/tests/branch_e2e.rs`（10 项）：
   - 从 commit oid 与真实 bare 远端 `origin/remote-feature` tip 创建分支，并 checkout
     后者创建的本地分支；`WriteOp::CreateBranch` 的 `plan` / 事件 / 结果一致；
@@ -843,9 +924,21 @@ let result = retry_on_lock(|| engine.commit(request), policy);
   - argv 精确断言：所有 `WriteOp` plan、直接 API 的 rename / detached / remote delete
     argv；全部不含 `--force` / `-f` / `--no-verify` / `+` refspec；含分号的非法名称
     保持单个 argv 元素且实际执行不产生 shell 文件。
-- `crates/git-write/src/{branch.rs,git.rs,stash.rs,tag.rs}` 共 13 项单元测试：
+- `crates/git-write/tests/stage_e2e.rs`（10 项，issue #112 核心，真实临时仓库）：
+  修改/untracked/删除的单文件与路径集暂存（断言 cached `--name-status` 与未列出文件
+  不动）、目录路径暂存、rename（旧+新路径 → `R100`）、`stage_all` 忽略 `.gitignore`；
+  取消暂存保留工作区改动（修改/新增/删除）、staged 删除与 rename 取消暂存、
+  `unstage_all` 幂等；unborn HEAD 下 `stage_paths` / `unstage_paths` / `unstage_all`
+  及未匹配路径拒绝（索引不变）、unborn `WriteOp::Unstage` plan/事件使用 `reset -q --`
+  回退；路径校验（不存在、仓库外绝对/相对路径、ignored 永不 force、空列表/空路径/
+  pathspec magic、`-dash.txt`、仓库内绝对路径、含空格/分号文件名、未列出文件不动）；
+  `index.lock` 阻断全部四个 API 与 `WriteOp::Stage/Unstage`（无事件、index 字节不变）
+  且 `retry_on_lock` 释放后成功/耗尽；`WriteOp` plan/run/事件与全部 argv 精确断言
+  （`--` 分隔、无 shell 拼接、无 force）。
+- `crates/git-write/src/{branch.rs,git.rs,stage.rs,stash.rs,tag.rs}` 共 16 项单元测试：
   worktree porcelain 解析、`BranchStart` argv 格式化、trace2 钩子解析、commit
-  object 消息提取、stash list / tag for-each-ref 输出解析（含空列表与畸形字段拒绝）等。
+  object 消息提取、stash list / tag for-each-ref 输出解析（含空列表与畸形字段拒绝）、
+  Stage/Unstage argv 精确格式（`--` / unborn 回退）与非法路径列表拒绝等。
 - `crates/git-write/tests/merge_rebase_e2e.rs`（17 项）：
   - merge：快进（`FastForward`、单父、文件内容）、`--no-ff` 即使可快进也创建
     merge commit（双父、`core.editor=false` 证明不启动编辑器）、历史分叉默认 merge
@@ -1054,6 +1147,18 @@ cargo build --release -p git-write
   Windows 无 `/proc`/Unix 权限路径）；**未做真磁盘满（ENOSPC）注入**，未验证只读挂载、
   配额或 ENOSPC wrapper，也未验证非英文 locale 下权限/锁冲突 stderr 关键字
   （未识别时权限失败仍保留原始 stderr，锁冲突另有独立 lock 文件存在性预检兜底）。
-  `WriteOp::Stage` / `WriteOp::Unstage` 仍未实现（按既有范围返回 `not implemented`），
-  因此未纳入本 issue 的锁预检测试；其它 crate（`git-engine` / `conflict` /
+  `WriteOp::Stage` / `WriteOp::Unstage` 在 #112 核心部分实现后已纳入 stage_e2e 的锁
+  预检与 `retry_on_lock` 测试；其它 crate（`git-engine` / `conflict` /
   `signing` / `ui-workbench` / `github`）与 `docs/`、根 `Cargo.toml`、`LICENSE` 未改动。
+- Stage / Unstage（#112 核心部分）本机（Windows，git 2.55.0.windows.3，rustc 1.101.0）
+  真实临时仓库测试通过（stage 修改/untracked/删除/rename/目录/all、unstage 保留
+  工作区、staged 删除/rename、unstage_all、unborn HEAD、路径校验、lock 预检与
+  `retry_on_lock`、argv 精确断言）；未在 Unix 真机人工验证，Linux/macOS 由 CI
+  workspace / git-write 测试在真实 git 临时仓库上覆盖（结果以 PR checks 为准）。
+  未验证：Git < 2.23 下 `git restore` 缺失时已出生 HEAD 的自动回退（当前未实现自动
+  回退，按文档要求 Git 2.23+）；Git < 1.8.3 的 unborn `git reset` 行为；非英文
+  locale 下 pathspec / ignored 英文 stderr 关键字（未识别时退化为通用 `Other` 错误并
+  保留原始 stderr，不会 force 或误改工作区）；子模块内部变化与 `.gitignore` 负向
+  规则（`!pattern`）边界；路径名含制表符/换行等极端字符（仅实测空格、分号、前导
+  `-`、仓库内绝对路径）。Status 面板每行/分组暂存与取消暂存 UI（#112 UI 部分）与
+  其它 UI/`crates/github` 按任务范围拆分到后续 issue，未改动。

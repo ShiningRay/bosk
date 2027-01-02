@@ -1,13 +1,23 @@
-//! # git-write — Bosk 提交 / Amend、分支、merge / rebase 与 stash / tag 写路径执行器（核心 crate）
+//! # git-write — Bosk 暂存、提交 / Amend、分支、merge / rebase、stash / tag 与 reflog 写路径执行器（核心 crate）
 //!
 //! 对应 `docs/plan.md` §7 Phase 2、§10.7「钩子与模板实测项」、issue #24 与
-//! issue #25 / #26 / #28 / #30 的核心部分。提交面板、分支菜单、交互式 rebase
-//! 拖拽排序、stash/tag 列表与详情视图以及 reflog 视图入口 UI 拆为后续独立
-//! issue；本 crate 不含 UI、不 mock git。
+//! issue #25 / #26 / #28 / #30 / #112 的核心部分。提交面板、Status 面板每行/
+//! 分组暂存与取消暂存 UI、分支菜单、交互式 rebase 拖拽排序、stash/tag 列表与
+//! 详情视图以及 reflog 视图入口 UI 拆为后续独立 issue；本 crate 不含 UI、
+//! 不 mock git。
 //!
 //! ## 能力
-//! - [`GitCliWriteEngine`] 实现 [`git_engine::GitWriteEngine`] 的 `Commit`、
-//!   `CheckoutBranch`、`CreateBranch`、`DeleteBranch` 写操作；
+//! - [`GitCliWriteEngine`] 实现 [`git_engine::GitWriteEngine`] 的全部写操作：
+//!   `Stage`、`Unstage`、`Commit`、`CheckoutBranch`、`CreateBranch`、
+//!   `DeleteBranch`、`Stash`、`StashPop`、`Tag`；
+//! - 暂存 / 取消暂存（issue #112 核心部分）：[`stage_paths`]（`add -A -- <paths>`，
+//!   覆盖修改/未跟踪新增/删除/改名）、[`stage_all`]（`add -A` 全工作区）、
+//!   [`unstage_paths`]（已出生 HEAD `restore --staged -- <paths>`，unborn HEAD
+//!   `reset -q -- <paths>`）、[`unstage_all`]（`restore --staged -- .` / unborn
+//!   `reset -q -- .`）；路径一律经 `--` 分隔、零 force、不触碰路径集之外文件；
+//!   精确 argv 由 [`stage_paths_argv`] / [`stage_all_argv`] / [`unstage_paths_argv`] /
+//!   [`unstage_paths_unborn_argv`] / [`unstage_all_argv`] / [`unstage_all_unborn_argv`]
+//!   与引擎同名方法给出；
 //! - [`GitCliWriteEngine::commit`] 接受 [`CommitRequest`]（普通提交 / amend /
 //!   `allow_empty`），把消息写入临时文件并以 **`-F <file>`** 传给系统 `git`，
 //!   成功返回 [`CommitOutcome`]（新 HEAD oid + 从 git 提交对象读回的最终消息）；
@@ -67,9 +77,9 @@
 //! - amend 保留作者，替换提交对象（新 oid），同样触发 prepare-commit-msg / commit-msg。
 //!
 //! ## 不在本 crate 范围
-//! 其余 `WriteOp`（Stage/Unstage）由后续 issue 实现；本 crate 的
-//! `GitWriteEngine::run` 对它们返回明确的「not implemented」错误，`plan` 返回空序列。
-//! `WriteOp` 没有 Merge/Rebase 变体（`crates/git-engine` 不在本任务范围），merge/rebase
+//! Status 面板每行/分组暂存与取消暂存操作 UI（issue #112 的 UI 部分）拆为后续
+//! issue；本 crate 只提供核心写路径。[`git_engine::WriteOp`] 没有 Merge/Rebase
+//! 变体（`crates/git-engine` 不在本任务范围），merge/rebase
 //! 仅通过 [`GitCliWriteEngine`] 显式 API 使用；交互式 rebase 的 `TodoItem` 动作限于
 //! Pick/Reword/Squash/Fixup/Drop，语义与限制详见 `crates/git-write/README.md`。
 //! - 签名（issue #69）：[`CommitRequest::sign`] 单次覆盖（`-S` /
@@ -101,12 +111,15 @@ mod git;
 mod merge_rebase;
 mod reflog;
 mod safety;
+mod stage;
 mod stash;
 mod tag;
 
 pub use branch::{BranchOpOptions, BranchStart, CheckoutOutcome};
 pub use engine::{CommitOutcome, CommitRequest, GitCliWriteEngine};
-pub use error::{BranchError, CommitError, MergeRebaseError, ReflogError, StashError, TagError};
+pub use error::{
+    BranchError, CommitError, MergeRebaseError, ReflogError, StageError, StashError, TagError,
+};
 pub use merge_rebase::{
     AbortOutcome, ConflictInfo, MergeOptions, MergeResult, MergeStatus, MergeStrategy,
     MergeSuccess, RebaseOptions, RebaseResult, RebaseSuccess, TodoItem,
@@ -121,6 +134,11 @@ pub use safety::{
     detect_index_lock, index_lock_path, remove_stale_index_lock, retry_on_lock,
 };
 pub use signing::SigningFailureKind;
+pub use stage::{
+    StageOutcome, UnstageOutcome, stage_all, stage_all_argv, stage_paths, stage_paths_argv,
+    unstage_all, unstage_all_argv, unstage_all_unborn_argv, unstage_paths, unstage_paths_argv,
+    unstage_paths_unborn_argv,
+};
 pub use stash::{
     DEFAULT_STASH_REF, StashApplyOutcome, StashApplyResult, StashConflict, StashDropOutcome,
     StashEntry, StashPushOptions, StashPushOutcome, StashPushResult,
