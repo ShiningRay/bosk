@@ -56,10 +56,10 @@ mod path_util;
 mod submodule;
 mod worktree;
 
-pub use error::{GitErrorKind, GroupError};
-pub use git::{
+pub use crate::git::{
     CommandOutcome, GitExecutor, GitOptions, GitOutput, LockedRepo, classify_git_failure,
 };
+pub use error::{GitErrorKind, GroupError};
 pub use lock::{GitdirLockGuard, RepoGroupLock, gitdir_lock_key};
 pub use model::{
     BranchOccupant, PointerChange, RepoGroup, SubmoduleInfo, SubmoduleState,

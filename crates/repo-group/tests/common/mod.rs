@@ -26,6 +26,15 @@ impl TestEnv {
             std::process::id()
         ));
         fs::create_dir_all(&root).expect("create test root");
+        let root = fs::canonicalize(&root).unwrap_or(root);
+        let root = {
+            let text = root.to_string_lossy().into_owned();
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                PathBuf::from(rest)
+            } else {
+                root
+            }
+        };
         Self { root }
     }
 
