@@ -10,6 +10,7 @@ use git_engine::{
 use crate::branch::BranchOpOptions;
 use crate::error::CommitError;
 use crate::git::{self, TempMessageFile, TraceRecorder};
+use crate::stash::{StashApplyResult, StashConflict, StashOperation, StashPushOptions};
 
 /// 一次提交请求（普通提交或 amend）。
 ///
@@ -303,11 +304,62 @@ impl GitWriteEngine for GitCliWriteEngine {
                 self.execute_delete_branch(&argv, &name, on_event)
                     .map_err(WriteError::from)
             }
+            WriteOp::Stash {
+                include_untracked,
+                message,
+            } => {
+                let options = StashPushOptions {
+                    include_untracked,
+                    message,
+                    paths: Vec::new(),
+                };
+                let result = self
+                    .execute_stash_push(options, on_event)
+                    .map_err(WriteError::from)?;
+                Ok(WriteOutcome {
+                    new_head: None,
+                    stdout: result.stdout().to_owned(),
+                })
+            }
+            WriteOp::StashPop { stash_ref } => {
+                let result = self
+                    .execute_stash_apply(stash_ref.as_deref(), StashOperation::Pop, on_event)
+                    .map_err(WriteError::from)?;
+                match result {
+                    StashApplyResult::Applied(outcome) => Ok(WriteOutcome {
+                        new_head: None,
+                        stdout: outcome.stdout,
+                    }),
+                    StashApplyResult::Conflict(conflict) => {
+                        Err(stash_conflict_write_error(&conflict))
+                    }
+                }
+            }
+            WriteOp::Tag {
+                name,
+                annotate,
+                target,
+                message_file,
+            } => {
+                let outcome = self
+                    .execute_create_tag_file(
+                        &name,
+                        target,
+                        annotate,
+                        message_file.as_deref(),
+                        on_event,
+                    )
+                    .map_err(WriteError::from)?;
+                Ok(WriteOutcome {
+                    new_head: None,
+                    stdout: outcome.stdout,
+                })
+            }
             other => Err(WriteError {
                 kind: WriteErrorKind::Other,
                 context: "run",
                 message: format!(
-                    "write op {} is not implemented in git-write yet (only Commit is supported)",
+                    "write op {} is not implemented in git-write yet (Stage/Unstage await a later issue)",
                     op_name(&other)
                 ),
                 lock_conflict: false,
@@ -339,7 +391,61 @@ impl GitWriteEngine for GitCliWriteEngine {
             WriteOp::DeleteBranch { name, force } => {
                 vec![self.delete_branch_argv(name, *force)]
             }
+            WriteOp::Stash {
+                include_untracked,
+                message,
+            } => vec![self.stash_push_argv(&StashPushOptions {
+                include_untracked: *include_untracked,
+                message: message.clone(),
+                paths: Vec::new(),
+            })],
+            WriteOp::StashPop { stash_ref } => vec![
+                self.stash_pop_argv(
+                    stash_ref
+                        .as_deref()
+                        .unwrap_or(crate::stash::DEFAULT_STASH_REF),
+                ),
+            ],
+            WriteOp::Tag {
+                name,
+                annotate,
+                target,
+                message_file,
+            } => vec![self.create_tag_file_argv(
+                name,
+                target.as_ref(),
+                *annotate,
+                message_file.as_deref(),
+            )],
             _ => Vec::new(),
         }
+    }
+}
+
+fn stash_conflict_write_error(conflict: &StashConflict) -> WriteError {
+    let paths = conflict.paths();
+    let preservation = if conflict.stash_preserved {
+        format!(
+            "stash preserved (still in git stash list as {})",
+            conflict.stash_ref
+        )
+    } else {
+        format!(
+            "stash was not found in git stash list as {}",
+            conflict.stash_ref
+        )
+    };
+    WriteError {
+        kind: WriteErrorKind::Conflict,
+        context: "stash pop",
+        message: format!(
+            "git stash pop conflicted on {} path(s): {}; {preservation}",
+            paths.len(),
+            paths.join(", ")
+        ),
+        lock_conflict: false,
+        hook_rejected: None,
+        exit_code: conflict.exit_code,
+        stderr: git::combine_output(&conflict.stdout, &conflict.stderr),
     }
 }

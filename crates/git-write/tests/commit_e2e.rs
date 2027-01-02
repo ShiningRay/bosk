@@ -715,17 +715,6 @@ fn remaining_write_ops_are_explicitly_not_implemented() {
         WriteOp::Unstage {
             paths: vec![PathBuf::from("a.txt")],
         },
-        WriteOp::Stash {
-            include_untracked: false,
-            message: None,
-        },
-        WriteOp::StashPop { stash_ref: None },
-        WriteOp::Tag {
-            name: "v1".into(),
-            annotate: false,
-            target: None,
-            message_file: None,
-        },
     ];
     for op in ops {
         assert!(

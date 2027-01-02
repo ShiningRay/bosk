@@ -198,6 +198,37 @@ pub(crate) struct GitCapture {
     pub(crate) success: bool,
 }
 
+/// 写命令执行结果（stdout / stderr / exit code / success）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WriteCommandOutput {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) success: bool,
+}
+
+/// `git -C <repo> <subcommand>` argv 前缀（stash / tag 写路径共用）。
+pub(crate) fn base_argv(repo: &Path, subcommand: &str) -> Vec<String> {
+    vec![
+        "git".to_owned(),
+        "-C".to_owned(),
+        repo.to_string_lossy().into_owned(),
+        subcommand.to_owned(),
+    ]
+}
+
+/// 执行写命令（argv 数组），固定 `GIT_TERMINAL_PROMPT=0`、`GIT_EDITOR=true`、
+/// `GIT_SEQUENCE_EDITOR=true`。
+pub(crate) fn run_write_command(argv: &[String]) -> io::Result<WriteCommandOutput> {
+    let (stdout, stderr, exit_code, success) = run_git_with_trace(argv, None)?;
+    Ok(WriteCommandOutput {
+        stdout,
+        stderr,
+        exit_code,
+        success,
+    })
+}
+
 /// 执行 `git -C <repo> <args...>`（argv 数组），用于只读预检。
 pub(crate) fn run_git_in(repo: &Path, args: &[&str]) -> io::Result<GitCapture> {
     let mut command = Command::new("git");
